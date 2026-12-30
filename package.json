@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "bash scripts/deploy.sh",
-    "deploy:cloudflare": "bash scripts/deploy-cloudflare.sh"
+    "deploy:cloudflare": "bash scripts/deploy-cloudflare.sh",
+    "deploy:vercel": "npx --yes vercel@latest --prod"
   },
   "dependencies": {
     "highlight.js": "^11.11.1",
