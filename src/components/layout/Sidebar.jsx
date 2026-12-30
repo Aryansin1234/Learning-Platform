@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { domains, topicHref } from '../../lib/catalog.js';
 import { useProgress, useStored } from '../../lib/store.js';
@@ -34,29 +34,10 @@ export default function Sidebar({ collapsed, onToggle }) {
             return (
               <div key={d.id} className="rail-item" onMouseEnter={() => setFlyout(d.id)}>
                 <NavLink to={`/${d.id}`} className={`rail-btn ${activeDomain === d.id ? 'is-active' : ''}`} style={{ '--dc': domainColor(d.id) }} aria-label={d.title}>
-                  <DomainIcon id={d.id} size={18} />
+                  <DomainIcon id={d.id} size={22} />
                   {done > 0 && <i className="rail-dot" />}
                 </NavLink>
-                {flyout === d.id && (
-                  <div className="rail-fly" style={{ '--dc': domainColor(d.id) }}>
-                    <NavLink to={`/${d.id}`} className="rail-fly-head">
-                      <span className="side-num">{d.number}</span> {d.title}
-                      <span className="side-count">
-                        {done}/{d.topics.length}
-                      </span>
-                    </NavLink>
-                    <ul>
-                      {d.topics.map((t) => (
-                        <li key={t.key}>
-                          <NavLink to={topicHref(t)} className="side-topic">
-                            <i className={`dot ${isDone(t.key) ? 'done' : ''}`} aria-hidden="true" />
-                            {t.title}
-                          </NavLink>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+                {flyout === d.id && <RailFlyout d={d} done={done} isDone={isDone} />}
               </div>
             );
           })}
@@ -81,7 +62,7 @@ export default function Sidebar({ collapsed, onToggle }) {
             <div className="side-group-row">
               <NavLink to={`/${d.id}`} end className="side-group-title">
                 <span className="side-icon">
-                  <DomainIcon id={d.id} size={15} />
+                  <DomainIcon id={d.id} size={18} />
                 </span>
                 <span className="side-name">{d.title}</span>
               </NavLink>
@@ -111,5 +92,53 @@ export default function Sidebar({ collapsed, onToggle }) {
         );
       })}
     </aside>
+  );
+}
+
+// Fixed to the viewport so it can never be cut off: it opens beside its icon
+// and slides up when the list would run past the bottom of the window.
+function RailFlyout({ d, done, isDone }) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const anchor = el?.parentElement;
+    if (!el || !anchor) return;
+    const place = () => {
+      const r = anchor.getBoundingClientRect();
+      const margin = 12;
+      const top = Math.max(margin, Math.min(r.top - 6, window.innerHeight - el.offsetHeight - margin));
+      setPos({ top, left: r.right + 10, arrow: r.top + r.height / 2 - top });
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, []);
+  return (
+    <div
+      ref={ref}
+      className="rail-fly"
+      style={{ '--dc': domainColor(d.id), top: pos?.top ?? 0, left: pos?.left ?? 0, '--arrow': `${pos?.arrow ?? 20}px`, visibility: pos ? 'visible' : 'hidden' }}
+    >
+      <NavLink to={`/${d.id}`} className="rail-fly-head">
+        <span className="rail-fly-icon">
+          <DomainIcon id={d.id} size={16} />
+        </span>
+        {d.title}
+        <span className="side-count">
+          {done}/{d.topics.length}
+        </span>
+      </NavLink>
+      <ul>
+        {d.topics.map((t) => (
+          <li key={t.key}>
+            <NavLink to={topicHref(t)} className="side-topic">
+              <i className={`dot ${isDone(t.key) ? 'done' : ''}`} aria-hidden="true" />
+              {t.title}
+            </NavLink>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }

@@ -2500,3 +2500,68 @@ body::before {
     margin-top: calc(6px + var(--sat));
   }
 }
+
+/* ===== Sidebar: bigger icons, flyouts that never clip ===== */
+.side-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+.side-group ul {
+  margin-left: 26px;
+}
+.sidebar.is-rail {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+}
+.sidebar.is-rail::-webkit-scrollbar {
+  display: none;
+}
+.rail-list {
+  gap: 8px;
+  padding-bottom: var(--s4);
+}
+.rail-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+}
+.rail-dot {
+  top: 6px;
+  right: 6px;
+}
+.rail-fly {
+  position: fixed;
+  z-index: 80;
+  width: 300px;
+  max-height: calc(100vh - 24px - var(--sat) - var(--sab));
+}
+/* small pointer aimed at the icon, even when the panel has slid up */
+.rail-fly::after {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: calc(var(--arrow) - 6px);
+  width: 10px;
+  height: 10px;
+  background: var(--surface);
+  border-left: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  transform: rotate(45deg);
+}
+.rail-fly-head {
+  align-items: center;
+  gap: 10px;
+  font-size: 14.5px;
+}
+.rail-fly-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--dc);
+  color: var(--surface);
+}
