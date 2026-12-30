@@ -1,0 +1,458 @@
+export const meta = {
+  title: 'HLD: Design a Distributed Cache',
+  summary: 'Design a Redis or Memcached style cache cluster: sharding with hash slots or consistent hashing, replication and failover, eviction, hot keys, thundering herds, keeping the cache consistent with the database, client versus proxy routing, and multi-region.',
+  level: 'Advanced',
+  tags: ['HLD', 'distributed cache', 'Redis', 'Memcached', 'consistent hashing', 'eviction', 'hot keys', 'thundering herd', 'cache invalidation'],
+  order: 19,
+};
+
+<Callout type="tldr">
+A distributed cache is a sharded, in-memory key-value tier that absorbs reads in front of slower databases. The design work is in **routing** (hash slots or consistent hashing, done by a smart client or a proxy), **availability** (primary-replica per shard with automatic failover, accepting that async replication can lose recent writes), **memory management** (eviction policy and TTLs), **load pathologies** (hot keys and thundering herds), and **correctness** (how stale the cache can get relative to the database, and how invalidation reaches every copy).
+</Callout>
+
+## Definition
+
+A **distributed cache** stores copies of frequently read data in RAM across many servers so applications can read it in well under a millisecond instead of querying a database. It is usually **not the source of truth**: losing it should cost latency and database load, not data. Redis and Memcached are the two canonical engines; managed offerings such as Amazon ElastiCache and MemoryStore run them for you.
+
+This page designs the cluster itself. Cache patterns (cache-aside, write-through, write-behind) and eviction basics are on [Caching](#/data-storage/caching); ring mechanics are on [Consistent hashing](#/data-storage/consistent-hashing); the single-node data structure is on [LLD: LRU cache](#/low-level-design/lld-lru-cache).
+
+## Step 1: Requirements
+
+### Functional
+
+- `get`, `set` with optional TTL, `delete`, and batch `mget` / `mset`.
+- Atomic operations: `incr`, `set if not exists` (needed for locks and deduplication).
+- Optional rich types (hashes, sorted sets) if we follow Redis rather than Memcached.
+
+### Non-functional
+
+- **Latency**: p99 under 1 ms inside a zone, including the network hop.
+- **Throughput**: millions of operations per second, scaling linearly with nodes.
+- **Availability**: 99.99%; a shard failure must fail over in seconds.
+- **Elastic**: add and remove nodes online with minimal miss storms.
+- **Bounded staleness**: cached values may lag the database by a bounded, configurable amount.
+
+### Out of scope
+
+- Durable storage guarantees (persistence is a warm-restart aid, not a durability promise).
+- Strong consistency between cache and database across all failure cases (we will bound it, not eliminate it).
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 5M reads per second and 250K writes per second at peak, 500M hot keys, average value 1 KB, target hit ratio 95%.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Data in cache | 500M x 1 KB | about 500 GB |
+| With overhead | per-key metadata and fragmentation, about 1.3x | about 650 GB |
+| Memory per node | 64 GB usable of a 100 GB host, rest for fork and buffers | 64 GB |
+| Primaries for memory | 650 / 64 | about 11, round to 12 |
+| Ops per primary | single Redis process handles about 100K to 200K simple ops per second | 5.25M / 12 is about 440K: too high |
+| Primaries for throughput | 5.25M / 150K | about 36 primaries |
+| With one replica each | 36 x 2 | 72 processes |
+| DB load at 95% hits | 5M x 5% | 250K reads per second still reach the DB |
+
+Throughput again decides the shard count. Also note how sensitive the database is to hit ratio: dropping from 95% to 90% **doubles** database read load. That is why cold starts and mass invalidations are dangerous.
+
+<KeyNumbers items={[
+  { value: '< 1 ms', label: 'p99 target per op inside one zone' },
+  { value: '16,384', label: 'hash slots in Redis Cluster' },
+  { value: '~100K+', label: 'simple ops per second per single-threaded Redis process' },
+  { value: '95% to 90%', label: 'hit ratio drop that doubles database load' },
+  { value: 'seconds', label: 'typical automatic failover time for a shard' },
+]} />
+
+## Step 3: API design
+
+```typescript
+interface Cache {
+  get(key: string): Promise<Buffer | null>;
+  mget(keys: string[]): Promise<(Buffer | null)[]>;
+  set(key: string, value: Buffer, opts?: { ttlSeconds?: number; ifNotExists?: boolean }): Promise<boolean>;
+  delete(key: string): Promise<void>;
+  incr(key: string, by?: number): Promise<number>;
+}
+
+// Helper most callers actually use: read-through with stampede protection.
+async function getOrLoad<T>(key: string, ttl: number, loader: () => Promise<T>): Promise<T>;
+```
+
+Key naming conventions are part of the API: `user:42:profile`, `v3:product:981`. A **version prefix** lets you invalidate a whole class of keys by bumping a number. Redis **hash tags** (`{user:42}:cart`, `{user:42}:profile`) force related keys onto the same slot so multi-key operations work in cluster mode.
+
+## Step 4: Data model
+
+Inside each node:
+
+| Element | Purpose |
+| --- | --- |
+| Hash table | key to entry pointer, incremental rehashing to avoid pauses |
+| Entry | value bytes, TTL, last access time or frequency counter for eviction |
+| Expiry index | keys with a TTL; expired lazily on access and actively by sampling |
+| Slab or allocator | Memcached uses slab classes; Redis uses jemalloc |
+
+Cluster metadata: slot or token to node mapping, the primary and replicas for each shard, and a configuration epoch so stale views lose to fresh ones.
+
+```mermaid
+erDiagram
+  SHARD ||--|{ NODE : "has"
+  SHARD ||--o{ SLOT : "owns"
+  SLOT ||--o{ KEY : "contains"
+  SHARD {
+    int shard_id
+    int config_epoch
+  }
+  NODE {
+    string node_id
+    string role
+    string zone
+    long repl_offset
+  }
+  SLOT {
+    int slot
+    string state
+  }
+  KEY {
+    string key
+    int ttl
+  }
+```
+
+## Step 5: Sharding and routing
+
+### Choosing a shard
+
+Two common schemes:
+
+- **Hash slots** (Redis Cluster): `slot = CRC16(key) mod 16384`; each shard owns a set of slots. Rebalancing moves slots, which is explicit and easy to reason about.
+- **Consistent hashing with virtual nodes** (Memcached clients such as ketama, many proxies): add a node and only about 1/N of keys remap.
+
+Avoid plain `hash mod N`: adding one node remaps almost every key and the hit ratio collapses to near zero, sending the full read load to the database.
+
+### Who does the routing
+
+<Compare items={[
+  { title: 'Smart client', tagline: 'Driver holds the slot map and talks to shards directly', points: ['One network hop, lowest latency', 'Every language needs a cluster-aware driver', 'Clients must handle redirects and map refreshes', 'Used by Redis Cluster clients and ketama-based Memcached clients'] },
+  { title: 'Proxy tier', tagline: 'Clients talk to a stateless proxy that routes', points: ['Simple clients, central control of routing and failover', 'Extra hop, usually a fraction of a millisecond', 'Proxy fleet must scale and be highly available', 'Examples: Twemproxy, Envoy Redis proxy, Meta mcrouter'] },
+  { title: 'Sidecar', tagline: 'Proxy runs next to each app instance', points: ['Hop is over localhost', 'Routing config pushed by a control plane', 'Many proxy instances to upgrade', 'Natural fit inside a service mesh'] },
+]} />
+
+In Redis Cluster, a node that receives a key it does not own replies `MOVED slot host:port`, and the client updates its map. During slot migration it replies `ASK`, meaning try the other node for this one request only.
+
+```python
+import binascii
+
+SLOTS = 16384
+
+def key_slot(key: str) -> int:
+    # Honour hash tags: only the part inside the first non-empty pair of braces is hashed.
+    s = key.find("{")
+    if s != -1:
+        e = key.find("}", s + 1)
+        if e > s + 1:
+            key = key[s + 1:e]
+    return binascii.crc_hqx(key.encode(), 0) % SLOTS   # CRC16-CCITT (XMODEM), as Redis uses
+
+class ClusterClient:
+    def __init__(self, slot_map):
+        self.slot_map = slot_map            # slot -> primary address
+
+    def get(self, key):
+        addr = self.slot_map[key_slot(key)]
+        reply = self.conn(addr).execute("GET", key)
+        if reply.is_moved():                # MOVED 3999 10.0.0.7:6379
+            self.refresh_slot_map()
+            return self.get(key)
+        return reply.value
+```
+
+## Step 6: Replication and failover
+
+Each shard has one **primary** and one or more **replicas** in other zones. Writes go to the primary, which streams them to replicas **asynchronously**. Reads go to the primary by default; reading from replicas adds capacity but returns slightly stale data.
+
+Failover: when a primary stops responding, either the other primaries vote (Redis Cluster) or a separate quorum of watchers decides (Redis Sentinel). A replica is promoted, the slot map's epoch increases, clients refresh. The classic interview point is **what is lost**: with async replication, writes the primary acknowledged but had not yet sent are gone. For a cache that is usually acceptable. Redis's `WAIT` command can block until N replicas acknowledge, which narrows but does not fully close the window.
+
+Split brain is the other trap. If the old primary is isolated with some clients, it can keep accepting writes that will be discarded. Redis mitigates with `min-replicas-to-write`, so a primary that cannot see its replicas stops accepting writes. See [Quorums and split brain](#/foundations/quorums-and-split-brain).
+
+```mermaid
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy --> Suspected: primary misses pings
+  Suspected --> Healthy: pings resume
+  Suspected --> Failed: majority of primaries agree
+  Failed --> Electing: replicas request votes
+  Electing --> Promoted: replica wins with new epoch
+  Promoted --> Healthy: clients refresh slot map
+  Promoted --> Healthy: old primary rejoins as replica
+```
+
+Memcached takes the opposite approach: no replication at all. A dead node simply means misses for its keys, which the client rehashes elsewhere. That is simpler, and fine when the database can absorb one node's worth of misses.
+
+## Step 7: Memory and eviction
+
+When memory is full, the cache must evict. Common policies:
+
+| Policy | How it works | Good for |
+| --- | --- | --- |
+| LRU | Evict least recently used | General workloads with recency locality |
+| LFU | Evict least frequently used, counters decay | Stable popularity, resists scans |
+| TTL-first | Evict keys closest to expiry | Mostly TTL-driven data |
+| Random | Evict a random key | Cheap, surprisingly decent |
+| No eviction | Reject writes when full | Caches holding data you cannot recompute |
+
+Redis implements **approximated LRU and LFU** by sampling a handful of keys and evicting the best candidate, which avoids maintaining a global list. Memcached uses per-slab-class LRU with segmented hot, warm and cold queues. Modern research policies such as W-TinyLFU (used by Caffeine) and S3-FIFO improve hit ratio for skewed traffic, which matters most for local in-process caches.
+
+TTLs do two jobs: they bound staleness and they free memory. Add **jitter** (for example TTL plus or minus 10%) so keys written together do not all expire in the same second.
+
+## Step 8: Hot keys
+
+Hashing balances keys, not requests. A celebrity profile or flash-sale product can drive a single shard to 100% CPU while others idle. Detection: per-key sampling on the server, client-side counters, or Redis's `--hotkeys` scan with LFU enabled. Mitigations, from simplest:
+
+1. **Local in-process cache** on each app server with a short TTL (1 to 5 seconds). Thousands of app servers each hold a copy, so the shard sees one refresh per server per TTL.
+2. **Read from replicas** for that key class.
+3. **Key replication**: write `hot:product:9#0` through `#7` to different slots and have readers pick one at random.
+4. **Request coalescing** in a proxy: many concurrent gets for the same key become one upstream get.
+
+See [Hotspot keys](#/data-storage/hotspot-keys) for the general treatment.
+
+## Step 9: Thundering herd and cache stampede
+
+When a popular key expires or is evicted, every request misses at once and they all hit the database to rebuild the same value. Defences:
+
+- **Single flight / mutex**: the first miss takes a short lock (`SET lock:key token NX PX 3000`); others wait briefly or serve stale.
+- **Stale-while-revalidate**: store a soft expiry inside the value and a longer hard TTL. After the soft expiry, one request refreshes in the background while everyone else still gets the old value.
+- **Probabilistic early refresh** (often called XFetch): each reader refreshes early with a probability that rises as expiry approaches, so exactly one usually refreshes before the deadline.
+- **Warm-up** after deploys or failover, and gradual traffic shift, so a cold cache does not face full load.
+
+```go
+// Probabilistic early expiration. delta is how long recompute takes, beta around 1.
+func shouldRefresh(now, expiry time.Time, delta time.Duration, beta float64) bool {
+	gap := time.Duration(float64(delta) * beta * -math.Log(rand.Float64()))
+	return now.Add(gap).After(expiry)
+}
+
+func GetOrLoad(ctx context.Context, key string, ttl time.Duration, load func() ([]byte, error)) ([]byte, error) {
+	if e, ok := cache.Get(ctx, key); ok && !shouldRefresh(time.Now(), e.Expiry, e.Delta, 1.0) {
+		return e.Value, nil
+	}
+	v, err, _ := group.Do(key, func() (any, error) { // singleflight inside this process
+		start := time.Now()
+		val, err := load()
+		if err == nil {
+			cache.Set(ctx, key, Entry{Value: val, Expiry: time.Now().Add(jitter(ttl)), Delta: time.Since(start)})
+		}
+		return val, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]byte), nil
+}
+```
+
+## Step 10: Consistency with the database
+
+The cache is a second copy, so it can be stale. The standard choice is **cache-aside with delete on write**: update the database, then delete the cache key; the next read repopulates. Deleting is preferred over setting because two concurrent writers that both set can leave the older value in the cache.
+
+Delete-after-write still has a race: a reader misses, reads the old row, gets delayed, a writer updates the DB and deletes the key, then the slow reader writes the old value into the cache. Fixes in increasing strength:
+
+- **Short TTLs** bound how long the stale value survives.
+- **Delayed double delete**: delete again a second or so after the write.
+- **Leases** (from Meta's memcache paper): a miss returns a lease token; a set is accepted only with a valid token, and a delete invalidates outstanding leases, so the slow reader's stale set is rejected.
+- **Version checks**: store the row version with the value and only overwrite with a higher version.
+- **CDC-driven invalidation**: tail the database log ([Change data capture](#/data-storage/change-data-capture)) and delete affected keys. This catches writes from every service, including ones that forget to invalidate, and retries reliably via a queue.
+
+If the business truly needs read-after-write, route that user's reads to the database for a few seconds after their write, or use write-through for that entity.
+
+## Step 11: High-level architecture
+
+```mermaid
+flowchart LR
+  subgraph Apps["App tier"]
+    A1["Service pod"] --> L1["In-process cache"]
+    A2["Service pod"] --> L2["In-process cache"]
+  end
+  subgraph Proxy["Routing"]
+    PX["Cache proxy · slot map, coalescing"]
+  end
+  subgraph Cluster["Cache cluster · 3 zones"]
+    S1P["Shard 1 primary"] --> S1R["Shard 1 replica"]
+    S2P["Shard 2 primary"] --> S2R["Shard 2 replica"]
+    S3P["Shard 3 primary"] --> S3R["Shard 3 replica"]
+  end
+  A1 --> PX
+  A2 --> PX
+  PX --> S1P
+  PX --> S2P
+  PX --> S3P
+  A1 -- "on miss" --> DB[("Primary database")]
+  DB -- "binlog" --> CDC["CDC consumer"]
+  CDC --> Q[["Invalidation queue"]]
+  Q --> INV["Invalidator"]
+  INV --> PX
+  CP["Control plane · health, failover, config"] -.-> PX
+  CP -.-> Cluster
+```
+
+## Step 12: Key flows
+
+The read path on a miss, with stampede protection and a lease:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as Service
+  participant P as Proxy
+  participant C as Cache shard
+  participant D as Database
+  S->>P: get product:9
+  P->>C: get product:9
+  C-->>P: miss plus lease L1
+  P-->>S: miss, lease L1
+  S->>D: select product 9
+  D-->>S: row v12
+  S->>P: set product:9 with lease L1, ttl 300
+  P->>C: set if lease valid
+  C-->>P: stored
+  Note over S,C: concurrent misses got no lease and wait briefly or get stale
+```
+
+The write path with CDC invalidation, step by step:
+
+<Walkthrough
+  title="Write, invalidate and repopulate through CDC"
+  height={400}
+  nodes={[
+    { id: 'svc', label: 'Order service', sub: 'writer', x: 10, y: 30, kind: 'service' },
+    { id: 'db', label: 'Database', sub: 'source of truth', x: 38, y: 30, kind: 'db' },
+    { id: 'cdc', label: 'CDC consumer', sub: 'reads binlog', x: 38, y: 80, kind: 'worker' },
+    { id: 'q', label: 'Invalidation queue', sub: 'Kafka topic', x: 64, y: 80, kind: 'queue' },
+    { id: 'proxy', label: 'Cache proxy', sub: 'routes by slot', x: 64, y: 30, kind: 'lb' },
+    { id: 'shard', label: 'Cache shard', sub: 'primary + replica', x: 90, y: 30, kind: 'cache' },
+    { id: 'reader', label: 'Product page', sub: 'reader', x: 90, y: 80, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'svc', to: 'db', label: 'UPDATE product 9 price', detail: 'The writer commits to the database only. It does not have to remember to touch the cache, which removes a whole class of bugs.' },
+    { from: 'db', to: 'cdc', label: 'binlog row change', detail: 'The CDC consumer tails the replication log and sees the committed row change, including its new version number.' },
+    { from: 'cdc', to: 'q', label: 'invalidate product:9 v13', detail: 'It maps the row to the cache keys that depend on it and publishes invalidation messages. The queue gives retries and ordering per key.' },
+    { from: 'q', to: 'proxy', label: 'delete product:9', detail: 'An invalidator consumes the message and sends a delete. Sending to every region is just more consumers on the same topic.' },
+    { from: 'proxy', to: 'shard', label: 'DEL product:9', tone: 'ok', detail: 'The shard deletes the key and invalidates any outstanding lease, so a slow reader cannot write the old value back.' },
+    { from: 'reader', to: 'shard', label: 'GET product:9 (miss)', tone: 'warn', detail: 'The next reader misses. Only one gets a lease; others wait a few milliseconds or receive the stale value if stale-while-revalidate is on.' },
+    { from: 'reader', to: 'db', label: 'SELECT product 9', detail: 'The lease holder reads the fresh row, version 13.' },
+    { from: 'reader', to: 'shard', label: 'SET product:9 v13 with lease', tone: 'ok', detail: 'The value is stored with a jittered TTL. Every later reader is a hit until the next change.' },
+  ]}
+/>
+
+## Step 13: Scaling, resharding and multi-region
+
+- **Resharding**: in Redis Cluster, move slots one at a time; keys migrate while `ASK` redirects keep requests working. With consistent hashing, add a node and accept about 1/N misses, ideally warming the new node first.
+- **Connection count**: thousands of app pods times dozens of shards can exhaust file descriptors. Proxies and connection pooling fix this, which is one reason large companies run proxies.
+- **Large values**: a 5 MB value blocks a single-threaded server and saturates the NIC. Compress, split, or keep it out of the cache.
+- **Multi-region**: run an independent cache per region next to that region's database replica. Keep caches regional rather than replicating cache contents across regions; replicate **invalidations** instead. Meta's memcache paper describes exactly this: regional pools, with deletes driven from the database replication stream. See [Multi-region](#/architecture-ops/multi-region).
+- **Persistence**: Redis RDB snapshots or AOF let a restarted node come back warm, reducing the cold-start miss storm. Forking for snapshots needs spare memory, hence the 64-of-100 GB sizing.
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Primary crash | Shard unavailable until failover, recent writes lost | Replicas in other zones, automatic failover, treat cache as lossy |
+| Whole cache tier down | Full read load hits database, likely overload | Rate-limit loaders, circuit breakers, serve degraded pages, never let the DB depend on 100% hit ratio |
+| Hot key | One shard saturated | Local cache, replica reads, key replication |
+| Stampede on expiry | DB spike, latency cliff | Single flight, leases, stale-while-revalidate, TTL jitter |
+| Stale data after write | Users see old value | Delete on write, CDC invalidation, leases, short TTL |
+| Split brain | Writes to isolated old primary lost | `min-replicas-to-write`, epochs |
+| Memory fragmentation | Evictions earlier than expected | Monitor RSS vs used memory, active defrag |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and when it wins |
+| --- | --- | --- |
+| Engine | Redis for rich types and replication | Memcached for simple, multi-threaded, pure cache workloads |
+| Routing | Proxy for large fleets | Smart client for lowest latency with few languages |
+| Replication | Async primary-replica | None (Memcached style) when DB can absorb a node's misses |
+| Write handling | Delete on write plus CDC | Write-through when reads right after writes are critical |
+| Eviction | LFU with TTL jitter | LRU for recency-heavy workloads |
+| Multi-region | Regional caches, replicated invalidations | Global replicated cache when data is read-mostly and staleness is tolerable |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Sub-millisecond reads and offloads the large majority of database traffic',
+    'Scales horizontally by adding shards',
+    'Failover in seconds keeps the tier available',
+    'CDC invalidation makes freshness independent of every writer remembering to delete',
+  ]}
+  cons={[
+    'A second copy of data that can be stale',
+    'The database becomes dependent on the hit ratio, a hidden availability risk',
+    'Hot keys and stampedes need explicit engineering',
+    'RAM is expensive per gigabyte',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta** described a very large memcached deployment in the 2013 paper "Scaling Memcache at Facebook": leases against stale sets and stampedes, mcrouter as a routing proxy, regional pools and invalidations driven by MySQL replication.
+- **Twitter** built Twemproxy, a proxy for Memcached and Redis, to cut connection counts and centralise sharding.
+- **Netflix EVCache** is a Memcached-based cache replicated across availability zones and regions.
+- **Redis Cluster** is the open-source native clustering with 16,384 hash slots and gossip-based failover.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Valkey**, a Linux Foundation fork of Redis created in 2024 after Redis changed its license, is now offered by several clouds; Redis later added the AGPL as a license option.
+- **Multi-threaded engines** such as Dragonfly and KeyDB, and Valkey's improved I/O threading, raise throughput per process.
+- **Serverless caches** (for example ElastiCache Serverless) remove shard sizing from the user.
+- **Client-side caching with server-assisted invalidation** (Redis RESP3 tracking) gives local-cache speed with push invalidations.
+- **Semantic caches** for LLM responses keyed by embeddings are a new use of the same tier; see [LLM cost and latency](#/ai-llm/llm-cost-latency).
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **company of reference librarians** each keeping photocopies of popular pages at their desks. The archive (database) is slow and authoritative. The front desk (proxy) knows which librarian holds which pages. When an archive page changes, a clerk reading the change log (CDC) runs round telling the right librarian to throw away the old copy. If a page suddenly becomes famous, every desk in the building makes its own copy (local cache) rather than queueing at one librarian.
+</Callout>
+
+## Interview questions
+
+<QA q="Why not shard with hash mod N?">
+Because adding or removing a node changes N and remaps almost every key. The hit ratio drops to near zero and the full read load lands on the database, which is likely to fall over. Consistent hashing with virtual nodes or a fixed number of hash slots means a membership change moves only about 1/N of keys, and moving slots can be done gradually with redirects.
+</QA>
+
+<QA q="Smart client or proxy: which would you pick?">
+A smart client gives one hop and no extra fleet, but every language needs a correct cluster-aware driver and every client holds connections to every shard. A proxy adds a fraction of a millisecond, but centralises routing, failover handling, request coalescing and connection pooling, and lets clients be dumb. For a large polyglot fleet with thousands of pods, a proxy or sidecar is usually worth it; for a few services in one language that care about every microsecond, use a smart client.
+</QA>
+
+<QA q="What happens to writes during a failover?">
+Replication is asynchronous, so any writes the old primary acknowledged but had not yet shipped are lost when a replica is promoted. An isolated old primary may also keep accepting writes until it notices it lost its replicas. For a cache that is acceptable because the database is the source of truth. You can shrink the window with `WAIT` for replica acknowledgement and with `min-replicas-to-write` so an isolated primary stops accepting writes, but you cannot fully eliminate it without consensus-based replication.
+</QA>
+
+<QA q="How do you prevent a cache stampede?">
+Make sure only one caller rebuilds an expired value: a short distributed lock or a lease issued on miss, plus in-process single flight. Serve stale data while one caller refreshes (soft TTL inside the value, longer hard TTL). Refresh probabilistically before expiry so the key rarely expires under load. Add TTL jitter so many keys do not expire together. Warm caches after deploys and protect the database with rate limits and circuit breakers as a last line.
+</QA>
+
+<QA q="How do you keep the cache consistent with the database?">
+Cache-aside with **delete after the database write**, not set, so concurrent writers cannot leave an older value. Bound residual staleness with TTLs. Close the slow-reader race with leases or version checks so a stale set is rejected. Drive invalidation from CDC so every write is covered, with retries via a queue. For flows that need read-your-writes, read from the database briefly after a user's own write or use write-through for that entity. Be explicit that this is bounded staleness, not strong consistency.
+</QA>
+
+<QA q="How do you handle a hot key?">
+First detect it with server-side sampling or client metrics. Then add a local in-process cache with a 1 to 5 second TTL on app servers, which divides load by the number of servers; serve reads from replicas; replicate the key under several suffixes on different shards and read one at random; and coalesce concurrent requests in the proxy. For hot write keys such as counters, shard the counter and sum on read.
+</QA>
+
+<QA q="Redis or Memcached for this design?">
+Memcached is multi-threaded, simple, has slab allocation and no replication or persistence: great for pure lookaside caching of blobs where losing a node is fine. Redis offers rich data structures, atomic scripts, replication with failover, persistence for warm restarts and cluster mode; it fits when you also need sorted sets, counters, locks or rate limiters. Many large companies run both for different tiers.
+</QA>
+
+<QA q="How would you run the cache across regions?">
+Keep a separate cache cluster in each region next to that region's database replica, so reads stay local. Do not try to replicate cache contents synchronously across regions. Instead replicate **invalidations**: drive deletes from each region's database replication stream or from a CDC topic consumed in every region. Accept that a region can briefly serve stale data until its replica and invalidation catch up, and route a user's own reads to the primary region after a write if they must see it.
+</QA>
+
+<QA q="What metrics would you alert on?">
+Hit ratio per key prefix (and the database load it implies), p99 latency per shard, evictions per second, memory used versus max and fragmentation ratio, replication lag and link status, CPU per shard (to catch hot keys), connection count, and the rate of failovers. A sudden hit ratio drop or a single shard at high CPU are the two signals that usually precede an incident.
+</QA>
+
+<Callout type="key">
+A distributed cache is a sharded in-memory tier that must stay fast, survive node loss and stay reasonably fresh. Route with hash slots or consistent hashing through a smart client or proxy, replicate each shard asynchronously with automatic failover, treat the cache as lossy, size for throughput not just memory, and engineer explicitly for hot keys, stampedes and invalidation via delete-on-write, leases and CDC. Keep caches regional and replicate invalidations, not data.
+</Callout>

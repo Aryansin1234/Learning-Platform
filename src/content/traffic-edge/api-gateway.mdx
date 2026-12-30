@@ -1,0 +1,283 @@
+export const meta = {
+  title: 'API Gateway',
+  summary: 'The front door for your APIs: one entry point that routes requests and applies auth, rate limits and other shared policies.',
+  level: 'Core',
+  tags: ['reverse proxy', 'BFF', 'auth', 'routing', 'Kong', 'Envoy', 'AWS API Gateway', 'Apigee', 'Zuul'],
+  order: 3,
+};
+
+<Callout type="tldr">
+An API gateway is a reverse proxy that sits between clients and your backend services. Every request passes through it: it **authenticates**, **rate-limits**, **routes** to the right service, and can **transform** or **cache** the response. Services stay focused on business logic while the gateway handles the cross-cutting concerns.
+</Callout>
+
+## Definition
+
+An **API gateway** is a server (often a specialised reverse proxy) that acts as the **single entry point** between clients and a set of backend services. It receives every API call, applies policies such as authentication, rate limiting and logging, routes the request to the correct service, and returns the response to the client.
+
+Think of it as the **front door** of a microservices system.
+
+```mermaid
+%% One public entry point, many internal services
+flowchart LR
+  W([Web app]) --> G
+  M([Mobile app]) --> G
+  P([Partner API]) --> G
+  G{{API gateway}} -->|"/users"| US[User service]
+  G -->|"/orders"| OS[Order service]
+  G -->|"/payments"| PS[Payment service]
+  G -.-> A[("Auth / IdP")]
+  G -.-> R[("Rate limit store · Redis")]
+```
+
+## Why it matters
+
+- **Single entry point**: clients know one hostname instead of dozens of service addresses.
+- **Abstraction**: internal services can be split, merged, renamed or moved without breaking clients.
+- **Cross-cutting concerns in one place**:
+  - authentication and authorization
+  - rate limiting and quotas
+  - response caching
+  - request and response transformation (headers, payload shape, versioning)
+  - monitoring, logging and tracing
+- **Protocol translation**: public REST/HTTP in front of internal gRPC, WebSocket upgrades, SOAP to REST for legacy systems.
+- **Security**: TLS termination, WAF rules, IP allowlists, request size limits, hiding internal topology.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant G as API gateway
+  participant I as Identity provider
+  participant R as Rate limiter
+  participant S as Order service
+  C->>G: GET /orders (Bearer JWT)
+  G->>G: Validate JWT signature and expiry
+  Note over G,I: JWKS keys fetched and cached from the IdP
+  G->>R: Check quota for user
+  R-->>G: Allowed
+  G->>S: GET /orders + X-User-Id header
+  S-->>G: 200 JSON
+  G-->>C: 200 JSON (logged, traced)
+```
+
+1. **Client** sends a request to `api.example.com/orders`.
+2. **Authentication**: the gateway validates a JWT, OAuth 2.0 access token or API key. Invalid → `401`.
+3. **Authorization (coarse)**: does this client or scope have access to this route? No → `403`.
+4. **Rate limiting**: has this user, key or IP exceeded its quota? Yes → `429`.
+5. **Routing**: match path, host, method or header to a backend service, load-balance across its instances.
+6. **Service** handles the request.
+7. **Response** flows back, optionally transformed, compressed or cached, and the call is logged and traced.
+
+Step through one authenticated call to see what the gateway actually sends and checks at each hop.
+
+<Walkthrough
+  title="JWT check, rate limit, route, respond"
+  height={340}
+  nodes={[
+    { id: 'client', label: 'Mobile app', sub: 'user 42', x: 9, y: 50, kind: 'client' },
+    { id: 'gw', label: 'API gateway', sub: 'Kong / Envoy', x: 38, y: 50, kind: 'lb' },
+    { id: 'idp', label: 'Identity provider', sub: 'JWKS endpoint', x: 66, y: 16, kind: 'external' },
+    { id: 'redis', label: 'Redis', sub: 'rate-limit counters', x: 66, y: 84, kind: 'cache' },
+    { id: 'svc', label: 'Order service', sub: 'internal', x: 89, y: 50, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'client', to: 'gw', label: 'GET /orders · Bearer eyJhbGci...', detail: 'The app sends the access token it got from the identity provider in the Authorization header.' },
+    { from: 'gw', to: 'idp', label: 'GET /.well-known/jwks.json', detail: 'Only when the token’s key id (kid) is not in the gateway’s key cache. Normally the keys are already cached for hours.' },
+    { from: 'idp', to: 'gw', label: 'JWKS: kid k1, RSA public key', detail: 'The gateway caches the public keys. It never needs the IdP on the hot path.' },
+    { from: 'gw', to: 'gw', label: 'verify RS256 sig, exp, iss, aud', detail: 'Signature checked locally with the public key, then expiry, issuer and audience. Any failure returns 401 here.' },
+    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:user:42', detail: 'One atomic Lua call checks and spends a token for user 42, shared by all gateway instances.' },
+    { from: 'redis', to: 'gw', label: 'allowed=1, remaining=99', tone: 'ok', detail: 'Under quota. Had it been 0, the gateway would answer 429 with Retry-After and stop.' },
+    { from: 'gw', to: 'svc', label: 'GET /orders + X-User-Id: 42', detail: 'Route matched on path. The gateway strips the external token or passes verified claims as headers.' },
+    { from: 'svc', to: 'gw', label: '200 OK · application/json', detail: 'The service only does business logic: it trusts the identity the gateway forwarded.' },
+    { from: 'gw', to: 'client', label: '200 OK + RateLimit headers', tone: 'ok', detail: 'The gateway adds rate-limit headers, compresses, logs the call and closes the trace span.' },
+  ]}
+/>
+
+### Request pipeline
+
+```mermaid
+%% Each request passes a chain of filters/plugins
+flowchart LR
+  IN([Request]) --> TLS[TLS termination]
+  TLS --> AUTH{Authenticated?}
+  AUTH -->|no| E401["401 Unauthorized"]
+  AUTH -->|yes| RL{Within rate limit?}
+  RL -->|no| E429["429 Too Many Requests"]
+  RL -->|yes| CACHE{Cached?}
+  CACHE -->|yes| OUT([Response])
+  CACHE -->|no| ROUTE[Route + transform]
+  ROUTE --> SVC[Backend service]
+  SVC --> OUT
+```
+
+In Kong these steps are plugins, in Envoy they are HTTP filters, in Zuul they are filters. The order matters: reject cheap things (bad auth, over quota) before doing expensive work.
+
+## Popular solutions
+
+| Category | Examples | Notes |
+| --- | --- | --- |
+| Cloud-managed | AWS API Gateway, Azure API Management, Google Apigee, Google Cloud Endpoints / API Gateway | No servers to run, built-in keys, usage plans, developer portals |
+| Open source / self-hosted | Kong, NGINX, Traefik, Envoy (and Envoy Gateway), Tyk, KrakenD | Full control, runs on Kubernetes or VMs |
+| Service mesh (east-west) | Istio, Linkerd | Not a gateway, but often paired with one; Istio also ships an ingress gateway |
+| Framework-based | Spring Cloud Gateway, Netflix Zuul | Gateway logic written in application code |
+
+## Patterns
+
+### Backend for Frontend (BFF)
+
+Different clients need different data shapes. A **BFF** is a gateway (or thin service) per client type that aggregates and tailors responses.
+
+```mermaid
+%% One BFF per client type, each calling shared services
+flowchart TB
+  WEB([Web]) --> BW[Web BFF]
+  MOB([Mobile]) --> BM[Mobile BFF]
+  TV([Smart TV]) --> BT[TV BFF]
+  BW --> U[User service]
+  BW --> C[Catalog service]
+  BM --> U
+  BM --> C
+  BT --> C
+```
+
+The mobile BFF can return a compact payload in one call instead of making the phone call five services over a slow network. The cost is more code to own; keep BFFs thin and free of core business rules.
+
+### Gateway plus service mesh
+
+- **API gateway** handles **north-south** traffic: external clients into the system. Focus on API keys, user auth, quotas, public API versioning.
+- **Service mesh** handles **east-west** traffic: service to service inside the cluster. Focus on mTLS, retries, timeouts, circuit breaking, traffic splitting, telemetry, via sidecars or node proxies.
+
+Many systems run both: the gateway at the edge, the mesh behind it.
+
+### Gateway aggregation and offloading
+
+- **Aggregation**: one client call fans out to several services, the gateway merges the results.
+- **Offloading**: move TLS, auth, compression and caching out of every service into the gateway.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Single, stable entry point for all clients',
+    'Cross-cutting concerns (auth, rate limits, logging) implemented once',
+    'Hides internal services and lets them change freely',
+    'Protocol translation and response aggregation reduce client round trips',
+    'Central place for API analytics, versioning and developer portals',
+  ]}
+  cons={[
+    'Single point of failure if not deployed redundantly',
+    'Extra network hop adds latency',
+    'Can become a bottleneck under heavy load',
+    'Risk of a bloated gateway full of business logic, owned by one team',
+    'Another critical component to configure, secure and operate',
+  ]}
+/>
+
+## Best practices
+
+- Keep the gateway **stateless**; store rate-limit counters and sessions in Redis or a similar store.
+- Run **multiple instances** across zones behind a load balancer; use multi-region for global APIs.
+- Put **policies, not business logic** in the gateway.
+- Validate tokens at the gateway, but still pass identity (claims or a signed internal token) to services so they can do **fine-grained authorization**.
+- Set **timeouts, retries with budgets and circuit breakers** per route so one slow service does not exhaust gateway resources.
+- Manage gateway config **as code** (declarative YAML, Terraform, Gateway API resources) and review changes like code.
+- Emit **metrics and distributed traces** per route: latency, error rate, 429 count.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix Zuul to Zuul 2**: Netflix's edge gateway routes all device traffic to backend services. Zuul 1 used blocking servlets; Zuul 2 was rebuilt on Netty with async, non-blocking I/O to handle many more concurrent connections, including long-lived ones.
+- **AWS API Gateway + Lambda**: the classic serverless stack. The gateway handles auth (Cognito, IAM, Lambda authorizers), throttling and usage plans, and invokes Lambda functions per route.
+- **Stripe API versioning**: each account is pinned to an API version (date-based, for example `2024-06-20`). Requests can override it with a `Stripe-Version` header, and Stripe's edge layer transforms requests and responses between versions so old integrations keep working.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Kubernetes Gateway API** (GA since late 2023) is now the standard way to describe gateways and routes in Kubernetes, replacing Ingress. Kong, Envoy Gateway, Istio, Cilium, Traefik, NGINX and cloud providers implement it, and the **Gateway API Inference Extension** adds routing for model-serving workloads.
+- **AI / LLM gateways**: gateways such as Kong AI Gateway, Cloudflare AI Gateway, Envoy AI Gateway and Azure API Management's AI policies sit in front of model providers. They rate-limit by **tokens** rather than requests, route between models and providers, cache responses, track cost and apply prompt guardrails.
+- **GraphQL federation**: a router (for example Apollo Router) composes subgraphs owned by different teams into one schema, acting as a gateway for GraphQL APIs. The GraphQL Foundation is working on an open Composite Schemas specification.
+- **MCP gateways for AI agents**: as AI agents call tools through the Model Context Protocol, several gateway vendors have started offering MCP proxying, applying the usual gateway concerns (auth, allowlists, logging, rate limits) to agent tool calls. This category is new and still settling.
+</Callout>
+
+## Comparison with related concepts
+
+| | API gateway | Load balancer | Service mesh |
+| --- | --- | --- | --- |
+| Traffic | North-south (client → system) | Any, usually client → servers | East-west (service → service) |
+| Main job | Manage APIs with policies | Spread traffic over healthy servers | Secure and observe service-to-service calls |
+| Typical features | Auth, rate limits, transformation, API keys, versioning | Health checks, algorithms, TLS | mTLS, retries, circuit breaking, traffic split |
+| Awareness | API and consumer aware | Connection or request aware | Service identity aware |
+
+<Compare items={[
+  { title: 'AWS API Gateway', tagline: 'Managed, pay per request', points: ['No servers to run, scales automatically', 'Built-in API keys, usage plans, Cognito and IAM auth', 'Native Lambda integration', 'Per-request pricing gets expensive at high volume; limits on payload size and timeouts'] },
+  { title: 'NGINX (or Kong on NGINX)', tagline: 'Self-hosted, you operate it', points: ['Very fast, low cost per request at scale', 'Runs anywhere: on-prem, any cloud, Kubernetes', 'Fully customisable with config, Lua or plugins', 'You handle scaling, HA, upgrades and security patches'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An **office receptionist**. Visitors (requests) never wander the building looking for the right desk. The receptionist checks their ID (authentication), confirms they have an appointment (authorization), turns people away when too many arrive at once (rate limiting), and sends each visitor to the right department (routing). The departments can move floors without visitors noticing.
+</Callout>
+
+## Interview questions
+
+<QA q="What is an API gateway and why use one?">
+An API gateway is a reverse proxy that is the single entry point for clients into a set of backend services. It routes requests and applies shared policies: **authentication, authorization, rate limiting, caching, transformation, protocol translation, logging and monitoring**.
+
+Why: clients get one stable endpoint, services are decoupled from clients, cross-cutting logic is written once instead of in every service, and the internal topology stays hidden.
+</QA>
+
+<QA q="API gateway vs load balancer: what is the difference?">
+A **load balancer** distributes traffic across healthy instances of a service; it cares about servers and connections. An **API gateway** manages APIs; it cares about **who** is calling **which** API and applies policies (auth, quotas, transformations, versioning) before routing to the right service.
+
+They are complementary: a load balancer usually sits in front of the gateway instances, and the gateway itself load-balances across instances of each backend service.
+</QA>
+
+<QA q="How does an API gateway handle authentication?">
+- The client obtains a token from an **identity provider** (OAuth 2.0 / OIDC: Cognito, Auth0, Okta, Keycloak) or uses an **API key**.
+- The gateway **validates** it on every request: for JWTs it checks signature (with cached JWKS public keys), expiry, issuer and audience; for opaque tokens it calls the IdP's introspection endpoint (and caches the result); for API keys it looks them up.
+- It rejects bad requests with `401` and out-of-scope ones with `403`.
+- It forwards identity to services as headers or a signed internal token, so services can do fine-grained authorization without re-parsing external credentials.
+- For service-to-service trust behind the gateway, use **mTLS**.
+</QA>
+
+<QA q="How do you scale an API gateway?">
+1. Make it **stateless** so any instance can serve any request.
+2. Run **many instances** across availability zones behind an L4/L7 **load balancer**, with autoscaling on CPU or request rate.
+3. Keep shared state in a fast store: **Redis** for rate-limit counters, a cache for token introspection results.
+4. Validate JWTs **locally** instead of calling the IdP per request.
+5. Go **multi-region** with GeoDNS or anycast for global users.
+6. Use async, non-blocking gateways (Envoy, NGINX, Zuul 2) for high concurrency, and cache responses where possible.
+</QA>
+
+<QA q="What are the main challenges of using an API gateway?">
+- **Single point of failure**: needs redundancy across zones and regions.
+- **Latency**: an extra hop plus policy processing on every request.
+- **Bottleneck**: all traffic passes through it, so it must scale well.
+- **Bloat**: teams push business logic into it until it becomes a monolith owned by one team.
+- **Operational complexity**: config sprawl, plugin versions, certificate rotation, debugging across the gateway and services.
+- **Coupling** if every service change needs a gateway change; mitigate with self-service, config-as-code routing.
+</QA>
+
+<QA q="API gateway vs service mesh: what is the difference?">
+The **gateway** handles **north-south** traffic: external clients entering the system. It focuses on consumer-facing concerns such as API keys, user authentication, quotas, public versioning and developer portals.
+
+A **service mesh** (Istio, Linkerd) handles **east-west** traffic between services, using sidecar or node-level proxies. It focuses on mTLS, service identity, retries, timeouts, circuit breaking, traffic shifting and telemetry.
+
+Most large systems use both: gateway at the edge, mesh inside.
+</QA>
+
+<QA q="AWS API Gateway vs NGINX: when would you pick each?">
+**AWS API Gateway**: fully managed, scales automatically, built-in API keys, usage plans, Cognito/IAM auth and Lambda integration. Great for serverless and moderate traffic. Downsides: per-request cost at high volume, AWS lock-in, payload and timeout limits.
+
+**NGINX** (or Kong, built on NGINX): self-hosted, very fast and cheap per request at scale, runs anywhere, highly customisable. Downsides: you own scaling, HA, patching and building features like developer portals and usage analytics.
+
+Rule of thumb: managed for speed of delivery and serverless; self-hosted for very high throughput, portability or deep customisation.
+</QA>
+
+<Callout type="key">
+API gateway = **front door with policies**. In interviews mention single entry point, auth at the edge, rate limiting with a shared store, routing and protocol translation, BFF for different clients, gateway (north-south) vs mesh (east-west), and how to keep it redundant and free of business logic.
+</Callout>

@@ -1,0 +1,490 @@
+export const meta = {
+  title: 'HLD: Design Google Maps',
+  summary: 'A full system design walkthrough for a mapping and navigation service: raster and vector tiles, road graph routing with Dijkstra, A* and contraction hierarchies, graph partitioning, live traffic from location pings, ETA prediction, rerouting and offline maps.',
+  level: 'Advanced',
+  tags: ['HLD', 'Google Maps', 'map tiles', 'vector tiles', 'routing', 'Dijkstra', 'A*', 'contraction hierarchies', 'traffic', 'ETA', 'geospatial'],
+  order: 16,
+};
+
+<Callout type="tldr">
+Google Maps is three systems sharing a road graph. **Map rendering** serves pre-generated **tiles** (now mostly **vector tiles**) from a CDN by zoom, x and y. **Routing** answers shortest-time queries on a graph with hundreds of millions of edges using **preprocessed hierarchies** (contraction hierarchies or partition-based overlays) so a cross-country route takes milliseconds instead of minutes. **Live traffic** ingests location pings from millions of phones, map-matches them to road segments, and turns speeds into **edge weights** and **ETA predictions** that routing and navigation use to reroute drivers.
+</Callout>
+
+## Definition
+
+A mapping service lets users **view a map** at any zoom level anywhere on Earth, **search places**, get **directions** between two points for driving, walking, cycling or transit, see **live traffic**, get an **ETA**, and follow **turn-by-turn navigation** that adapts when conditions change. Some regions can be downloaded for **offline** use.
+
+Finding nearby places is covered in [Design a Proximity Service](#/hld-case-studies/proximity-service), and real-time location tracking of a fleet in [Design Ride-Hailing](#/hld-case-studies/ride-hailing). This page focuses on tiles, routing, traffic and navigation.
+
+## Step 1: Requirements
+
+### Functional
+
+- **Render the map**: pan and zoom smoothly from world view to street level.
+- **Directions**: route from A to B (with optional waypoints) by travel mode; return alternatives with distance and ETA.
+- **Live traffic** layer and traffic-aware ETAs.
+- **Navigation**: turn-by-turn instructions, progress tracking, **rerouting** when the driver deviates or a faster route appears.
+- **Offline maps**: download a region's map and routing data.
+
+### Non-functional
+
+- **Low latency**: tiles from the edge in tens of milliseconds; route computation p99 under about 1 second, typically much less.
+- **Highly available**: navigation failing mid-drive is a safety issue; the client must degrade gracefully.
+- **Accurate ETAs**: errors matter to users and to downstream businesses (deliveries, ride-hailing).
+- **Freshness**: traffic reflects reality within a minute or two; map data changes (new roads, closures) within hours to days.
+- **Global scale**: over a billion monthly users, very large numbers of route requests daily.
+- **Battery and data efficiency** on mobile.
+
+### Out of scope
+
+- How map data is collected (street imagery, satellite, contributor edits), place search ranking, Street View, public transit schedule ingestion in depth.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 1B monthly users, 100M daily navigation sessions averaging 20 minutes, phones send a location ping every 5 seconds while navigating, 1B route requests per day, the road graph has about 1B nodes and 2B directed edges worldwide (order of magnitude).
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Location pings | 100M sessions x 240 pings / 86,400 | about 280K pings per second on average, over 1M at peak |
+| Ping bandwidth | 280K x 100 B | about 28 MB per second ingest |
+| Route requests | 1B / 86,400 | about 12K per second, peaks several times higher |
+| Raster tiles | zoom 21 has 4^21 tiles, about 4 trillion | cannot pre-render all; render high zooms only where there is data or on demand |
+| Vector tile set | a whole-planet vector tile set at zoom 0 to 14 | on the order of 100 GB, client renders higher zooms from zoom 14 data |
+| Road graph in memory | 1B nodes x 16 B + 2B edges x 16 B | about 50 GB raw, plus preprocessing shortcuts; needs partitioning |
+
+<KeyNumbers items={[
+  { value: '~280K/s', label: 'location pings while navigating, average' },
+  { value: '~12K/s', label: 'route computations, average' },
+  { value: '4^z', label: 'tiles at zoom z, about 4 trillion at zoom 21' },
+  { value: 'ms', label: 'continental route with contraction hierarchies' },
+  { value: '1-2 min', label: 'target freshness of live traffic' },
+]} />
+
+## Step 3: API design
+
+```http
+GET /tiles/v1/{style}/{z}/{x}/{y}.mvt          # vector tile, served by CDN
+GET /tiles/v1/raster/{z}/{x}/{y}.png           # raster fallback, satellite imagery
+
+POST /v1/directions
+{ "origin": { "lat": 48.8584, "lng": 2.2945 },
+  "destination": { "lat": 48.8606, "lng": 2.3376 },
+  "mode": "driving", "departAt": "now", "alternatives": true,
+  "avoid": ["tolls"] }
+200 { "routes": [ { "routeId": "r_1", "distanceM": 4210, "etaS": 960,
+                    "polyline": "a~l~Fjk~uOwHJy@P...", "steps": [ ... ], "trafficSpans": [ ... ] } ] }
+
+POST /v1/navigation/{sessionId}/progress       # batched pings, every few seconds
+{ "points": [ { "lat": 48.8590, "lng": 2.2990, "t": 1767225600, "speed": 11.2, "heading": 72 } ] }
+200 { "onRoute": true, "etaS": 905, "reroute": null }
+
+GET /v1/offline/regions/{regionId}/manifest
+```
+
+- Tile URLs are **immutable per version** so CDNs cache them aggressively.
+- Polylines use a **compact encoding** (Google's encoded polyline format) to save bandwidth.
+- Navigation progress is a **lightweight, batched** call, or a long-lived connection (gRPC stream or WebSocket) that the server uses to push reroutes and traffic alerts.
+
+## Step 4: Data model
+
+| Data | Shape | Store |
+| --- | --- | --- |
+| Road graph | Nodes (intersections) and directed edges (road segments) with length, speed limit, road class, turn restrictions | Compiled binary files per region, loaded in memory by routing servers |
+| Map features | Roads, buildings, water, labels as geometries with attributes | Geospatial DB and offline tile pipeline |
+| Tiles | Rendered or encoded per `z/x/y` per style per version | Object storage plus CDN |
+| Live segment speeds | `segment_id`, time bucket, speed, confidence | In-memory store, time-series for history |
+| Historical speeds | Speed profile per segment per hour of week | Columnar storage, compiled into routing data |
+| Navigation sessions | Session, route, last position | Short-lived KV with TTL |
+
+```mermaid
+erDiagram
+  NODE ||--o{ EDGE : "starts"
+  EDGE ||--o{ TURN_RESTRICTION : "from"
+  EDGE ||--o{ SPEED_SAMPLE : "observed"
+  EDGE ||--|| SPEED_PROFILE : "historical"
+  NODE {
+    bigint node_id
+    double lat
+    double lng
+    int cell_id
+  }
+  EDGE {
+    bigint edge_id
+    bigint from_node
+    bigint to_node
+    int length_m
+    int road_class
+    int speed_limit
+  }
+  TURN_RESTRICTION {
+    bigint from_edge
+    bigint to_edge
+    string kind
+  }
+  SPEED_SAMPLE {
+    bigint edge_id
+    timestamp bucket
+    float speed_kmh
+    int sample_count
+  }
+  SPEED_PROFILE {
+    bigint edge_id
+    string weekly_speeds
+  }
+```
+
+## Step 5: Map tiles
+
+### Tile pyramid
+
+The world (in Web Mercator projection) is a square. At **zoom 0** it is one 256 px tile; each zoom level splits every tile into four, so zoom z has `2^z x 2^z` tiles. A tile is addressed by `(z, x, y)`. The client computes which tiles cover the viewport and fetches them in parallel.
+
+### Raster versus vector tiles
+
+<Compare items={[
+  { title: 'Raster tiles', tagline: 'Pre-rendered PNG or JPEG images', points: ['Simple client: just draw images', 'Each style, language and screen density needs its own tile set', 'Blurry when zooming between levels, labels do not rotate', 'Still standard for satellite imagery'] },
+  { title: 'Vector tiles', tagline: 'Geometry and attributes, rendered on device (GPU)', points: ['Much smaller per area, one set serves many styles and languages', 'Smooth zoom, rotation and 3D tilt, crisp on any screen', 'Client can overzoom from a lower level (zoom 14 data shown at 18)', 'More client CPU and GPU, more complex renderer'] },
+]} />
+
+Modern apps use **vector tiles** (for example the Mapbox Vector Tile format, protobuf-encoded geometry per layer) for the base map and **raster tiles** for satellite imagery. Google Maps moved its apps to vector rendering years ago.
+
+### Tile pipeline
+
+1. Map data (roads, buildings, POIs) lands in a geospatial database after editing and validation.
+2. A batch pipeline **generalises** geometry per zoom (drops small roads at low zoom, simplifies lines), clips to tile boundaries, and encodes tiles.
+3. Tiles are written to object storage under a **versioned path**. Only tiles touched by an edit are regenerated.
+4. A **CDN** serves them; cache hit ratios are very high because everyone looks at similar popular areas. See [CDN](#/traffic-edge/cdn).
+5. Traffic is a separate, **small, frequently refreshed overlay** layer, so base tiles can be cached for days.
+
+## Step 6: Routing algorithms
+
+The road network is a weighted directed graph. Weight is **travel time**, not distance, and depends on time of day and traffic.
+
+### Dijkstra
+
+Dijkstra expands nodes in order of distance from the source using a priority queue. It is correct for non-negative weights but explores a **disc** around the origin: a cross-country route can settle tens of millions of nodes, taking seconds. Too slow at 12K queries per second.
+
+### A*
+
+A* adds a **heuristic** lower bound h(n) on remaining cost (for example straight-line distance divided by the maximum speed), expanding nodes by `g(n) + h(n)`. It explores an elongated ellipse toward the target rather than a disc, often several times faster. With **ALT** (A*, landmarks, triangle inequality), precomputed distances to a few landmark nodes give much tighter bounds.
+
+```python
+import heapq
+
+def a_star(graph, src, dst, h):
+    dist = {src: 0}
+    prev = {}
+    pq = [(h(src), src)]
+    while pq:
+        f, u = heapq.heappop(pq)
+        if u == dst:
+            break
+        if f - h(u) > dist[u]:
+            continue  # stale queue entry
+        for v, w in graph[u]:
+            nd = dist[u] + w
+            if nd < dist.get(v, float("inf")):
+                dist[v] = nd
+                prev[v] = u
+                heapq.heappush(pq, (nd + h(v), v))
+    return dist.get(dst), prev
+```
+
+Bidirectional search (from both ends, stopping when they meet) roughly halves the explored area again. Still not enough for continental queries.
+
+### Contraction hierarchies (CH)
+
+**Preprocessing**: rank nodes by importance (motorway junctions high, cul-de-sacs low). Contract nodes from least to most important: when removing node v, add a **shortcut edge** u to w for every pair of neighbours whose shortest path went through v, with the combined weight. The result is the original graph plus shortcuts, with a node order.
+
+**Query**: run a bidirectional Dijkstra where each side only relaxes edges going **upward** in the order. Both searches climb quickly to the motorway level and meet at the top. Queries settle only hundreds to a few thousand nodes and run in **milliseconds** on continental graphs. Shortcuts are unpacked into real edges for the final path.
+
+The catch: shortcuts bake in weights. When traffic changes weights, you must re-run preprocessing (minutes for a continent) or use **customizable** variants.
+
+### Customizable route planning (CRP) and multi-level overlays
+
+**CRP** (described by Microsoft Research and used in Bing Maps) splits preprocessing into two phases:
+
+1. **Metric-independent**: partition the graph into nested cells (for example with a balanced graph partitioner) once; boundaries depend only on topology.
+2. **Customisation**: for each cell, compute shortest-path costs between its **boundary nodes** under the current weights. This is fast and parallel per cell, so it can rerun every few minutes as traffic changes.
+
+A query searches fully only in the source and target cells and uses the precomputed boundary-to-boundary "clique" edges at higher levels in between. Customizable Contraction Hierarchies (CCH) achieve the same separation for CH.
+
+| Algorithm | Preprocessing | Query time (continental, order of magnitude) | Live traffic |
+| --- | --- | --- | --- |
+| Dijkstra | None | Seconds | Trivial |
+| Bidirectional A* with landmarks | Minutes, landmark distances | Tens to hundreds of ms | Easy (landmark bounds stay valid if weights only grow) |
+| Contraction hierarchies | Minutes to hours | Sub-millisecond to a few ms | Needs re-preprocessing or CCH |
+| CRP or multi-level overlay | Partition once, customise in seconds to minutes | Milliseconds | Designed for it |
+
+### Graph partitioning across servers
+
+A worldwide graph with overlay data does not fit comfortably on one machine and creates huge failure domains, so routing servers are **partitioned by region**:
+
+- Partition the planet into regions along natural cuts (borders, water, sparse areas) so few edges cross partitions.
+- Each routing server loads one region's graph plus a **global coarse overlay** of the motorway network and boundary-node cliques.
+- Most queries are local (within one region). Long queries use the overlay to connect source region and target region.
+- Each region is replicated for throughput and availability.
+
+```mermaid
+flowchart TB
+  Q["Route query A to B"] --> RT["Route router"]
+  RT -->|"same region"| R1["Region shard · Europe West"]
+  RT -->|"cross region"| OV["Overlay service · boundary cliques"]
+  OV --> R1
+  OV --> R2["Region shard · Europe Central"]
+  subgraph Prep["Offline preprocessing"]
+    G[("Raw road graph")] --> PART["Partitioner"]
+    PART --> CUST["Customiser · per cell"]
+  end
+  TR["Traffic speeds"] --> CUST
+  CUST --> R1
+  CUST --> R2
+  CUST --> OV
+```
+
+## Step 7: Live traffic ingestion
+
+1. **Collect**: phones that opted in send batched GPS points (position, time, speed, heading) every few seconds while navigating or with location history enabled.
+2. **Anonymise**: strip identity at ingest, rotate session IDs, drop the start and end of trips so homes are not revealed.
+3. **Ingest**: points go through an API tier into a partitioned log such as Kafka, keyed by **geographic cell** so one consumer sees all points for an area. See [Kafka Deep Dive](#/communication/kafka-deep-dive).
+4. **Map-matching**: raw GPS is noisy (tens of metres in cities). A **hidden Markov model** matcher snaps a sequence of points to the most likely sequence of road segments, considering distance to the road and plausible transitions.
+5. **Aggregate**: per segment and per 1 to 2 minute window, compute a robust speed (median, trimmed mean), weighted by sample count and recency. Discard outliers (a parked car, a cyclist on a road, a bus stopping).
+6. **Fuse**: blend live speed with the **historical profile** for that segment and time of week when samples are sparse; add incident reports and road closures.
+7. **Publish**: new segment speeds go to the routing customiser (new weights), the ETA service and the traffic tile layer.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as Phones
+  participant I as Ingest API
+  participant K as Kafka by cell
+  participant M as Map matcher
+  participant A as Speed aggregator
+  participant S as Speed store
+  participant C as Route customiser
+  P->>I: batched GPS points
+  I->>I: strip identity, validate
+  I--)K: append keyed by cell
+  K--)M: consume points
+  M->>M: HMM snap to segments
+  M--)A: segment, speed, time
+  A->>A: 2 min window, median, outlier drop
+  A->>S: write live speeds
+  S--)C: changed segments
+  C->>C: re-customise affected cells
+```
+
+## Step 8: ETA prediction
+
+The route's ETA is not just the sum of current edge speeds:
+
+- **Time-dependent weights**: a 40 minute drive starting now will reach later segments 30 minutes in the future, when traffic may differ. Use **forecast speeds** for the time each segment will be reached.
+- **Signals**: live speeds, historical profiles by hour and day, incidents, weather, events, and turn delays (left turns across traffic, traffic lights).
+- **ML models**: a learned model corrects the physics-style estimate. DeepMind and Google described using **graph neural networks** over road "supersegments" to improve Google Maps ETAs.
+- **Evaluation**: compare predicted with actual arrival times over completed trips; track errors per region and road type.
+
+## Step 9: Navigation and rerouting
+
+```mermaid
+stateDiagram-v2
+  [*] --> Planning
+  Planning --> Navigating: route accepted
+  Navigating --> Navigating: progress ping, on route
+  Navigating --> OffRoute: deviation beyond threshold
+  OffRoute --> Rerouting: confirmed for several pings
+  OffRoute --> Navigating: back on route
+  Rerouting --> Navigating: new route sent
+  Navigating --> Rerouting: faster route found
+  Navigating --> Arrived: within destination radius
+  Navigating --> OfflineMode: network lost
+  OfflineMode --> Navigating: network back
+  Arrived --> [*]
+```
+
+- **On-device first**: the client has the route geometry and instructions, so it tracks progress, gives voice prompts and detects deviation locally, even without network.
+- **Deviation detection**: if map-matched position leaves the route for more than a short distance or time, request a **reroute from the current position and heading** (so it does not suggest a U-turn on a motorway).
+- **Proactive rerouting**: the server periodically re-evaluates the active route with fresh traffic and pushes a faster alternative if it saves a meaningful amount of time (with hysteresis so routes do not flip back and forth).
+- **Session state** lives in a short-TTL store so any server can handle the next ping.
+
+<Walkthrough
+  title="Navigation: a crash ahead triggers a reroute"
+  height={400}
+  nodes={[
+    { id: 'phone', label: 'Driver phone', sub: 'navigating', x: 9, y: 50, kind: 'client' },
+    { id: 'ingest', label: 'Ingest API', sub: 'pings, anonymised', x: 32, y: 15, kind: 'service' },
+    { id: 'kafka', label: 'Kafka', sub: 'keyed by cell', x: 58, y: 15, kind: 'queue' },
+    { id: 'agg', label: 'Traffic pipeline', sub: 'map-match, aggregate', x: 86, y: 15, kind: 'worker' },
+    { id: 'speeds', label: 'Speed store', sub: 'live segment speeds', x: 86, y: 50, kind: 'cache' },
+    { id: 'nav', label: 'Navigation service', sub: 'session state', x: 32, y: 82, kind: 'service' },
+    { id: 'route', label: 'Routing shard', sub: 'CRP overlay', x: 70, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'phone', to: 'ingest', label: 'batch of 5 GPS points', detail: 'Phones ahead of our driver send batched points. The ingest tier strips identity and validates timestamps and accuracy.' },
+    { from: 'ingest', to: 'kafka', label: 'append, key = cell', detail: 'Keying by geographic cell means one consumer partition sees all points for that stretch of motorway.' },
+    { from: 'kafka', to: 'agg', label: 'consume', detail: 'The map matcher snaps points to road segments. The aggregator sees speeds on segment 88213 drop from 105 to 12 km per hour within two minutes.' },
+    { from: 'agg', to: 'speeds', label: 'segment 88213: 12 km/h', tone: 'warn', detail: 'With enough samples and an incident report, the new speed is published with high confidence. Affected overlay cells are re-customised.' },
+    { from: 'phone', to: 'nav', label: 'progress ping', detail: 'Our driver is still 6 km before the slowdown. The navigation service loads the session and re-evaluates the remaining route.' },
+    { from: 'nav', to: 'route', label: 'route(current pos, heading)', detail: 'The query starts from the current position and heading so it never suggests an immediate U-turn.' },
+    { from: 'route', to: 'speeds', label: 'read new weights', detail: 'The routing shard already has refreshed cell weights. The old route now costs 18 minutes more than an alternative via the next exit.' },
+    { from: 'route', to: 'nav', label: 'alt route saves 14 min', tone: 'ok', detail: 'The saving is above the hysteresis threshold, so it is worth interrupting the driver.' },
+    { from: 'nav', to: 'phone', label: 'push reroute + new ETA', tone: 'ok', detail: 'The client receives the new polyline and instructions, announces the change by voice and continues tracking on device.' },
+  ]}
+/>
+
+## Step 10: Offline maps
+
+- The user selects a region; the server builds or serves a **prebuilt package**: vector tiles for that area up to a zoom level, a **compiled routing graph** with preprocessing, place data for search, and a version.
+- The client routes **on device** with the same algorithms (CH or similar) on a much smaller graph, without live traffic but with historical speed profiles.
+- **Updates**: packages are versioned; the client downloads **diffs** periodically over Wi-Fi and expires stale packages (roads change).
+- Cross-boundary routes that leave the downloaded area fall back to online routing when connectivity returns.
+
+## Step 11: High-level architecture
+
+```mermaid
+flowchart LR
+  C([Mobile and web clients]) --> CDN["CDN · tiles"]
+  C --> GW["API gateway"]
+  subgraph Serving["Online serving"]
+    DIR["Directions service"]
+    NAV["Navigation service"]
+    ETA["ETA service"]
+    RR["Route router"]
+    RS["Routing shards · per region"]
+  end
+  subgraph Traffic["Live traffic"]
+    ING["Ingest API"]
+    K[["Kafka"]]
+    MM["Map matcher"]
+    AGG["Speed aggregator"]
+    SP[("Live speeds")]
+  end
+  subgraph Offline["Offline pipelines"]
+    MD[("Map data")]
+    TB["Tile builder"]
+    GB["Graph builder and partitioner"]
+    OS[("Object storage")]
+  end
+  GW --> DIR --> RR --> RS
+  GW --> NAV --> RR
+  DIR --> ETA
+  NAV --> ETA
+  GW --> ING --> K --> MM --> AGG --> SP
+  SP --> RS
+  SP --> ETA
+  MD --> TB --> OS
+  MD --> GB --> RS
+  CDN --> OS
+```
+
+## Scaling, caching and sharding
+
+- **Tiles**: CDN with versioned immutable URLs, origin shield, and on-demand rendering only for rarely requested high-zoom raster tiles.
+- **Routing**: shards by region, replicated; stateless query servers with the graph memory-mapped. Scale replicas per region by demand (cities at rush hour).
+- **Route caching**: exact A to B repeats are rare, but popular origin and destination pairs (airport to downtown) and the cell-to-cell overlay results can be cached for the current traffic epoch.
+- **Traffic pipeline**: Kafka partitions by cell, consumers scale horizontally; aggregations are windowed stream jobs. See [Time-Series Databases](#/data-storage/time-series-databases).
+- **Client-side work** is a major scaling lever: rendering vector tiles, tracking progress and detecting deviation on device removes most server load.
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Routing shard down | Routes in a region fail | Replicas, fallback to coarser overlay, client keeps current route |
+| Traffic pipeline lag | ETAs and reroutes based on old data | Fall back to historical profiles, show lower confidence |
+| Bad map data release | Wrong turns, closed roads routed | Validation, staged rollout by region, fast rollback to previous version |
+| GPS spoofing or bad data | Fake traffic jams | Outlier detection, require many independent devices, rate-limit per device |
+| Network loss mid-drive | No updates | On-device navigation and rerouting with cached graph |
+| CDN outage | Map does not render | Multi-CDN, client tile cache |
+
+## Trade-offs
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Tile format | Vector base map, raster imagery | Raster everywhere is heavier and inflexible |
+| Routing | CRP or customizable CH | Plain Dijkstra or A* is too slow at continental scale |
+| Traffic freshness | 1 to 2 minute windows | Per-ping updates are noisy and expensive |
+| Partitioning | By geographic region with overlay | Whole-planet graph per server is large and a huge blast radius |
+| Navigation logic | On device with server assistance | Server-only breaks without network and adds latency |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Tiles are static, versioned and CDN-friendly, so rendering scales cheaply',
+    'Hierarchical routing turns continental queries into milliseconds',
+    'Separating topology preprocessing from weight customisation makes live traffic practical',
+    'On-device navigation survives network loss and reduces server load',
+  ]}
+  cons={[
+    'Heavy offline pipelines for tiles, graphs and preprocessing',
+    'Traffic quality depends on enough opted-in devices in an area',
+    'Location data is privacy-sensitive and needs strict anonymisation',
+    'Map data errors directly cause bad routes and safety risks',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Google Maps** uses crowd-sourced location data for live traffic and has described, with DeepMind, using graph neural networks to improve ETA predictions.
+- **Bing Maps** used **Customizable Route Planning**, developed at Microsoft Research.
+- Open source routers such as **OSRM** (contraction hierarchies and multi-level Dijkstra), **GraphHopper** and **Valhalla** run on OpenStreetMap data.
+- **Mapbox** created the widely adopted Mapbox Vector Tile specification; **OpenStreetMap** provides the open map data many services build on.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Learned ETAs**: graph neural networks and other deep models trained on historical trips are now common for arrival time prediction.
+- **Immersive and 3D views** combine vector tiles with photogrammetry and imagery, pushing more rendering to the device GPU.
+- **Eco-friendly and EV routing**: route costs include fuel or energy use and charger stops, a multi-criteria problem beyond pure time.
+- **Cloud-native vector tile formats** such as PMTiles let a whole tile set live in one object-storage file served by HTTP range requests.
+- **Privacy techniques** such as aggregation thresholds and differential privacy for location-derived data.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **national road atlas, a taxi radio and an experienced driver**. The atlas pages (tiles) are printed in advance at several zoom levels and handed out everywhere. The experienced driver knows the motorways by heart and only thinks about small streets near the start and end (contraction hierarchies). The taxi radio (location pings) tells everyone where traffic is jammed, so the driver adjusts the plan mid-journey (rerouting), and if the radio goes silent the driver still has the atlas in the glovebox (offline maps).
+</Callout>
+
+## Interview questions
+
+<QA q="How are map tiles organised and why do they scale so well?">
+The world in Web Mercator is a square; zoom 0 is one tile and each zoom level splits every tile into four, so zoom z has 2 to the power z tiles on each axis, addressed by z, x and y. The client computes which tiles cover the viewport and fetches them in parallel. Tiles are generated offline, written to object storage under versioned URLs and served by a CDN with long cache lifetimes. Because everyone views the same tiles for an area, hit ratios are very high and the origin sees little traffic. Live data like traffic is a separate small overlay so the base tiles can stay cached.
+</QA>
+
+<QA q="Why use vector tiles instead of raster tiles?">
+Vector tiles send geometry and attributes, and the device renders them with the GPU. They are smaller, one tile set supports many styles, languages and screen densities, and the map can rotate, tilt and zoom smoothly with labels that stay upright. The client can overzoom from zoom 14 data to street level. The costs are a more complex client renderer and more device work. Raster is still used for satellite imagery and very simple clients.
+</QA>
+
+<QA q="Why is Dijkstra not enough, and how do contraction hierarchies help?">
+Dijkstra explores every node closer than the target, so a long route settles tens of millions of nodes, taking seconds per query, which is far too slow at thousands of queries per second. Contraction hierarchies preprocess the graph by ordering nodes by importance and adding shortcut edges that preserve shortest paths when less important nodes are removed. A query runs bidirectional Dijkstra that only goes upward in importance, so both searches climb to the motorway level quickly and meet, settling only a few hundred or thousand nodes and finishing in milliseconds. Shortcuts are unpacked to produce the actual path.
+</QA>
+
+<QA q="How do you combine fast preprocessed routing with live traffic?">
+Plain CH bakes weights into shortcuts, so traffic changes would require re-preprocessing. Use a **customizable** approach: CRP or customizable CH separate a metric-independent phase (partitioning or node ordering, done rarely) from a fast customisation phase that recomputes cell boundary costs from current weights, in parallel per cell, every few minutes. Only cells whose segments changed need recomputing. Queries then use fresh weights. For time-dependent forecasts, use predicted speeds for when each segment will be reached.
+</QA>
+
+<QA q="How do you turn millions of GPS pings into traffic speeds?">
+Ingest batched pings into a log partitioned by geographic cell. Map-match each device's sequence of points to road segments with a hidden Markov model that balances closeness to the road against plausible transitions. Aggregate per segment over short windows using robust statistics, dropping outliers such as parked cars or slow non-car traffic, and require enough independent samples. Blend with historical profiles when data is sparse, add incident reports, and publish segment speeds to routing, ETA and the traffic layer. Strip identity early and drop trip endpoints for privacy.
+</QA>
+
+<QA q="How would you predict an accurate ETA?">
+Compute a baseline by summing segment travel times, using **forecast speeds** for the time the car will actually reach each segment, plus turn and intersection delays. Then correct it with an ML model trained on historical trips that uses features such as live and historical speeds, time of day, day of week, weather, incidents and road class. Graph neural networks over groups of adjacent segments capture how congestion propagates. Continuously measure errors against actual arrival times by region and retrain.
+</QA>
+
+<QA q="How does rerouting work during navigation?">
+The client tracks position against the route locally. If the map-matched position leaves the route for longer than a threshold, it requests a reroute starting from the current position and heading. Separately, the server periodically re-evaluates the active route with fresh traffic and pushes a faster alternative when the saving exceeds a threshold, with hysteresis so the route does not flip back and forth. If the network is lost, the client keeps navigating with its cached route and can reroute on device using offline data if downloaded.
+</QA>
+
+<QA q="How do you partition a planet-scale road graph across servers?">
+Partition by region along natural cuts so few edges cross boundaries, using a graph partitioner that balances size and minimises cut edges. Each routing shard holds one region's detailed graph, and a global overlay holds the boundary nodes and precomputed costs between them, plus the major road network. A router sends local queries to one shard; long queries search locally in the source and target regions and use the overlay in between. Replicate each shard for throughput and isolate failures to a region.
+</QA>
+
+<QA q="How do offline maps work?">
+The server builds per-region packages containing vector tiles up to a zoom level, a compiled and preprocessed routing graph, place search data and historical speed profiles. The client downloads the package, routes and searches on device with the same algorithms, and receives versioned diffs periodically. Packages expire after some time because roads change. When the device is online again, live traffic and server routing take over.
+</QA>
+
+<Callout type="key">
+Google Maps = **CDN-served versioned tiles, hierarchical routing with customisable weights, and a streaming traffic pipeline feeding ETAs and reroutes**. In interviews, explain the tile pyramid, why Dijkstra fails and how contraction hierarchies or CRP fix it, how pings become segment speeds, and how navigation stays robust on device.
+</Callout>

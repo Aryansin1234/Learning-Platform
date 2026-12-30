@@ -1,0 +1,462 @@
+export const meta = {
+  title: 'Concurrency for LLD',
+  summary: 'Threads, locks, atomics, visibility, deadlocks, queues, thread pools and virtual threads: the concurrency toolkit every machine-coding round expects.',
+  level: 'Intermediate',
+  tags: ['LLD', 'concurrency', 'threads', 'locks', 'CAS', 'volatile', 'deadlock', 'ExecutorService', 'virtual threads', 'Java'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Almost every LLD question (parking lot, booking system, rate limiter, cache) ends with "now make it thread-safe". You need to spot the **shared mutable state**, name the **race** (check-then-act, read-modify-write), and pick the lightest tool that fixes it: **immutability**, **atomics and CAS**, **locks**, or **concurrent collections**. Then avoid **deadlocks**, bound your **thread pools** and know where **virtual threads** (Java 21) change the picture.
+</Callout>
+
+## Definition
+
+**Concurrency** is structuring a program so several tasks make progress in overlapping time. **Parallelism** is actually running them at the same instant on several cores. A web server handling 1,000 requests on 8 cores is concurrent and parallel; a single-core event loop is concurrent but not parallel.
+
+In LLD interviews, concurrency means one thing in practice: **several threads touching the same objects**, and your design must stay correct when they do.
+
+## Step 1: Requirements (what the interviewer checks)
+
+- You can **identify shared mutable state** in your design (spot occupancy, seat count, cache map, token count).
+- You can **name the race**: lost update, check-then-act, or stale read.
+- You pick a **correct and proportionate fix** and can say what it costs (contention, latency, complexity).
+- You know how to run work in the background **safely**: bounded pools, queues, timeouts, shutdown.
+- You know what changes when state moves **out of one JVM** (database, Redis), because locks no longer help.
+
+## Step 2: Building blocks
+
+### Threads vs processes
+
+| | Process | Platform thread | Virtual thread (Java 21) |
+| --- | --- | --- | --- |
+| Memory | Own address space | Shares the process heap | Shares the heap; stack lives on the heap |
+| Cost to create | High (fork, page tables) | About 1 MB stack, OS scheduled | A few hundred bytes to KBs, JVM scheduled |
+| Communication | IPC: pipes, sockets, shared memory | Shared objects (needs synchronisation) | Same as platform threads |
+| Failure isolation | A crash stays inside the process | One bad thread can corrupt shared state | Same as platform threads |
+| Typical count | Tens | Hundreds to a few thousand | Millions |
+
+Threads are cheaper and share memory, which is exactly why they are dangerous: two threads can read and write the same field.
+
+### The two kinds of race
+
+- **Read-modify-write**: `count++` is really read, add one, write. Two threads both read 5 and both write 6. One increment is lost.
+- **Check-then-act**: `if (seat.isFree()) seat.book(user)`. Both threads see free, both book. The check is stale by the time you act.
+
+### Visibility
+
+Even without a race on the same step, one thread may **not see** another thread's write. CPUs cache values in registers and core caches, and the JIT may reorder or hoist reads. The Java Memory Model only guarantees visibility across a **happens-before** edge: unlocking a monitor, writing a `volatile`, starting or joining a thread, or completing a `Future`.
+
+## Step 3: The toolkit as a class diagram
+
+```mermaid
+%% The java.util.concurrent types you will reach for most often
+classDiagram
+  direction TB
+  class Lock {
+    <<interface>>
+    +lock()
+    +tryLock(long, TimeUnit) boolean
+    +unlock()
+  }
+  class ReentrantLock
+  class ReadWriteLock {
+    <<interface>>
+    +readLock() Lock
+    +writeLock() Lock
+  }
+  class ReentrantReadWriteLock
+  class AtomicInteger {
+    +get() int
+    +compareAndSet(int, int) boolean
+    +incrementAndGet() int
+  }
+  class BlockingQueue~E~ {
+    <<interface>>
+    +put(E)
+    +take() E
+    +offer(E, long, TimeUnit) boolean
+  }
+  class ArrayBlockingQueue~E~
+  class ExecutorService {
+    <<interface>>
+    +submit(Callable) Future
+    +shutdown()
+    +close()
+  }
+  class ThreadPoolExecutor
+  class CompletableFuture~T~ {
+    +supplyAsync(Supplier, Executor)$
+    +thenCombine(other, fn)
+    +orTimeout(long, TimeUnit)
+    +join() T
+  }
+  Lock <|.. ReentrantLock
+  ReadWriteLock <|.. ReentrantReadWriteLock
+  ReentrantReadWriteLock ..> Lock : provides two
+  BlockingQueue <|.. ArrayBlockingQueue
+  ExecutorService <|.. ThreadPoolExecutor
+  ThreadPoolExecutor --> BlockingQueue : work queue
+  ExecutorService ..> CompletableFuture : runs stages
+```
+
+```mermaid
+%% Java thread lifecycle (Thread.State)
+stateDiagram-v2
+  [*] --> NEW
+  NEW --> RUNNABLE: start()
+  RUNNABLE --> BLOCKED: waiting for a monitor
+  BLOCKED --> RUNNABLE: monitor acquired
+  RUNNABLE --> WAITING: wait() / join() / park()
+  WAITING --> RUNNABLE: notify() / unpark()
+  RUNNABLE --> TIMED_WAITING: sleep(ms) / wait(ms)
+  TIMED_WAITING --> RUNNABLE: timeout or notify
+  RUNNABLE --> TERMINATED: run() returns
+  TERMINATED --> [*]
+```
+
+## Step 4: Key flows
+
+### A lost update, step by step
+
+```mermaid
+%% Two threads run count++ at the same time: one update vanishes
+sequenceDiagram
+  participant T1 as Thread 1
+  participant M as count field
+  participant T2 as Thread 2
+  T1->>M: read count = 5
+  T2->>M: read count = 5
+  T1->>T1: compute 5 + 1
+  T2->>T2: compute 5 + 1
+  T1->>M: write 6
+  T2->>M: write 6
+  Note over M: expected 7, got 6
+```
+
+### Two threads booking the last seat
+
+The same problem in a booking system, first broken, then fixed with compare-and-set in memory and with an optimistic lock in the database.
+
+<Walkthrough
+  title="Last seat: race, then CAS and optimistic locking"
+  height={340}
+  nodes={[
+    { id: 'a', label: 'Thread A', sub: 'user Asha', x: 12, y: 22, kind: 'client' },
+    { id: 'b', label: 'Thread B', sub: 'user Ben', x: 12, y: 78, kind: 'client' },
+    { id: 'seat', label: 'Seat 14C', sub: 'AtomicReference', x: 50, y: 50, kind: 'cache' },
+    { id: 'db', label: 'seats table', sub: 'version column', x: 86, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'a', to: 'seat', label: 'isFree() → true', detail: 'Broken version. Thread A checks the seat and sees it free.' },
+    { from: 'b', to: 'seat', label: 'isFree() → true', tone: 'warn', detail: 'Thread B checks a moment later, before A has written anything. It also sees free.' },
+    { from: 'a', to: 'seat', label: 'holder = Asha', detail: 'A acts on its check and writes itself as holder.' },
+    { from: 'b', to: 'seat', label: 'holder = Ben (overwrites)', tone: 'bad', detail: 'B acts on its stale check and overwrites A. Both users were told they got the seat: a classic check-then-act race.' },
+    { from: 'a', to: 'seat', label: 'compareAndSet(null, Asha)', detail: 'Fixed version. Check and write become one atomic CPU instruction: set the holder only if it is still null.' },
+    { from: 'seat', to: 'a', label: 'true', tone: 'ok', detail: 'A wins. The seat now holds Asha.' },
+    { from: 'b', to: 'seat', label: 'compareAndSet(null, Ben)', detail: 'B tries the same atomic operation.' },
+    { from: 'seat', to: 'b', label: 'false → sold out', tone: 'bad', detail: 'The expected value null no longer matches, so the CAS fails. B tells Ben the seat is gone. No lock was ever taken.' },
+    { from: 'a', to: 'db', label: 'UPDATE … WHERE version = 7', detail: 'Across many app servers an in-memory CAS is not enough. The same idea in SQL: update only if the row version is unchanged.' },
+    { from: 'db', to: 'a', label: '1 row updated (B gets 0)', tone: 'ok', detail: 'Exactly one request sees one affected row. The other sees zero rows and retries or fails. That is optimistic locking.' },
+  ]}
+/>
+
+## Step 5: Patterns and idioms
+
+| Pattern | What it is | Use when |
+| --- | --- | --- |
+| Immutability | `record`s and final fields, no setters | Value objects (Money, Ticket). Immutable objects are thread-safe for free |
+| Thread confinement | Only one thread ever touches the object | Per-request objects, `ThreadLocal`, actor-style owners |
+| Monitor object | All access through `synchronized` methods of one object | Small objects with simple invariants |
+| Producer-consumer | Producers `put` into a bounded queue, consumers `take` | Decoupling rates, background jobs, backpressure |
+| Thread pool | Fixed set of workers pulling from a queue | Reusing threads, capping concurrency |
+| Optimistic concurrency | Read version, write only if unchanged, retry | Low contention; distributed state |
+| Actor / single writer | One thread owns the state; others send messages | Elevator car, order book, game loop |
+
+## Step 6: Core code
+
+### Mutual exclusion: synchronized and ReentrantLock
+
+```java
+class Counter {
+    private int count;
+    void incrementBroken() { count++; }              // read, add, write: not atomic
+    synchronized void increment() { count++; }       // one thread at a time; also gives visibility
+    synchronized int get() { return count; }         // reads must be synchronized too
+}
+```
+
+```java
+class Account {
+    private final ReentrantLock lock = new ReentrantLock();
+    private long balanceCents;
+
+    boolean withdraw(long cents) throws InterruptedException {
+        if (!lock.tryLock(100, TimeUnit.MILLISECONDS)) return false;   // give up instead of waiting forever
+        try {
+            if (balanceCents < cents) return false;
+            balanceCents -= cents;
+            return true;
+        } finally {
+            lock.unlock();                                              // always in finally
+        }
+    }
+}
+```
+
+`ReentrantLock` adds what `synchronized` lacks: `tryLock` with timeout, interruptible waits, optional fairness and several `Condition` objects. Use `synchronized` by default; reach for `ReentrantLock` when you need one of those.
+
+### Many readers, few writers: ReadWriteLock
+
+```java
+class RouteTable {
+    private final ReadWriteLock rw = new ReentrantReadWriteLock();
+    private final Map<String, String> routes = new HashMap<>();
+
+    String lookup(String path) {
+        rw.readLock().lock();
+        try { return routes.get(path); } finally { rw.readLock().unlock(); }
+    }
+
+    void update(String path, String target) {
+        rw.writeLock().lock();
+        try { routes.put(path, target); } finally { rw.writeLock().unlock(); }
+    }
+}
+```
+
+Readers run in parallel; a writer waits for all readers to leave. It only pays off when reads clearly dominate and the read section is not trivial. For simple maps, `ConcurrentHashMap` is usually faster.
+
+### Atomics and CAS
+
+```java
+class SeatInventory {
+    private final AtomicInteger seatsLeft;
+    SeatInventory(int seats) { this.seatsLeft = new AtomicInteger(seats); }
+
+    boolean book() {
+        while (true) {
+            int current = seatsLeft.get();
+            if (current == 0) return false;                           // sold out
+            if (seatsLeft.compareAndSet(current, current - 1)) return true;
+            // another thread changed it first: loop and re-read
+        }
+    }
+}
+```
+
+**CAS** (compare-and-set) says: "write the new value only if the field still holds what I last read". It is a single hardware instruction, so it never blocks. Under heavy contention the retry loop spins, which is why `LongAdder` (striped counters) beats `AtomicLong` for hot counters such as metrics.
+
+### Visibility: volatile
+
+```java
+class Poller implements Runnable {
+    private volatile boolean running = true;        // without volatile the loop may never see false
+
+    public void run() { while (running) poll(); }
+    void stop()       { running = false; }
+}
+```
+
+`volatile` guarantees **visibility and ordering**, not atomicity. `volatile int count; count++` is still a race. Use it for flags and for safely publishing an immutable object reference.
+
+### Deadlock and how to prevent it
+
+A deadlock needs all four **Coffman conditions** at once: mutual exclusion, hold and wait, no preemption, circular wait. Break any one and deadlock is impossible. The usual fix is to break **circular wait** with a global lock order:
+
+```java
+void transfer(Account from, Account to, long cents) {
+    Account first  = from.id() < to.id() ? from : to;   // always lock the lower id first
+    Account second = first == from ? to : from;
+    synchronized (first) {
+        synchronized (second) {
+            from.debit(cents);
+            to.credit(cents);
+        }
+    }
+}
+```
+
+Other options: `tryLock` with timeout and back off (breaks hold and wait), a single coarse lock, or avoid holding a lock while calling foreign code (listeners, network).
+
+### Producer-consumer with BlockingQueue
+
+```java
+BlockingQueue<Order> queue = new ArrayBlockingQueue<>(1_000);   // bounded = backpressure
+
+Runnable producer = () -> {
+    for (Order o : incomingOrders()) queue.put(o);              // blocks when full
+};
+
+Runnable consumer = () -> {
+    while (!Thread.currentThread().isInterrupted()) {
+        Order o = queue.take();                                 // blocks when empty
+        process(o);
+    }
+};
+```
+
+(`put` and `take` throw `InterruptedException`; handle it by restoring the interrupt flag and exiting.)
+
+### Thread pools and ExecutorService
+
+```java
+ExecutorService pool = new ThreadPoolExecutor(
+    8, 8, 0L, TimeUnit.MILLISECONDS,
+    new ArrayBlockingQueue<>(500),                   // bounded work queue
+    new ThreadPoolExecutor.CallerRunsPolicy());      // when full, slow the caller down
+
+Future<Report> f = pool.submit(() -> buildReport(accountId));
+Report r = f.get(2, TimeUnit.SECONDS);               // never wait without a timeout
+
+pool.shutdown();
+pool.awaitTermination(10, TimeUnit.SECONDS);
+```
+
+Avoid `Executors.newFixedThreadPool` and `newCachedThreadPool` in production code reviews: the first has an **unbounded queue** (memory grows forever under load), the second creates **unbounded threads**.
+
+### Composing async work: CompletableFuture
+
+```java
+CompletableFuture<User> user =
+    CompletableFuture.supplyAsync(() -> userClient.get(id), ioPool);
+CompletableFuture<List<Order>> orders =
+    CompletableFuture.supplyAsync(() -> orderClient.recent(id), ioPool);
+
+Profile profile = user.thenCombine(orders, Profile::new)     // run both in parallel, then merge
+    .orTimeout(500, TimeUnit.MILLISECONDS)
+    .exceptionally(ex -> Profile.empty(id))                  // fallback on error or timeout
+    .join();
+```
+
+Pass your own executor. Without it, stages run on the shared `ForkJoinPool.commonPool()`, and a blocking call there starves everything else.
+
+### Virtual threads (Java 21)
+
+```java
+try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (String url : urls) {
+        exec.submit(() -> httpClient.send(request(url), BodyHandlers.ofString()));
+    }
+}   // close() waits for all tasks to finish
+```
+
+A virtual thread **unmounts** from its carrier OS thread whenever it blocks on I/O, so you can write simple blocking code and still run a million concurrent tasks. Rules of thumb: one virtual thread per task, never pool them, and limit access to scarce resources (a DB with 50 connections) with a `Semaphore`, not with pool size. They help **I/O-bound** work; CPU-bound work still needs about one thread per core.
+
+### ConcurrentHashMap: use the atomic methods
+
+```java
+ConcurrentHashMap<String, LongAdder> hits = new ConcurrentHashMap<>();
+hits.computeIfAbsent(path, k -> new LongAdder()).increment();   // atomic create + increment
+
+if (!sessions.containsKey(id)) sessions.put(id, s);   // race: two calls, not atomic
+sessions.putIfAbsent(id, s);                          // atomic
+
+wordCounts.merge(word, 1, Integer::sum);              // atomic read-modify-write
+```
+
+`ConcurrentHashMap` locks per bin, so different keys rarely contend, and reads take no lock at all. Keep the lambdas passed to `compute` short and side-effect free: they run while the bin is locked.
+
+## Step 7: Choosing the right tool
+
+| Situation | Reach for | Why not something heavier |
+| --- | --- | --- |
+| Shared value object | Immutability (`record`) | No locks needed at all |
+| One counter or reference | `AtomicInteger`, `AtomicReference`, `LongAdder` | Lock-free, no blocking |
+| Invariant across several fields | `synchronized` or `ReentrantLock` | Atomics cannot update two fields together |
+| Read-heavy shared map | `ConcurrentHashMap` | Per-bin locking beats one big lock |
+| Hand work to other threads | `BlockingQueue` + `ExecutorService` | Built-in blocking and backpressure |
+| Fan out I/O calls | `CompletableFuture` or virtual threads | Parallel waits without callback spaghetti |
+| State shared across servers | DB conditional update, Redis Lua, distributed lock | In-JVM locks do not cross processes |
+
+<Compare items={[
+  { title: 'Pessimistic locking', tagline: 'Lock first, then work', points: ['`synchronized`, `ReentrantLock`, `SELECT … FOR UPDATE`', 'No wasted work, simple reasoning', 'Threads block; risk of deadlock', 'Best under high contention'] },
+  { title: 'Optimistic concurrency', tagline: 'Work first, verify at write', points: ['CAS, version columns, ETags', 'Never blocks; scales with readers', 'Retries waste work when contention is high', 'Best when conflicts are rare'] },
+]} />
+
+## Step 8: Extensions
+
+- **Structured concurrency**: treat a group of subtasks as one unit that succeeds, fails or is cancelled together (`StructuredTaskScope`, preview in recent JDKs).
+- **Scoped values**: an immutable, cheaper replacement for `ThreadLocal` that works well with millions of virtual threads.
+- **Distributed locks**: Redis `SET key value NX PX 30000` with a fencing token, or ZooKeeper / etcd leases, when several services share a resource.
+- **Lock-free data structures**: `ConcurrentLinkedQueue`, `ConcurrentSkipListMap`, disruptor-style ring buffers for very low latency.
+
+## What's new
+
+<Callout type="trend">
+- **Virtual threads** (final in Java 21) make thread-per-request cheap again. Java 24 removed the main pitfall: `synchronized` blocks no longer **pin** a virtual thread to its carrier, so old code with monitors scales properly.
+- **Scoped values** were finalised in Java 25, and **structured concurrency** keeps maturing as a preview API, so fan-out code can cancel siblings automatically on failure.
+- Frameworks (Spring Boot, Helidon, Quarkus) can now run request handling on virtual threads with one config switch, which moves the bottleneck from thread count to downstream limits such as DB connections.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **shared kitchen**. Cooks are threads, the fridge is shared memory. Two cooks both seeing one egg left and both planning an omelette is check-then-act. A lock is a key to the fridge: safe, but cooks queue. CAS is grabbing the egg only if it is still there, and picking something else if not. A deadlock is two cooks each holding the pan the other one needs. A thread pool is a fixed kitchen staff working through an order rail (the blocking queue).
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between synchronized and ReentrantLock?">
+Both give mutual exclusion and the same memory visibility guarantees, and both are reentrant (the same thread can lock again).
+
+- `synchronized` is a language keyword: block-structured, released automatically even on exceptions, impossible to forget to unlock.
+- `ReentrantLock` is a class: you must `unlock()` in `finally`, but you gain `tryLock()` with a timeout, `lockInterruptibly()`, optional fairness and multiple `Condition` queues.
+
+Default to `synchronized`. Choose `ReentrantLock` when you need timeouts (to avoid deadlocks), interruptibility or several wait conditions, such as separate notFull and notEmpty conditions in a bounded buffer.
+</QA>
+
+<QA q="What does volatile guarantee, and why does volatile count++ still break?">
+`volatile` guarantees that every read sees the latest write by any thread, and it stops the compiler and CPU from reordering memory operations around it. It does **not** make compound actions atomic. `count++` is a read, an add and a write; two threads can both read 5 and both write 6. Use `AtomicInteger.incrementAndGet()`, `LongAdder`, or a lock for that. Good uses of `volatile`: a stop flag, or publishing a reference to an immutable object.
+</QA>
+
+<QA q="What is CAS, and what is the ABA problem?">
+Compare-and-set atomically writes a new value only if the current value equals an expected value; it returns whether it succeeded. Lock-free algorithms read, compute, then CAS and retry on failure.
+
+**ABA**: a thread reads A, another thread changes it to B and back to A, and the first thread's CAS succeeds even though the state changed in between. It matters for pointer-based structures (a node freed and reused). Fix it with a version stamp alongside the value: `AtomicStampedReference`, or a version column in the database.
+</QA>
+
+<QA q="What are the conditions for deadlock, and how do you prevent it in a design?">
+All four must hold: **mutual exclusion**, **hold and wait**, **no preemption** and **circular wait**. Prevention breaks one:
+
+- **Lock ordering** (break circular wait): always acquire locks in a global order, for example by account id.
+- **tryLock with timeout** (break hold and wait): release everything and retry with backoff if you cannot get the second lock.
+- **Coarser lock or single owner**: one lock or one thread owns the state.
+- Never call out to unknown code (listeners, remote services) while holding a lock.
+
+Detect in production with thread dumps (`jstack`), which report found deadlocks.
+</QA>
+
+<QA q="How would you size a thread pool?">
+It depends on what the tasks do:
+
+- **CPU-bound**: about the number of cores (`Runtime.getRuntime().availableProcessors()`), maybe plus one.
+- **I/O-bound**: cores × (1 + wait time / compute time). A task that waits 90 ms and computes 10 ms on 8 cores gives about 80 threads.
+
+Always use a **bounded queue** and an explicit **rejection policy** so overload is visible instead of becoming an out-of-memory error. Keep separate pools for different workloads (bulkheads) so slow calls to one dependency cannot starve the rest. With Java 21, I/O-bound work is often better on virtual threads with a `Semaphore` guarding the scarce resource.
+</QA>
+
+<QA q="When would you use virtual threads, and when not?">
+Use them for **high-concurrency, I/O-bound** work: request handlers, calling several services, database or file I/O. They let you keep simple blocking code instead of reactive pipelines.
+
+They do not help **CPU-bound** work (still limited by cores), and they should not be pooled. Watch for limits that move elsewhere: a million virtual threads can still exhaust a 50-connection DB pool, so guard with a `Semaphore`. Avoid heavy `ThreadLocal` caches per thread; prefer scoped values. On Java 21 to 23, long blocking inside `synchronized` pinned the carrier thread; Java 24 fixed that.
+</QA>
+
+<QA q="Is ConcurrentHashMap enough to make my class thread-safe?">
+Only if every invariant lives inside a **single atomic map operation**. Each call is thread-safe, but a sequence of calls is not: `if (!map.containsKey(k)) map.put(k, v)` is still a race. Use the atomic compound methods (`putIfAbsent`, `computeIfAbsent`, `compute`, `merge`). If an invariant spans two maps or a map plus a counter (for example an LRU map plus a linked list), you need a lock around both, or a different design.
+</QA>
+
+<QA q="How do you prevent double booking when the app runs on several servers?">
+In-memory locks and CAS only protect one JVM. Push the atomic step to the shared store:
+
+- **Conditional update**: `UPDATE seats SET holder = ? WHERE id = ? AND holder IS NULL` and check that exactly one row changed.
+- **Optimistic locking**: a version column; JPA `@Version` does this for you.
+- **Unique constraint**: a unique index on (show_id, seat_id) in the bookings table; the second insert fails.
+- **Short hold with expiry**: Redis `SET seat:14C user NX EX 300` while the user pays, then confirm in the database.
+
+Add an idempotency key per request so client retries do not create a second booking.
+</QA>
+
+<Callout type="key">
+Find the **shared mutable state**, name the race (**read-modify-write** or **check-then-act**), and use the lightest fix: immutability, then atomics and CAS, then locks, then concurrent collections and queues. Bound every pool and queue, order your locks to avoid deadlock, use virtual threads for I/O-heavy work, and move the atomic step into the database once state spans more than one server.
+</Callout>

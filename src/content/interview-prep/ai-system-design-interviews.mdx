@@ -1,0 +1,361 @@
+export const meta = {
+  title: 'AI & ML System Design Interviews',
+  summary: 'How ML and LLM system design rounds differ from classic ones, a framework from problem framing to safety and cost, and 12 commonly reported questions with answer outlines.',
+  level: 'Intermediate',
+  tags: ['interview', 'ML system design', 'LLM', 'RAG', 'recommendation', 'evals', 'serving', 'agents'],
+  order: 4,
+};
+
+<Callout type="tldr">
+An AI or ML system design round keeps the classic structure but adds four things interviewers push hard on: **how the problem is framed as a learning task**, **where the data and labels come from**, **how quality is measured offline and online**, and **what the model costs to serve safely at the target latency**. For LLM products, the common shape is **retrieval plus a model plus tools plus guardrails plus evals**, behind a gateway with caching and observability. A strong answer treats the model as one replaceable component inside a measured, monitored system.
+</Callout>
+
+## Definition
+
+An **AI or ML system design interview** asks you to design a product or platform whose core behaviour depends on a learned model: a recommender, a classifier, a search ranker, a chatbot, an agent or a model-serving platform. Two flavours are commonly reported:
+
+- **Classic ML system design** (recommendations, ranking, fraud, moderation): focus on problem framing, features, training pipelines, offline and online metrics.
+- **LLM and generative AI system design** (chat assistants, RAG, coding assistants, agents): focus on retrieval, prompting, orchestration, inference serving, evals, safety and cost.
+
+Many loops now ask a hybrid: a classic product with an AI feature added.
+
+## Why it matters
+
+- **AI features are in most products now**, so AI prompts appear even in general system design loops ([Question bank](#/interview-prep/big-tech-question-bank)).
+- **Different failure modes**: models fail silently (wrong but confident answers, drift), which classic designs do not account for.
+- **Different cost profile**: GPU inference can dominate infrastructure cost, so cost per request is a first-class requirement ([LLM cost and latency](#/ai-llm/llm-cost-latency)).
+- **Evaluation is the hard part**: without a measurement plan, no design choice can be justified ([LLM evals](#/ai-llm/llm-evals)).
+
+## How these rounds differ
+
+| Aspect | Classic system design | ML / LLM system design |
+| --- | --- | --- |
+| Core question | How do we store and move data at scale? | How do we produce good predictions or answers, and know they are good? |
+| Correctness | Deterministic | Probabilistic; measured by metrics |
+| Key requirements | QPS, latency, availability | Plus quality, cost per request, safety, freshness |
+| Data | Stored and served | Also collected, labelled, versioned, used for training |
+| Testing | Unit and integration tests | Offline evals, online A/B tests, red-teaming |
+| Monitoring | Errors, latency, saturation | Plus drift, quality, hallucination, safety incidents |
+| Main bottleneck | Database, network | Often GPU memory and throughput |
+| Typical deep dive | Sharding, caching, consistency | Retrieval quality, ranking, serving efficiency, evals |
+
+<KeyNumbers items={[
+  { value: '2 stages', label: 'candidate generation then ranking in most recommenders' },
+  { value: 'TTFT', label: 'time to first token, the latency users feel in chat' },
+  { value: 'offline + online', label: 'evals needed before and after launch' },
+  { value: 'cost / request', label: 'a first-class requirement for LLM systems' },
+  { value: '8 steps', label: 'in the framework below' },
+]} />
+
+## The framework
+
+The same timeline as the [classic framework](#/interview-prep/system-design-framework), with AI-specific content at each step.
+
+```mermaid
+%% ML and LLM system design framework, with feedback from monitoring back to data
+flowchart LR
+  P["1. Problem framing"] --> D["2. Data and labels"]
+  D --> M["3. Model choice"]
+  M --> E["4. Offline evals"]
+  E --> S["5. Serving"]
+  S --> O["6. Online evals"]
+  O --> MON["7. Monitoring"]
+  MON --> SAF["8. Safety and cost"]
+  MON -.->|"feedback and drift"| D
+```
+
+### 1. Problem framing
+
+- Translate the business goal into an ML task: classification, ranking, retrieval, generation, or a combination.
+- Define the **business metric** (watch time, resolution rate, fraud loss) and the **model metric** that proxies it (NDCG, recall at K, precision at a fixed recall, answer faithfulness).
+- Ask: does this need ML at all? Would rules or search do? Interviewers reward this question.
+- Non-functional: latency budget, QPS, freshness, cost per request, privacy constraints.
+
+### 2. Data and labels
+
+- Sources: logs, user interactions (implicit labels like clicks and dwell time), human labels, synthetic data.
+- Biases: position bias in click data, selection bias, class imbalance.
+- Pipelines: [batch vs stream](#/communication/batch-vs-stream) feature computation, a feature store for training and serving consistency, versioned datasets in a [lakehouse](#/data-storage/data-warehouses-lakehouses).
+- For LLM apps: the document corpus, chunking, metadata, access controls and freshness ([RAG](#/ai-llm/rag)).
+
+### 3. Model choice
+
+- Start with a baseline (popularity, heuristics, logistic regression, BM25) and justify each step of added complexity.
+- Classic ML: two-tower models for retrieval, gradient-boosted trees or deep models for ranking.
+- LLMs: hosted API vs open-weight self-hosted; small vs large model; prompting vs [fine-tuning](#/ai-llm/fine-tuning) vs RAG. See [How LLMs work](#/ai-llm/how-llms-work) and [Prompt engineering](#/ai-llm/prompt-engineering).
+- Routing: send easy requests to a small, cheap model and hard ones to a large one.
+
+### 4. Offline evaluation
+
+- Held-out test sets that reflect production distribution; time-based splits to avoid leakage.
+- LLM evals: golden question sets, LLM-as-judge with calibrated rubrics, human review for a sample, regression suites in CI. See [LLM evals](#/ai-llm/llm-evals) and [Agent evals](#/agentic-ai/agent-evals).
+
+### 5. Serving
+
+- Latency budget split across retrieval, features, model and post-processing.
+- Classic ML: precompute embeddings and candidates offline; real-time features from a low-latency store; model servers behind a load balancer.
+- LLMs: continuous batching, KV cache management, streaming tokens, quantisation, speculative decoding, using engines such as vLLM or TensorRT-LLM. See [LLM inference serving](#/ai-llm/llm-inference-serving) and [Tokens, context and sampling](#/ai-llm/tokens-context-sampling).
+- An [LLM gateway](#/agentic-ai/llm-gateway) for routing, quotas, fallbacks, caching and logging.
+- Deployment: shadow, canary and rollback for models. See [ML model deployment](#/delivery/ml-model-deployment).
+
+### 6. Online evaluation
+
+- A/B tests on the business metric, with guardrail metrics (latency, complaints, safety flags). See [Feature flags](#/architecture-ops/feature-flags).
+- Interleaving for ranking changes; user feedback (thumbs, edits, escalations) for LLM features.
+
+### 7. Monitoring
+
+- Data and prediction drift, feature freshness, model latency and GPU utilisation.
+- For LLMs: traces of every prompt, retrieval and tool call, token usage, refusal and hallucination rates. See [LLMOps observability](#/agentic-ai/llmops-observability).
+
+### 8. Safety and cost
+
+- Input and output guardrails, PII handling, prompt injection defences, abuse rate limits. See [LLM guardrails](#/ai-llm/llm-guardrails) and [Agent security](#/agentic-ai/agent-security).
+- Cost levers: caching, smaller models, shorter prompts, batching, quotas per tenant. See [LLM cost and latency](#/ai-llm/llm-cost-latency).
+
+## Model lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Training
+  Training --> OfflineEval
+  OfflineEval --> Training: below baseline
+  OfflineEval --> Shadow: beats baseline
+  Shadow --> Canary: no regressions
+  Canary --> ABTest
+  ABTest --> Production: wins on business metric
+  ABTest --> Training: loses
+  Production --> Monitoring
+  Monitoring --> Training: drift detected
+  Monitoring --> Rollback: incident
+  Rollback --> Production
+```
+
+## Reference architecture: an LLM product
+
+```mermaid
+flowchart LR
+  U([User]) --> GW["API gateway"]
+  GW --> ORCH["Orchestrator"]
+  subgraph Retrieval
+    EMB["Embedding model"]
+    VDB[("Vector index")]
+    KW[("Keyword index")]
+    RR["Reranker"]
+  end
+  subgraph Models
+    LG["LLM gateway"]
+    SM["Small model"]
+    LM["Large model"]
+  end
+  ORCH --> EMB --> VDB
+  ORCH --> KW
+  VDB --> RR
+  KW --> RR
+  RR --> ORCH
+  ORCH --> G1["Input guardrails"]
+  ORCH --> LG
+  LG --> SM
+  LG --> LM
+  ORCH --> G2["Output guardrails"]
+  ORCH --> T["Tools and APIs"]
+  ORCH -.-> OBS[("Traces and evals")]
+```
+
+Related: [Embeddings](#/ai-llm/embeddings), [Vector databases](#/data-storage/vector-databases), [Search engines](#/data-storage/search-engines), [Advanced RAG](#/ai-llm/advanced-rag), [Tool calling and MCP](#/agentic-ai/tool-calling-mcp).
+
+## Walkthrough: one RAG chatbot request
+
+<Walkthrough
+  title="RAG assistant answering a question over company documents"
+  height={380}
+  nodes={[
+    { id: 'user', label: 'Employee', sub: 'asks a question', x: 8, y: 50, kind: 'user' },
+    { id: 'gw', label: 'Gateway', sub: 'auth, quotas', x: 26, y: 50, kind: 'edge' },
+    { id: 'orch', label: 'Orchestrator', sub: 'RAG pipeline', x: 48, y: 50, kind: 'service' },
+    { id: 'cache', label: 'Semantic cache', sub: 'similar questions', x: 48, y: 12, kind: 'cache' },
+    { id: 'vdb', label: 'Vector + keyword', sub: 'ACL-filtered', x: 72, y: 15, kind: 'db' },
+    { id: 'llm', label: 'LLM serving', sub: 'streams tokens', x: 72, y: 85, kind: 'worker' },
+    { id: 'obs', label: 'Traces and evals', sub: 'quality signals', x: 92, y: 50, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'user', to: 'gw', label: 'How many leave days do I get', detail: 'The gateway authenticates the user, attaches their groups for access control and checks per-user token quotas.' },
+    { from: 'gw', to: 'orch', label: 'question and user context', detail: 'Input guardrails check for prompt injection and sensitive data. The question may be rewritten using chat history into a standalone query.' },
+    { from: 'orch', to: 'cache', label: 'lookup similar question', tone: 'warn', detail: 'A semantic cache can return a recent answer for a near-identical question, but only when the cached answer was built from documents this user is allowed to see.' },
+    { from: 'orch', to: 'vdb', label: 'hybrid search, top 50', detail: 'Embedding search and keyword search run in parallel with a filter on the user groups, so retrieval never returns documents the user cannot access.' },
+    { from: 'vdb', to: 'orch', label: 'chunks, then rerank to top 5', tone: 'ok', detail: 'A cross-encoder reranker orders candidates. The top chunks are packed into the prompt with source ids for citations.' },
+    { from: 'orch', to: 'llm', label: 'prompt with context', detail: 'The model is instructed to answer only from the provided sources and to say it does not know otherwise. Tokens stream back so first output arrives quickly.' },
+    { from: 'llm', to: 'user', label: 'streamed answer with citations', tone: 'ok', detail: 'Output guardrails check for leaked PII and unsupported claims. The answer shows clickable source links.' },
+    { from: 'orch', to: 'obs', label: 'trace and feedback', detail: 'The full trace, token counts, latency and user feedback are logged. A sample is scored offline for faithfulness and relevance, feeding the eval set.' },
+  ]}
+/>
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant O as Orchestrator
+  participant R as Retriever
+  participant L as LLM
+  participant E as Eval store
+  U->>O: question
+  O->>R: hybrid search with ACL filter
+  R-->>O: top chunks
+  O->>L: prompt with sources
+  L-->>U: streamed tokens
+  O--)E: trace, tokens, feedback
+```
+
+## Code sketch: a minimal RAG step
+
+```python
+def answer(question: str, user: User) -> Iterator[str]:
+    q = rewrite_with_history(question, user.session)
+    candidates = hybrid_search(q, top_k=50, acl=user.groups)   # vector + BM25
+    context = rerank(q, candidates)[:5]
+    prompt = build_prompt(q, context, rules="Answer only from sources. Cite ids.")
+    if not input_guardrails_ok(prompt):
+        yield "I cannot help with that request."
+        return
+    for token in llm_gateway.stream(prompt, model=route(q), max_tokens=600):
+        yield token
+    log_trace(user, q, context, model=route(q))
+```
+
+## 12 commonly reported questions with answer outlines
+
+<QA q="Design a RAG chatbot over internal company documents">
+Frame: answer employee questions with citations; metrics are answer correctness, faithfulness and deflection of support tickets. Data: ingestion pipeline from document sources, chunking with overlap, embeddings, metadata and ACLs, incremental re-indexing via change events. Retrieval: hybrid vector and keyword search filtered by ACL, reranker. Generation: grounded prompt, citations, refusal when unsupported. Evals: golden Q and A set, LLM-as-judge for faithfulness, human review sampling. Risks: permission leaks, stale documents, prompt injection inside documents. See [RAG](#/ai-llm/rag), [Advanced RAG](#/ai-llm/advanced-rag), [Design a RAG assistant](#/agentic-ai/design-rag-assistant).
+</QA>
+
+<QA q="Design a recommendation system like YouTube or Netflix home">
+Frame: rank items to maximise long-term engagement or satisfaction, not just clicks. Two stages: candidate generation (two-tower embeddings with approximate nearest neighbour search, collaborative filtering, trending) narrowing millions to hundreds; then a ranking model scoring hundreds with rich features; then re-ranking for diversity, freshness and policy. Data: implicit feedback logs, position bias correction. Serving: precomputed embeddings, real-time features, latency budget around 100-200 ms. Evals: offline recall and NDCG, online A/B on watch time and retention. Cold start for new users and items. See [Embeddings](#/ai-llm/embeddings), [Vector databases](#/data-storage/vector-databases).
+</QA>
+
+<QA q="Design a content moderation system">
+Frame: detect policy-violating text, images and video at upload and on report; metrics are precision and recall per policy at a chosen operating point, plus time to action. Pipeline: fast hash matching for known bad content, cheap classifiers on every item, expensive models (including LLMs or multimodal models) on flagged items, human review queues prioritised by severity and reach. Feedback: reviewer decisions become labels. Concerns: adversarial users, multiple languages, appeals, reviewer wellbeing, regional laws. See [LLM guardrails](#/ai-llm/llm-guardrails), [Multimodal and voice](#/ai-llm/multimodal-voice).
+</QA>
+
+<QA q="Design an AI coding assistant">
+Frame: inline completion (latency-critical, small fast model) and chat or agent mode (larger model, tools). Context: current file, open tabs, repository index with embeddings and symbol search, retrieved within a token budget. Serving: very low TTFT for completions, request cancellation as the user types, caching of prefixes. Agent mode: plan, edit, run tests in a sandbox, iterate. Evals: acceptance rate, retained code, offline benchmarks of task completion. Security: secrets, licence filters, sandboxing tool execution. See [Design a coding agent](#/agentic-ai/design-coding-agent), [Tool calling and MCP](#/agentic-ai/tool-calling-mcp).
+</QA>
+
+<QA q="Design an AI-powered search engine with answers">
+Frame: return a synthesised answer with citations plus classic results. Pipeline: query understanding, web or index retrieval, reranking, LLM answer synthesis grounded in top sources, citation linking. Latency: stream the answer, show results first. Freshness: crawl and index pipeline. Evals: answer accuracy, citation correctness, user satisfaction. Cost: cache popular queries, route simple ones to small models. See [Search engines](#/data-storage/search-engines), [Web crawler](#/hld-case-studies/web-crawler), [RAG](#/ai-llm/rag).
+</QA>
+
+<QA q="Design ChatGPT">
+Frame: multi-turn chat for many millions of users with streaming. Components: gateway with auth and quotas, conversation service storing history, context assembly (history truncation or summarisation, memory, system prompt), LLM inference cluster with continuous batching and KV cache, streaming via server-sent events or WebSockets, safety filters on input and output, tools such as search and code execution. Scaling: GPU capacity planning, priority tiers, graceful degradation to smaller models. See [Design ChatGPT](#/agentic-ai/design-chatgpt), [Agent memory](#/agentic-ai/agent-memory), [LLM inference serving](#/ai-llm/llm-inference-serving).
+</QA>
+
+<QA q="Design an LLM inference serving platform">
+Frame: serve several models to many tenants with latency SLOs and maximum GPU utilisation. Key ideas: continuous batching, paged KV cache (as in vLLM), prefill and decode characteristics differ (compute-bound vs memory-bandwidth-bound), quantisation, tensor parallelism for large models, autoscaling on queue depth and tokens per second rather than CPU, model loading time, multi-LoRA serving for fine-tuned variants. Metrics: TTFT, inter-token latency, throughput, cost per million tokens. See [LLM inference serving](#/ai-llm/llm-inference-serving), [Kubernetes in production](#/delivery/kubernetes-production).
+</QA>
+
+<QA q="Design a customer support agent">
+Frame: resolve tickets automatically where safe, hand off otherwise; metrics are resolution rate, customer satisfaction and escalation correctness. Design: intent classification, RAG over help articles, tools for account lookup and refunds with strict permissions and limits, human handoff with full context, durable workflow state for multi-step cases. Safety: confirm before irreversible actions, refund caps, audit logs. Evals: replay historical tickets, simulate conversations. See [Design a support agent](#/agentic-ai/design-support-agent), [Durable agents](#/agentic-ai/durable-agents), [Agent workflow patterns](#/agentic-ai/agent-workflow-patterns).
+</QA>
+
+<QA q="Design a fraud detection system for payments">
+Frame: score each transaction in real time; metrics are fraud loss caught at an acceptable false-positive rate, measured in money, not just counts. Features: real-time velocity counters (per card, device, IP) from a stream processor, historical aggregates, graph features linking accounts. Model: gradient-boosted trees are a common strong baseline. Serving: tight latency budget inside the payment authorisation path, with rules as a fallback. Labels arrive late (chargebacks weeks later), so training must handle delay. See [Payment system](#/hld-case-studies/payment-system), [Batch vs stream](#/communication/batch-vs-stream).
+</QA>
+
+<QA q="Design a multi-agent research assistant">
+Frame: answer complex questions requiring many searches and synthesis. Design: a planner agent decomposes the task, worker agents search and read in parallel, a synthesiser writes the report with citations. Concerns: cost and latency blow-up, loops and runaway tool calls (budgets and step limits), shared state, failure recovery with durable execution, evaluation of final reports. Often a single agent with good tools beats multiple agents; justify the split. See [Multi-agent systems](#/agentic-ai/multi-agent-systems), [AI agents](#/agentic-ai/ai-agents).
+</QA>
+
+<QA q="Design an LLM gateway for a company">
+Frame: one entry point for all teams calling hosted and self-hosted models. Features: unified API, authentication and per-team quotas in tokens, routing and fallback between providers, prompt and response caching, PII redaction, logging and cost attribution, rate limiting, policy enforcement. Concerns: added latency, streaming passthrough, provider outages. See [LLM gateway](#/agentic-ai/llm-gateway), [API gateway](#/traffic-edge/api-gateway), [Rate limiting](#/traffic-edge/rate-limiting).
+</QA>
+
+<QA q="Design an evaluation platform for LLM applications">
+Frame: let teams measure quality before and after every change to prompts, models or retrieval. Components: versioned datasets of test cases, runners that execute the application against them, scorers (exact match, LLM-as-judge with rubrics, human review), dashboards comparing runs, CI gates on regressions, sampling of production traces into new test cases. Concerns: judge bias and calibration, cost of eval runs, dataset leakage. See [LLM evals](#/ai-llm/llm-evals), [Agent evals](#/agentic-ai/agent-evals), [LLMOps observability](#/agentic-ai/llmops-observability).
+</QA>
+
+## Advantages and disadvantages of LLM-based designs
+
+<ProsCons
+  pros={[
+    'One general model can replace many task-specific models',
+    'Fast to prototype with prompting and retrieval',
+    'Handles open-ended language and multimodal input',
+    'Quality can improve by swapping in a better model behind a gateway',
+  ]}
+  cons={[
+    'Non-deterministic outputs make testing and debugging harder',
+    'High and variable cost and latency per request',
+    'Hallucinations and prompt injection need dedicated defences',
+    'Dependence on external providers and fast-changing models',
+  ]}
+/>
+
+## When to use ML and when not
+
+- **Use** when the rules are too many or too fuzzy to write by hand, there is enough data or a capable pre-trained model, and errors are tolerable or reviewable.
+- **Do not use** when a deterministic rule or a database query solves it, when every error is unacceptable and unreviewable, or when you cannot measure quality.
+- Saying "start with a rules baseline and only add a model if it beats it" is a strong interview signal.
+
+## Best practices
+
+- **State the metric first.** Every model decision is justified against it.
+- **Baseline before complexity.** Popularity, BM25, a heuristic or a small model.
+- **Separate offline and online evaluation**, and say what guardrail metrics stop a launch.
+- **Design the data loop**: how production feedback becomes training or eval data.
+- **Budget latency and cost explicitly**, per stage.
+- **Treat the model as replaceable** behind an interface or gateway.
+- **Apply least privilege to tools** and confirm irreversible actions.
+
+## Common pitfalls
+
+- Jumping to "fine-tune a model" before trying prompting and retrieval.
+- No evaluation plan, or only offline metrics.
+- Ignoring access control in retrieval, which leaks documents.
+- Forgetting cold start, position bias or label delay in classic ML.
+- Treating GPU serving like stateless CPU services: ignoring batching, memory and model load time.
+- No safety story for user-generated prompts or tool use.
+
+## Real-world examples
+
+<Callout type="example">
+- **Two-stage recommenders** (candidate generation then ranking) are described in Google's widely cited paper on deep neural networks for YouTube recommendations.
+- **vLLM** popularised paged attention for KV cache memory management, now a common reference in serving discussions.
+- **Retrieval-augmented generation** is a standard pattern for enterprise assistants because it grounds answers in current, permissioned documents without retraining.
+- **Model Context Protocol (MCP)** is an open protocol, introduced by Anthropic, for connecting models to tools and data sources. See [Tool calling and MCP](#/agentic-ai/tool-calling-mcp).
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Agentic prompts** are increasingly reported: design agents that use tools, keep memory and run long tasks safely. See [AI agents](#/agentic-ai/ai-agents) and [Durable agents](#/agentic-ai/durable-agents).
+- **Evals as a core component**, not an afterthought; interviewers often ask how you would know a prompt change made things better.
+- **Cost engineering**: routing, caching and smaller models are expected parts of an answer.
+- **Voice and multimodal** assistants add real-time streaming constraints. See [Multimodal and voice](#/ai-llm/multimodal-voice).
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Prompting', tagline: 'Change instructions', points: ['Fastest to iterate', 'No training cost', 'Limited by model knowledge and context window'] },
+  { title: 'RAG', tagline: 'Change the context', points: ['Fresh, permissioned knowledge', 'Citations and traceability', 'Quality depends on retrieval'] },
+  { title: 'Fine-tuning', tagline: 'Change the weights', points: ['Style, format and narrow skills', 'Needs data and eval discipline', 'Does not reliably add fresh facts'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Designing an AI system is like running a newsroom with a brilliant but sometimes overconfident writer. You give the writer research files (retrieval), house rules (prompts and guardrails), editors who check facts before publishing (evals and output filters), a budget for overtime (cost controls) and reader feedback that shapes next week's training. The writer can be replaced by a better one without rebuilding the newsroom.
+</Callout>
+
+## More interview questions
+
+<QA q="How would you evaluate a RAG system end to end?">
+Evaluate retrieval and generation separately and together. Retrieval: recall at K and MRR on a labelled set of questions with known relevant chunks. Generation: faithfulness to retrieved sources, answer relevance and correctness, scored with LLM-as-judge rubrics calibrated against human labels. End to end: task success and user feedback in production, with A/B tests for changes. Keep a regression suite that runs in CI whenever prompts, models, chunking or embeddings change.
+</QA>
+
+<QA q="How do you reduce LLM latency and cost in production?">
+Route simple requests to smaller models, cache exact and semantically similar responses, reuse prompt prefixes, trim context with better retrieval, cap output tokens, stream to reduce perceived latency, batch on the server side, and use quantised models for self-hosting. Measure cost per successful task, not per call. See [LLM cost and latency](#/ai-llm/llm-cost-latency).
+</QA>
+
+<Callout type="key">
+An AI system design answer is a classic system design answer plus problem framing, a data loop, an evaluation plan, efficient serving and safety. Start from the metric, build a baseline, keep the model replaceable behind a gateway, measure offline and online, and budget latency and cost per stage.
+</Callout>

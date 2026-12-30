@@ -1,0 +1,309 @@
+export const meta = {
+  title: 'Consistency Models',
+  summary: 'The contract a distributed database makes about which values a read is allowed to return, from strict real-time order down to eventually the same.',
+  level: 'Advanced',
+  tags: ['linearizability', 'sequential', 'causal', 'read-your-writes', 'monotonic reads', 'eventual', 'Spanner', 'DynamoDB', 'Cassandra', 'MongoDB'],
+  order: 9,
+};
+
+<Callout type="tldr">
+A consistency model is a promise about **what a read may return** when data is replicated. At the strong end, **linearizability** makes the whole cluster behave like one copy updated at a single instant. At the weak end, **eventual consistency** only promises replicas converge some time later. In between sit **sequential**, **causal** and the per-client **session guarantees** (read-your-writes, monotonic reads). Stronger models are easier to program against but cost latency and availability.
+</Callout>
+
+## Definition
+
+When data lives on several replicas, two clients can read different values at the same moment. A **consistency model** is the rule that says which of those outcomes are legal.
+
+- It is a **contract between the storage system and the application**. The database promises to only produce histories allowed by the model; the developer writes code assuming it.
+- Models are defined over **single objects** (a key, a register) for replication consistency, or over **transactions** for isolation levels. The two families meet in **strict serializability**.
+- Stronger model = fewer surprising outcomes = more coordination between replicas.
+
+## Why it matters
+
+- **Correctness bugs hide here.** A user who saves a profile and then sees the old name, a balance that goes backwards, a reply that appears before the question: each is a specific consistency anomaly.
+- **Latency and availability depend on it.** Linearizable reads need a quorum or the leader. Eventual reads can go to the nearest replica. Under a network partition, CAP says a linearizable system must refuse some requests.
+- **You pick it per request.** Most modern databases let you choose per read or per write, so you need to know what each option actually guarantees.
+
+## The spectrum
+
+```mermaid
+%% From strongest (left) to weakest (right). Each model allows every history the one to its left allows, plus more.
+flowchart LR
+  SS["Strict serializability"] --> L["Linearizability"]
+  L --> SQ["Sequential consistency"]
+  SQ --> C["Causal consistency"]
+  C --> PRAM["PRAM / FIFO"]
+  PRAM --> E["Eventual consistency"]
+  C -.- RYW["Read your writes"]
+  C -.- MR["Monotonic reads"]
+  C -.- MW["Monotonic writes"]
+  C -.- WFR["Writes follow reads"]
+```
+
+The four dotted boxes are **session guarantees**. Causal consistency is exactly what you get when all four hold together for every client.
+
+### Linearizability
+
+Every operation appears to take effect **atomically at one instant** between its start and its end, and that order respects **real time**. Once any client has seen a write, every later read (by anyone) sees it or something newer.
+
+- Behaves like a single copy of the data.
+- Needed for locks, leader election, unique usernames, compare-and-set counters.
+- Cost: every read and write coordinates with a leader or a majority. Cannot stay available on the minority side of a partition.
+
+### Sequential consistency
+
+All clients see operations in **one total order**, and each client's own operations appear in the order it issued them. Unlike linearizability, that order does **not** have to match wall-clock time: a read may return a slightly old value as long as everyone agrees on the same sequence. ZooKeeper reads behave this way (writes are linearizable, reads from a follower may lag until you call `sync`).
+
+### Causal consistency
+
+Operations that are **causally related** (A happened before B because B read A, or the same client did A then B) are seen by everyone in that order. **Concurrent** operations may be seen in different orders on different replicas.
+
+- Example: a comment and its reply. Everyone sees the comment before the reply, but two unrelated comments may appear in either order.
+- It is the strongest model that can stay **available during partitions**, which is why it is popular for geo-replicated systems.
+- Implemented with version vectors or dependency tracking (see Clocks, Lamport & Vector Clocks).
+
+### Session guarantees
+
+Defined per client session rather than globally (Terry et al., Bayou, 1994):
+
+| Guarantee | Promise | Anomaly it prevents |
+| --- | --- | --- |
+| Read your writes | After you write, your reads see that write or newer | Saving a profile, refreshing, seeing the old one |
+| Monotonic reads | Once you saw version N, you never see anything older | A like count that jumps 10 → 12 → 10 between refreshes |
+| Monotonic writes | Your writes are applied everywhere in the order you made them | Password change applied before the account creation |
+| Writes follow reads | A write you make after reading X is ordered after X | A reply stored on a replica that has not seen the post yet |
+
+### Eventual consistency
+
+If writes stop, all replicas **eventually** return the same value. There is no bound on how long, and no promise about what you read meanwhile. Conflicts are settled by last-write-wins, version vectors or CRDTs. See Eventual Consistency for the full treatment.
+
+## Linearizability vs serializability
+
+These two words sound alike and are often confused.
+
+<Compare items={[
+  { title: 'Linearizability', tagline: 'Recency guarantee on single objects', points: ['About one key or register at a time', 'Respects real-time order', 'Says nothing about multi-key transactions', 'Example: an etcd key, a DynamoDB strongly consistent GetItem'] },
+  { title: 'Serializability', tagline: 'Isolation guarantee on transactions', points: ['Transactions behave as if run one after another', 'The serial order may differ from real time', 'A read-only transaction may legally see stale data', 'Example: PostgreSQL SERIALIZABLE isolation'] },
+  { title: 'Strict serializability', tagline: 'Both at once', points: ['Serializable, and the order matches real time', 'Spanner calls this external consistency', 'Also offered by FoundationDB', 'CockroachDB is serializable with linearizable single keys, not strict across keys'] },
+]} />
+
+```mermaid
+%% Two families of models meet at strict serializability
+flowchart TB
+  SS["Strict serializability<br/>transactions + real time"]
+  SER["Serializability<br/>multi-object, no real time"]
+  LIN["Linearizability<br/>single object, real time"]
+  SI["Snapshot isolation"]
+  SEQ["Sequential consistency"]
+  SS --> SER
+  SS --> LIN
+  SER --> SI
+  LIN --> SEQ
+```
+
+## How it works: what real databases offer
+
+| System | Default | Stronger option | How the strong option works |
+| --- | --- | --- | --- |
+| Google Spanner | External consistency (strict serializability) | Already strongest; stale reads are opt-in | TrueTime timestamps plus commit wait, Paxos per split |
+| Amazon DynamoDB | Eventually consistent reads | `ConsistentRead: true` on GetItem, Query, Scan | Read goes to the partition leader. Not available on global secondary indexes, costs twice the read capacity |
+| DynamoDB global tables | Multi-Region eventual (last writer wins) | Multi-Region strong consistency (MRSC, 2025) | Writes replicated synchronously to other Regions before ack |
+| Apache Cassandra | `ONE` / `LOCAL_ONE` | `QUORUM`, `LOCAL_QUORUM`, `ALL`, `SERIAL` for Paxos LWT | Tunable: strong when `R + W > RF`, per query |
+| MongoDB | `w: majority` writes (since 5.0), `local` read concern | `readConcern: majority`, `linearizable`, causally consistent sessions | Majority commit point in the replica set; linearizable reads confirm the primary is still primary |
+| Azure Cosmos DB | Session | Strong, bounded staleness, session, consistent prefix, eventual | Five named levels chosen per account, relaxable per request |
+| PostgreSQL with replicas | Primary is serializable if asked; async replicas lag | Synchronous replication with `remote_apply` | Commit waits until standby has applied the WAL |
+
+```mermaid
+%% Cassandra tunable consistency with RF = 3: W = QUORUM and R = QUORUM overlap on at least one replica
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant CO as Coordinator
+  participant A as Replica A
+  participant B as Replica B
+  participant R3 as Replica C
+  C->>CO: INSERT, consistency level QUORUM
+  CO->>A: write v2
+  CO->>B: write v2
+  CO->>R3: write v2 (slow)
+  A-->>CO: ack
+  B-->>CO: ack
+  CO-->>C: success after 2 of 3
+  C->>CO: SELECT, consistency level QUORUM
+  CO->>B: read
+  CO->>R3: read
+  B-->>CO: v2
+  R3-->>CO: v1
+  Note over CO: newest timestamp wins, read repair sends v2 to Replica C
+  CO-->>C: v2
+```
+
+## Walkthrough: a read-your-writes violation and its fix
+
+The most common anomaly in real apps. A user writes to the primary, the next read goes to an async replica that has not caught up, and the user sees their own change disappear. The fix shown here is a **causality token**: the write returns its log position (PostgreSQL LSN), and reads are only served by a replica that has replayed at least that far.
+
+<Walkthrough
+  title="Stale replica read, then fixed with an LSN token"
+  height={320}
+  nodes={[
+    { id: 'client', label: 'Browser', sub: 'user Ana', x: 10, y: 50, kind: 'client' },
+    { id: 'api', label: 'Profile API', sub: 'read/write split', x: 38, y: 50, kind: 'service' },
+    { id: 'primary', label: 'PostgreSQL', sub: 'primary', x: 76, y: 18, kind: 'db' },
+    { id: 'replica', label: 'PostgreSQL', sub: 'async replica', x: 76, y: 82, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'api', label: 'PUT /profile name=Ana', detail: 'Ana fixes a typo in her display name. The API sends all writes to the primary.' },
+    { from: 'api', to: 'primary', label: "UPDATE users SET name='Ana'", detail: 'The primary commits the row and writes it to its write-ahead log.' },
+    { from: 'primary', to: 'api', label: 'COMMIT, lsn 0/5A01', tone: 'ok', detail: 'The API asks for pg_current_wal_lsn() after commit, so it knows the log position of this write.' },
+    { from: 'api', to: 'client', label: '200 OK + cookie min_lsn=0/5A01', tone: 'ok', detail: 'The response carries the LSN as a causality token. The client sends it back on later requests.' },
+    { from: 'primary', to: 'replica', label: 'WAL stream (2 s behind)', tone: 'warn', detail: 'Replication is asynchronous. The replica is busy and has only replayed up to 0/59F0.' },
+    { from: 'client', to: 'api', label: 'GET /profile + min_lsn', detail: 'Ana refreshes the page. Reads normally go to the replica to offload the primary.' },
+    { from: 'api', to: 'replica', label: 'SELECT name, replay_lsn', detail: 'The API reads the row together with pg_last_wal_replay_lsn() in the same query.' },
+    { from: 'replica', to: 'api', label: "'Anna', replay_lsn 0/59F0", tone: 'bad', detail: 'Old name. Without the token check, the API would return this and Ana would see her edit vanish. That is a read-your-writes violation.' },
+    { from: 'api', to: 'primary', label: 'replica behind token, retry', tone: 'warn', detail: 'The API compares 0/59F0 with min_lsn 0/5A01, sees the replica is behind, and re-runs the read on the primary.' },
+    { from: 'primary', to: 'api', label: "name = 'Ana'", tone: 'ok', detail: 'The primary returns the new value and the API sends it to Ana. Other users without a token keep reading from the replica.' },
+  ]}
+/>
+
+Other ways to get read-your-writes:
+
+- **Sticky reads to the primary** for a short window (for example 5 seconds) after a user writes. Simple, but sends more load to the primary.
+- **Session stickiness to one replica** gives monotonic reads, but not read-your-writes if writes go elsewhere.
+- **Database-native sessions**: MongoDB causally consistent sessions pass an `operationTime` / `clusterTime` token; Cosmos DB session consistency passes a session token; Aurora and many proxies offer similar features.
+- **Synchronous replication** (`synchronous_commit = remote_apply`) removes the lag at the cost of write latency.
+
+```mermaid
+%% Session guarantees with a token: the client carries its causal position between requests
+sequenceDiagram
+  autonumber
+  participant U as Client
+  participant API as API
+  participant P as Primary
+  participant R as Replica
+  U->>API: write
+  API->>P: commit
+  P-->>API: position T
+  API-->>U: ok + token T
+  U->>API: read with token T
+  API->>R: is replay position at least T?
+  alt replica caught up
+    R-->>API: data at position T or newer
+  else replica behind
+    API->>P: read on primary
+    P-->>API: data
+  end
+  API-->>U: value that includes own write
+```
+
+## Advantages and disadvantages of strong models
+
+<ProsCons
+  pros={[
+    'Linearizable and strictly serializable systems behave like one machine, so application code stays simple',
+    'Safe for locks, uniqueness checks, counters and money movement',
+    'No conflict resolution code needed',
+    'Easier to test and reason about',
+  ]}
+  cons={[
+    'Every operation pays for coordination: a leader round trip or a quorum, often cross-region',
+    'Minority side of a partition must reject requests (CAP)',
+    'Lower throughput, higher tail latency',
+    'Weaker models need careful app design: tokens, idempotency, CRDTs',
+  ]}
+/>
+
+## Best practices
+
+- **Name the guarantee each feature needs.** Payments and inventory: linearizable or strictly serializable. Feeds and counters: eventual. Profiles and settings: read-your-writes.
+- **Use session guarantees as the default middle ground.** Most user-facing surprise comes from seeing your own write disappear, not from global ordering.
+- **Prefer per-request strength.** DynamoDB `ConsistentRead`, Cassandra per-query levels and MongoDB read concerns let you pay for strength only where needed.
+- **Do not confuse isolation with replication consistency.** A serializable primary with async replicas still returns stale reads from the replicas.
+- **Test with fault injection.** Jepsen-style tests (partitions, clock skew, pauses) regularly find databases not meeting their documented model.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google Spanner**: external consistency for global transactions, used by Google Ads and Gmail metadata.
+- **Amazon S3**: moved to strong read-after-write consistency for all objects in December 2020, removing a classic eventual consistency gotcha.
+- **Social feeds**: likes and view counts are eventually consistent; your own posts use read-your-writes so you always see them.
+- **Banking ledgers**: strictly serializable transactions so a transfer is never seen half-applied.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Strong consistency across regions is becoming a managed feature.** DynamoDB global tables added multi-Region strong consistency (announced at re:Invent 2024, generally available in 2025), and Amazon Aurora DSQL (generally available in 2025) offers active-active multi-Region SQL with strong consistency.
+- **Weaker isolation as an opt-in in strong databases.** CockroachDB, serializable by default, added Read Committed isolation (generally available in 2024) for apps migrating from PostgreSQL that expect it.
+- **Precise clocks make strong reads cheaper.** Cloud time services with microsecond-level error bounds (for example Amazon Time Sync with ClockBound) let new databases use TrueTime-style timestamps instead of extra coordination round trips.
+- **Jepsen-style verification is mainstream.** Vendors increasingly publish independent consistency analyses, and tools like Elle check transactional histories for anomalies automatically.
+</Callout>
+
+## Comparison with related concepts
+
+| | Consistency model | Isolation level | CAP consistency |
+| --- | --- | --- | --- |
+| Question it answers | Which value may a read return across replicas? | How do concurrent transactions interfere? | Can every node answer with the latest value during a partition? |
+| Unit | Single object or session | Transaction | Whole system under partition |
+| Examples | Linearizable, causal, eventual | Serializable, snapshot, read committed | C in CAP means linearizable |
+
+## Analogy
+
+<Callout type="analogy">
+A shared **whiteboard** in one room is linearizable: everyone sees the same thing the moment it is written. Copies of the whiteboard mailed to branch offices are eventually consistent. If each branch keeps letters in the order they reference each other, that is causal. If you always phone the office where you last wrote, you get read-your-writes.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between linearizability and serializability?">
+**Linearizability** is a recency guarantee for single objects: each operation takes effect at one instant between its start and end, so once a write is visible to anyone, all later reads see it.
+
+**Serializability** is an isolation guarantee for multi-object transactions: the result equals some serial execution, but that order need not match real time, so a read-only transaction may see old data.
+
+**Strict serializability** combines both. Spanner calls it external consistency.
+</QA>
+
+<QA q="A user updates their profile and immediately sees the old version. What is happening and how do you fix it?">
+A **read-your-writes** violation. The write went to the primary; the read went to an async replica that has not replayed it yet.
+
+Fixes, from cheapest to most expensive:
+
+1. Route that user's reads to the primary for a few seconds after a write.
+2. Return a **causality token** (LSN, MongoDB `clusterTime`, Cosmos session token) and only read from replicas that have caught up to it.
+3. Update the client-side cache optimistically with the value it just wrote.
+4. Synchronous replication, paying write latency.
+</QA>
+
+<QA q="Why is causal consistency considered a sweet spot?">
+It is the **strongest model that remains available during a network partition** (shown formally by Mahajan, Alvisi and Dahlin). It preserves the orderings humans notice (a reply after its question, an edit after its creation) while letting concurrent, unrelated writes proceed locally without cross-region coordination. The cost is tracking dependencies with version vectors or similar metadata.
+</QA>
+
+<QA q="How do DynamoDB strongly consistent reads work and what are their limits?">
+Setting `ConsistentRead: true` makes the read go to the leader replica of the partition, which has every acknowledged write. It costs **twice the read capacity** of an eventually consistent read, can have higher latency, and is **not supported on global secondary indexes** (they are updated asynchronously). For global tables, cross-Region reads were eventually consistent until the multi-Region strong consistency mode was added in 2025.
+</QA>
+
+<QA q="In Cassandra with RF = 3, which read and write consistency levels give strong reads?">
+Any combination where `R + W > RF`, so the read and write sets overlap on at least one replica: `QUORUM` + `QUORUM` (2 + 2 > 3), or `ONE` writes with `ALL` reads, or `ALL` writes with `ONE` reads. With multiple data centres use `LOCAL_QUORUM` on both to stay strong within a DC without cross-DC latency. This gives up-to-date reads, but not full linearizability under concurrent writes; for compare-and-set use lightweight transactions (`IF NOT EXISTS`, Paxos, `SERIAL`).
+</QA>
+
+<QA q="What do MongoDB read and write concerns control?">
+**Write concern** controls when a write is acknowledged: `w: 1` (primary only) can be rolled back after failover; `w: majority` (the default since 5.0) survives failover.
+
+**Read concern** controls what a read sees: `local` returns the newest data on that node even if it may roll back; `majority` returns only majority-committed data; `linearizable` also confirms the primary is still primary before answering; `snapshot` is for transactions. **Causally consistent sessions** add read-your-writes and monotonic reads across nodes.
+</QA>
+
+<QA q="Is sequential consistency the same as linearizability?">
+No. Both require one total order that respects each client's program order. **Linearizability** additionally requires that order to match **real time**. Under sequential consistency a client may read a value that is already overwritten, as long as all clients agree on the same sequence. ZooKeeper reads from followers are an example; calling `sync` before a read brings it up to date.
+</QA>
+
+<QA q="How would you choose consistency levels for an e-commerce system?">
+- **Inventory decrement and payment**: linearizable or strictly serializable (conditional writes, transactions) to avoid overselling or double charging.
+- **Cart and profile**: read-your-writes via session tokens or primary reads after writes.
+- **Product catalogue, reviews, recommendations**: eventual, served from replicas and caches.
+- **Order history**: monotonic reads so orders never disappear between refreshes.
+
+The point is to pick per data type, not one level for the whole system.
+</QA>
+
+<Callout type="key">
+Consistency models are a **spectrum of promises**: linearizable (one copy, real time) → sequential → causal (plus session guarantees) → eventual. In interviews, name the anomaly you are preventing, say which model prevents it, and show how a real database exposes that choice per request.
+</Callout>

@@ -1,0 +1,545 @@
+export const meta = {
+  title: 'HLD: Design a Metrics Monitoring & Alerting System',
+  summary: 'A full system design walkthrough for a Prometheus or Datadog style metrics platform: push versus pull collection, time-series storage and Gorilla compression, downsampling, high cardinality, the query engine, alert rule evaluation, deduplication and grouping, and notification routing.',
+  level: 'Advanced',
+  tags: ['HLD', 'monitoring', 'metrics', 'alerting', 'time-series', 'Prometheus', 'Gorilla compression', 'downsampling', 'cardinality', 'PromQL', 'Alertmanager', 'OpenTelemetry'],
+  order: 25,
+};
+
+<Callout type="tldr">
+A metrics platform collects numeric samples from every host and service, stores them as **time series** identified by a metric name and labels, answers queries for dashboards, and fires alerts. Collection is **pull** (scrape `/metrics` endpoints, as Prometheus does) or **push** (agents and SDKs send to a gateway, as OpenTelemetry and Datadog agents do). Storage is a **time-series database** that buffers recent samples in memory, compresses them with **delta-of-delta timestamps and XOR-encoded values** to about 1 to 2 bytes per sample, writes immutable blocks, and **downsamples** old data. The biggest scaling threat is **high cardinality**, not sample volume. Alerts are **rules evaluated on a schedule** against the query engine, with `for` durations to avoid flapping, then **deduplicated, grouped, silenced and routed** to the right on-call channel by an alert manager. And the monitoring system must be **more reliable than what it monitors**.
+</Callout>
+
+## Definition
+
+A **metrics monitoring and alerting system** gathers numeric measurements over time, such as CPU usage, request rate, error count and latency percentiles, from infrastructure and applications, and lets engineers graph them and get notified when something is wrong. Examples are Prometheus with Grafana and Alertmanager, Datadog, Google's Monarch and Uber's M3. Here we design an internal platform for a company running about 100,000 hosts and thousands of services. For the concepts behind it, see [Monitoring](#/architecture-ops/monitoring), [Observability pipelines](#/architecture-ops/observability-pipelines) and [Time-series databases](#/data-storage/time-series-databases).
+
+## Step 1: Requirements
+
+### Functional
+
+- **Collect** metrics from hosts, containers, services and managed cloud resources: counters, gauges, histograms.
+- **Store** them with labels (service, region, instance, endpoint, status code).
+- **Query** with a language supporting rates, aggregations by label, percentiles and math across series, for dashboards and ad-hoc debugging.
+- **Alert**: user-defined rules (thresholds, rates, absence of data, SLO burn rates), with notifications by page, chat, email and webhooks.
+- **Manage alerts**: dedup, grouping, silences during maintenance, inhibition (do not page for symptoms when the cause already paged), escalation.
+- **Retention**: raw resolution for about 2 weeks, downsampled data for a year or more.
+
+### Non-functional
+
+- **Scale**: tens of millions of active series, millions of samples per second.
+- **Freshness**: data queryable within about 10 to 30 seconds of collection; alerts fire within about a minute.
+- **Query latency**: dashboard queries over the last hour in under a second; long-range queries in a few seconds.
+- **Reliability**: alerting must work during partial outages, including outages of the systems it monitors. It is fine to lose a few samples, not fine to miss a page.
+- **Cost**: storage and memory efficient; cardinality controlled.
+
+### Out of scope
+
+- Logs and distributed traces in depth (separate pipelines, linked by labels and exemplars).
+- Full incident management workflows. See [Incident response](#/architecture-ops/incident-response).
+- Business analytics on event data.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 100K hosts, each exposing about 500 series (host plus per-container plus app metrics), scrape interval 15 s, raw retention 15 days, about 1.5 bytes per compressed sample.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Active series | 100K x 500 | 50M |
+| Samples per second | 50M / 15 s | about 3.3M |
+| Samples per day | 3.3M x 86,400 | about 290B |
+| Raw storage per day | 290B x 1.5 B | about 430 GB |
+| 15 days raw | 430 GB x 15 | about 6.5 TB, about 20 TB with 3x replication |
+| Index and head memory | 50M series x a few KB each | hundreds of GB of RAM across ingesters |
+| 5 min downsampled, 1 year | 50M series x 105K points x about 5 aggregates x 1.5 B | about 40 TB before compression gains, usually much less |
+| Alert rules | 20K rules every 30 to 60 s | about 500 rule evaluations per second |
+
+<KeyNumbers items={[
+  { value: '~50M', label: 'active series' },
+  { value: '~3.3M/s', label: 'samples ingested' },
+  { value: '~1.4 B', label: 'per sample with Gorilla-style compression' },
+  { value: '16 B', label: 'raw size of one sample: 8 B time + 8 B value' },
+  { value: 'under 1 min', label: 'from problem to page' },
+]} />
+
+The numbers show that **sample volume compresses well**; the real memory driver is the **number of series**, since every active series costs index entries and an in-memory head chunk.
+
+## Step 3: API design
+
+```http
+# Push ingestion (agents, OpenTelemetry collectors -> gateway)
+POST /api/v1/write                # Prometheus remote-write: snappy-compressed protobuf
+POST /v1/metrics                  # OTLP/HTTP metrics
+
+# Pull: every target exposes text exposition format
+GET /metrics
+http_requests_total{service="checkout",method="POST",code="500"} 1027
+http_request_duration_seconds_bucket{service="checkout",le="0.25"} 18233
+
+# Query
+GET /api/v1/query_range?query=sum by (code) (rate(http_requests_total{service="checkout"}[5m]))&start=...&end=...&step=30s
+
+# Alert rules (config, stored in git)
+POST /v1/rules
+```
+
+```yaml
+groups:
+  - name: checkout
+    rules:
+      - alert: CheckoutHighErrorRate
+        expr: |
+          sum(rate(http_requests_total{service="checkout",code=~"5.."}[5m]))
+            / sum(rate(http_requests_total{service="checkout"}[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: page
+          team: payments
+        annotations:
+          summary: "Checkout 5xx above 2 percent for 5 minutes"
+          runbook: https://runbooks.example/checkout-errors
+```
+
+## Step 4: Data model
+
+A **series** is identified by its metric name plus its set of label pairs. A **sample** is `(timestamp, float64 value)`.
+
+| Concept | Example | Notes |
+| --- | --- | --- |
+| Metric name | `http_requests_total` | Counter, gauge, histogram or summary |
+| Labels | `service=checkout, region=eu-west-1, code=500` | Each unique combination is a separate series |
+| Series ID | hash of sorted labels | Internal 64-bit ID |
+| Sample | `(1798675200000, 1027)` | Millisecond timestamp, double value |
+| Chunk | about 120 samples or 2 hours of one series | Compressed unit |
+| Block | all chunks for a 2 hour range plus an index | Immutable, later compacted |
+| Inverted index | `code=500 -> [series ids]` | Label matchers become posting list intersections |
+
+```mermaid
+erDiagram
+  SERIES ||--o{ CHUNK : "stored in"
+  BLOCK ||--|{ CHUNK : "contains"
+  BLOCK ||--|| INDEX : "has"
+  INDEX ||--o{ POSTING : "maps label to series"
+  SERIES {
+    bigint series_id
+    string metric_name
+    string labels
+  }
+  CHUNK {
+    bigint series_id
+    bigint min_time
+    bigint max_time
+    bytes data
+  }
+  BLOCK {
+    string block_id
+    bigint min_time
+    bigint max_time
+    int resolution
+  }
+  INDEX {
+    string block_id
+    int series_count
+  }
+  POSTING {
+    string label_pair
+    string series_ids
+  }
+```
+
+## Step 5: High-level architecture
+
+```mermaid
+flowchart LR
+  subgraph Targets
+    SVC["Services · /metrics"]
+    AG["Host agents and OTel SDKs"]
+  end
+  subgraph Collect
+    SCR["Scrapers · sharded by target"]
+    GW["Push gateway · remote-write"]
+    K[["Kafka buffer"]]
+  end
+  subgraph TSDB["Time-series storage"]
+    DIST["Distributor · hash series"]
+    ING["Ingesters · in-memory head + WAL"]
+    OBJ[("Object storage · blocks")]
+    COMP["Compactor and downsampler"]
+  end
+  subgraph Query
+    QF["Query frontend · split and cache"]
+    QE["Queriers"]
+    GRAF["Dashboards"]
+  end
+  subgraph Alerting
+    RULE["Rule evaluators"]
+    AM["Alert manager · dedup, group, route"]
+    NOTIF["Pager, chat, email, webhook"]
+  end
+  SVC --> SCR
+  AG --> GW
+  SCR --> K
+  GW --> K
+  K --> DIST
+  DIST --> ING
+  ING --> OBJ
+  OBJ --> COMP
+  COMP --> OBJ
+  GRAF --> QF
+  QF --> QE
+  QE --> ING
+  QE --> OBJ
+  RULE --> QE
+  RULE --> AM
+  AM --> NOTIF
+```
+
+This mirrors horizontally scalable Prometheus-compatible systems such as Cortex, Grafana Mimir and Thanos: stateless distributors and queriers, stateful ingesters that hold recent data, and long-term blocks in object storage.
+
+## Step 6: Deep dive: push versus pull
+
+<Compare items={[
+  { title: 'Pull (scrape)', tagline: 'Prometheus model', points: [
+    'Collector discovers targets (Kubernetes, Consul, cloud APIs) and fetches /metrics every N seconds',
+    'Free health check: a failed scrape sets up to 0, so dead targets are obvious',
+    'Collector controls rate, so a buggy service cannot flood it',
+    'Hard across firewalls and NAT, and for short-lived jobs that end before a scrape',
+    'Scrapers must be sharded by target as the fleet grows',
+  ]},
+  { title: 'Push', tagline: 'Agents, OTLP, StatsD, remote-write', points: [
+    'Works for short-lived jobs, serverless, edge devices and clients behind NAT',
+    'Simple network path: outbound only from targets',
+    'Needs authentication, rate limits and quotas per tenant, since anyone can send',
+    'Absence of data must be detected explicitly, as there is no scrape to fail',
+    'A buffer such as Kafka absorbs bursts',
+  ]},
+]} />
+
+Most large platforms run **both**: pull inside Kubernetes clusters with local agents (Prometheus in agent mode, or an OpenTelemetry Collector), which then **push** via remote-write or OTLP to the central backend. See [Observability pipelines](#/architecture-ops/observability-pipelines).
+
+Collection details interviewers push on:
+
+- **Service discovery** feeds the target list; scrapers are sharded by hashing targets, with two replicas per shard for HA.
+- **Client-side aggregation**: applications keep counters and histograms in memory and expose cumulative values. The collector never sees individual requests.
+- **Counters are cumulative**, so a missed scrape loses resolution but not totals; `rate()` handles counter resets on restart.
+- **Staleness**: when a series disappears, it is marked stale so queries stop showing a flat line.
+
+## Step 7: Deep dive: time-series storage and compression
+
+Write pattern: millions of tiny appends per second, almost always to the newest timestamp of each series. Read pattern: scans of a few series over a time range. A general-purpose database with one row per sample would need about 50 bytes or more per sample with indexes; a TSDB gets close to 1.4 bytes.
+
+**Write path inside an ingester:**
+
+1. Append the sample to a **write-ahead log** for crash recovery.
+2. Append to the series' **head chunk** in memory.
+3. When a chunk is full (about 120 samples) it is sealed and compressed; every 2 hours the head is flushed as an immutable **block** with its own index, uploaded to object storage.
+4. A **compactor** merges small blocks into larger ones (for example 2 h into 24 h into multi-day blocks), dedups replicas, and applies retention.
+
+**Gorilla compression** (from Facebook's Gorilla paper, used in Prometheus):
+
+- **Timestamps** use **delta-of-delta**: with a 15 s scrape interval, deltas are 15, 15, 15, so delta-of-delta is 0, which is encoded in 1 bit. Jitter costs a few more bits.
+- **Values** are **XORed** with the previous value. Slowly changing doubles share sign, exponent and high mantissa bits, so the XOR has long runs of leading and trailing zeros; only the meaningful middle bits are stored.
+- Facebook reported an average of about **1.37 bytes per sample**, down from 16.
+
+```go
+// Delta-of-delta encoding of timestamps (simplified)
+func encodeTimestamps(ts []int64, w *BitWriter) {
+	w.WriteBits(uint64(ts[0]), 64)
+	prevDelta := int64(0)
+	for i := 1; i < len(ts); i++ {
+		delta := ts[i] - ts[i-1]
+		dod := delta - prevDelta
+		switch {
+		case dod == 0:
+			w.WriteBit(0) // most common case: 1 bit
+		case dod >= -63 && dod <= 64:
+			w.WriteBits(0b10, 2); w.WriteBits(uint64(dod), 7)
+		case dod >= -255 && dod <= 256:
+			w.WriteBits(0b110, 3); w.WriteBits(uint64(dod), 9)
+		default:
+			w.WriteBits(0b1111, 4); w.WriteBits(uint64(dod), 32)
+		}
+		prevDelta = delta
+	}
+}
+```
+
+**Sharding and replication**: the distributor hashes each series (tenant plus labels) onto a [consistent hash](#/data-storage/consistent-hashing) ring of ingesters and writes to 3 of them; a write succeeds on a quorum of 2. Queriers read from all replicas and dedup. Older blocks in object storage are naturally durable and cheap.
+
+## Step 8: Deep dive: downsampling and retention
+
+Querying a year at 15 s resolution would scan 2M points per series and draw far more points than a screen has pixels. **Downsampling** precomputes lower resolutions.
+
+- The compactor creates **5 minute** and **1 hour** resolution blocks from raw blocks.
+- Each downsampled point stores **several aggregates**: min, max, sum, count and, for counters, the counter value with reset handling. Averages come from sum divided by count. Storing only the average would make max-based alerts and spikes disappear.
+- The **query engine picks resolution** automatically from the range and step: last 2 days raw, last 30 days at 5 minutes, beyond that 1 hour.
+- **Retention**: raw 15 days, 5 minute data 90 days, 1 hour data 1 to 2 years. Old blocks are deleted by the compactor.
+- **Percentiles do not downsample** from stored percentiles: you cannot average p99s. Store **histogram buckets** (or native or exponential histograms) and compute quantiles from summed buckets at query time.
+
+| Resolution | Retention | Points per series per day | Typical use |
+| --- | --- | --- | --- |
+| 15 s raw | 15 days | 5,760 | live debugging, alerts |
+| 5 min | 90 days | 288 | weekly and monthly dashboards |
+| 1 hour | 1 to 2 years | 24 | capacity planning, trends |
+
+## Step 9: Deep dive: high cardinality
+
+**Cardinality** is the number of unique series. Each label multiplies it: 200 endpoints x 10 status codes x 5 methods x 1,000 pods is already 10M series for one metric. Adding `user_id` or `request_id` as a label creates a new series per user or request, which blows up ingester memory and index size and makes queries slow. This is the most common way teams take down metrics systems.
+
+Controls:
+
+- **Guidelines and review**: labels must have bounded value sets. Unbounded identifiers belong in logs and traces, linked from metrics through **exemplars** (a trace ID attached to a sample).
+- **Per-tenant limits**: maximum active series per tenant and per metric, maximum labels per series, maximum label value length. Exceeding samples are rejected with a clear error and a metric about the rejection.
+- **Relabeling at collection**: drop or rewrite labels (for example collapse `/users/123` into `/users/:id`) in the agent before ingestion.
+- **Aggregation at the edge**: pre-aggregate away the `pod` label for metrics only needed per service, using recording rules or collector processors.
+- **Cardinality analysis tools**: top metrics and labels by series count, so owners can see what they cost.
+- **Churn**: Kubernetes pods change names on every deploy, so the series count over a day can be many times the instantaneous count; plan memory and indexes for churn, not just active series.
+
+## Step 10: Deep dive: the query engine
+
+A query like `sum by (code) (rate(http_requests_total{service="checkout"}[5m]))` executes as:
+
+1. **Select series** with label matchers: intersect the posting lists for `__name__=http_requests_total` and `service=checkout` in each block's inverted index.
+2. **Fetch chunks** for the time range from ingesters (recent data) and object storage (older blocks), via a caching layer for index and chunks.
+3. **Evaluate functions** per series at each step: `rate` over a 5 minute window, handling counter resets.
+4. **Aggregate** across series by the `code` label.
+
+Scaling the query path:
+
+- A **query frontend** splits long ranges into per-day sub-queries run in parallel and caches results by aligned time ranges, so refreshing a dashboard only computes the newest slice.
+- **Recording rules** precompute expensive expressions every minute into new, low-cardinality series, which dashboards and alerts query cheaply.
+- **Limits**: maximum series touched, samples scanned and query duration, so one heavy query cannot starve others.
+- **Shuffle sharding** of tenants across queriers isolates noisy neighbours.
+
+## Step 11: Deep dive: alert evaluation
+
+```mermaid
+stateDiagram-v2
+  [*] --> Inactive
+  Inactive --> Pending: expression true
+  Pending --> Inactive: false before for duration
+  Pending --> Firing: true for the whole for duration
+  Firing --> Firing: still true, resend periodically
+  Firing --> Resolved: expression false
+  Resolved --> Inactive: resolved notification sent
+  Resolved --> [*]
+```
+
+- **Rule evaluators** run each rule group on a fixed interval (for example every 30 s), query the engine, and produce an alert instance per resulting label set (one per service and region, for example).
+- The **`for` clause** keeps an alert pending until the condition has held for the whole duration, which suppresses flapping on brief spikes.
+- **Absence alerts** (`absent()` or `up == 0`) catch targets that stopped reporting, which threshold alerts never fire on.
+- **SLO burn-rate alerts** compare the error rate against the error budget over a short and a long window together, as popularized by the Google SRE workbook. See [SLOs and error budgets](#/architecture-ops/slo-error-budgets).
+- **Sharding rules** across evaluators by rule group hash, with each group owned by one evaluator at a time. Running two evaluator replicas is acceptable because the alert manager deduplicates.
+- **Evaluation close to data**: for the most critical alerts, evaluate in each region or cluster against local data, so an alert can fire even if the central system or the cross-region network is down.
+
+## Step 12: Deep dive: dedup, grouping and routing
+
+The **alert manager** receives alert instances from all evaluator replicas and decides who gets told what.
+
+1. **Dedup**: identical alerts (same label set) from replicas and repeated evaluations collapse into one, identified by a fingerprint of labels.
+2. **Grouping**: alerts are grouped by labels such as `alertname`, `cluster` and `service`. A database outage that triggers 300 service alerts becomes one notification listing them. `group_wait` delays the first notification briefly to collect the group; `group_interval` controls updates.
+3. **Inhibition**: if `DatacenterDown` is firing, suppress `ServiceUnreachable` alerts in that datacenter.
+4. **Silences**: time-bounded mutes matching labels, created for maintenance or known issues, with an author and a reason.
+5. **Routing tree**: match labels (`team=payments, severity=page`) to receivers: page the payments on-call, post `severity=ticket` to a chat channel, open tickets for warnings.
+6. **Notification delivery**: retries with backoff, rate limits per receiver, and **escalation** if a page is not acknowledged. Delivery to paging providers is idempotent by alert fingerprint. See [Notification system](#/hld-case-studies/notification-system).
+7. **HA**: alert manager replicas gossip notification state and silences so a failover does not resend everything or forget silences. See [Gossip protocols](#/foundations/gossip-protocols).
+
+```yaml
+route:
+  receiver: default-chat
+  group_by: [alertname, cluster, service]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [ 'severity="page"', 'team="payments"' ]
+      receiver: payments-pager
+    - matchers: [ 'severity="ticket"' ]
+      receiver: ticket-queue
+inhibit_rules:
+  - source_matchers: [ 'alertname="DatacenterDown"' ]
+    target_matchers: [ 'severity="page"' ]
+    equal: [ datacenter ]
+```
+
+## Step 13: Key flow: from a spike to a page
+
+```mermaid
+sequenceDiagram
+  participant S as Checkout pod
+  participant SC as Scraper
+  participant I as Ingesters
+  participant R as Rule evaluator
+  participant Q as Querier
+  participant A as Alert manager
+  participant P as Pager
+  SC->>S: GET /metrics every 15 s
+  S-->>SC: counters with code 500 rising
+  SC->>I: remote-write samples
+  R->>Q: evaluate error ratio rule
+  Q->>I: fetch last 5 min series
+  I-->>Q: samples
+  Q-->>R: 4.1 percent, above 2 percent
+  R->>R: Pending, then Firing after 5 min
+  R->>A: alert CheckoutHighErrorRate
+  A->>A: dedup, group, check silences, route
+  A->>P: page payments on-call
+  P-->>A: acknowledged
+```
+
+## Step 14: Walkthrough: an outage without an alert storm
+
+<Walkthrough
+  title="One database failure, one page"
+  height={400}
+  nodes={[
+    { id: 'db', label: 'Orders DB', sub: 'primary fails', x: 8, y: 50, kind: 'db' },
+    { id: 'svc', label: '40 services', sub: 'errors rise', x: 27, y: 20, kind: 'service' },
+    { id: 'tsdb', label: 'TSDB', sub: 'ingesters', x: 27, y: 80, kind: 'db' },
+    { id: 'rule', label: 'Rule evaluators', sub: 'two replicas', x: 52, y: 50, kind: 'worker' },
+    { id: 'am', label: 'Alert manager', sub: 'dedup and group', x: 74, y: 22, kind: 'service' },
+    { id: 'pg', label: 'Pager', sub: 'on-call', x: 92, y: 55, kind: 'external' },
+    { id: 'chat', label: 'Team chat', sub: 'context', x: 74, y: 85, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'db', to: 'svc', label: 'connections refused', tone: 'bad', detail: 'The orders database primary fails. Forty dependent services start returning errors within seconds.' },
+    { from: 'svc', to: 'tsdb', label: 'error counters rise', detail: 'Scrapers collect the rising 5xx counters and a database exporter reports the primary as down.' },
+    { from: 'rule', to: 'tsdb', label: 'evaluate 20K rules', detail: 'Both evaluator replicas run their rule groups every 30 seconds. The DB down rule and 40 service error-rate rules turn pending.' },
+    { from: 'rule', to: 'am', label: '82 alert instances', tone: 'warn', detail: 'After their for durations, 41 alerts fire from each of two replicas. Without help that would be dozens of pages.' },
+    { from: 'am', to: 'am', label: 'dedup replicas to 41', detail: 'Identical fingerprints from the two evaluators collapse into one instance each.' },
+    { from: 'am', to: 'am', label: 'inhibit symptoms', tone: 'ok', detail: 'An inhibition rule says that when OrdersDBDown fires, service error alerts with the same dependency label do not page.' },
+    { from: 'am', to: 'pg', label: 'one page: OrdersDBDown', tone: 'ok', detail: 'The database on-call is paged once, with a runbook link and the list of affected services in the payload.' },
+    { from: 'am', to: 'chat', label: 'grouped summary', detail: 'Service teams get a single grouped chat message for context, not a page. When the DB recovers, resolved notifications follow.' },
+  ]}
+/>
+
+## Step 15: Monitoring the monitoring
+
+- **Meta-monitoring**: a separate, small, independent system watches the main platform (ingestion lag, rule evaluation failures, notification delivery failures).
+- **Dead man's switch**: an always-firing `Watchdog` alert is sent to an external service; if it stops arriving, that service pages, proving the alert path is alive end to end.
+- **Failure domains**: per-region collection and alerting so a region failure does not blind other regions, and a cross-region view for global dashboards.
+- **Graceful degradation**: under overload, shed dashboard and ad-hoc queries before rule evaluation, and rule evaluation for low-severity rules before paging rules.
+
+## Scaling summary
+
+| Component | Scales by | Watch |
+| --- | --- | --- |
+| Scrapers and collectors | target sharding | scrape duration, missed scrapes |
+| Distributors | stateless replicas | rejected samples, limits |
+| Ingesters | series hash ring, replication 3 | memory per series, WAL replay time |
+| Object storage blocks | unbounded | compaction backlog |
+| Queriers and frontend | stateless replicas, result cache | series touched per query |
+| Rule evaluators | rule group sharding | evaluation duration versus interval |
+| Alert manager | small HA cluster with gossip | notification failures |
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Cardinality explosion | Ingester OOM, ingestion outage | Per-tenant and per-metric series limits, relabeling, alerts on growth |
+| Ingester crash | Recent data unavailable | WAL replay, replication factor 3, quorum writes |
+| Central system down | No alerts | Regional evaluation, dead man's switch, meta-monitoring |
+| Slow heavy query | Starves dashboards and rules | Query limits, separate query paths for rules |
+| Flapping metric | Pager noise | `for` durations, hysteresis, grouping |
+| Alert storm | Responder overload | Grouping, inhibition, symptom-based alerting |
+| Target silently disappears | No data, no alert | `up` and absence alerts |
+| Notification provider outage | Missed pages | Multiple providers, retries, escalation |
+| Clock skew on push sources | Out-of-order samples rejected | Accept small out-of-order windows, use collector timestamps |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Collection | Pull inside clusters, push to the backend | Pure push loses scrape-based health; pure pull struggles across networks and for short jobs |
+| Storage | Purpose-built TSDB with compressed chunks and object storage | Row-per-sample SQL is about 30x larger and slower |
+| Long range | Downsampled blocks with min, max, sum, count | Raw only makes year-long queries unusable |
+| Percentiles | Histogram buckets | Stored percentiles cannot be aggregated |
+| Cardinality | Hard limits plus edge aggregation | Unlimited labels let one team take down the platform |
+| Alert noise | for durations, grouping, inhibition | Raw threshold alerts cause pager fatigue |
+| Alert reliability | Regional evaluation, watchdog | A single central evaluator fails exactly when needed most |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Handles tens of millions of series with compressed, cheap object storage',
+    'Horizontal scaling of every stateless tier, hash-ring sharding for ingesters',
+    'Fast dashboards through recording rules, query splitting and result caching',
+    'Alerts are deduplicated, grouped and routed, so responders get signal, not noise',
+    'Regional evaluation and a dead man switch keep alerting alive during outages',
+  ]}
+  cons={[
+    'Many components to run: collectors, distributors, ingesters, compactors, queriers, evaluators, alert managers',
+    'Cardinality must be policed constantly',
+    'Downsampling loses detail for old data',
+    'Ingesters are stateful, so rollouts and rebalancing need care',
+    'Alert quality depends on good rules and runbooks, not just the platform',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Prometheus**, a CNCF graduated project inspired by Google's internal Borgmon, popularized pull-based scraping, label-based series and PromQL. Its TSDB uses Gorilla-style chunk compression and 2 hour blocks.
+- **Facebook's Gorilla** paper (VLDB 2015) introduced delta-of-delta timestamps and XOR value compression, reporting about 1.37 bytes per data point.
+- **Google Monarch** (VLDB 2020) describes a planet-scale, in-memory, multi-tenant time-series system with regional zones and global query fan-out.
+- **Uber M3**, **Cortex**, **Grafana Mimir**, **Thanos** and **VictoriaMetrics** are open-source systems for horizontally scaling Prometheus-compatible metrics.
+- **Alertmanager** from the Prometheus project implements grouping, inhibition, silences and gossip-based HA as described here.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **OpenTelemetry** has become the common vendor-neutral standard for emitting metrics, traces and logs, with OTLP as the wire protocol, and Prometheus has added OTLP ingestion support.
+- **Native or exponential histograms** (in Prometheus and OpenTelemetry) give high-resolution, mergeable latency distributions at much lower series cost than classic fixed buckets.
+- **Cost and cardinality management** has become a major focus, with tools that show series cost per team and aggregate or drop unused metrics automatically.
+- **AI-assisted triage** features in observability products summarize firing alerts and correlate them with deploys and traces; they assist responders but do not replace well-designed alert rules.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **hospital ward's patient monitors**. Every bed has sensors (exporters) reporting heart rate and oxygen; a central station polls them (pull) or receives readings from wearable devices (push). The station keeps a detailed recent chart and a summarized history (downsampling). Alarms do not sound for a single odd beat, only for a sustained problem (`for` duration). When the power fails on a whole floor, the nurse gets one alarm for the floor, not forty for each bed (grouping and inhibition), and it goes to the nurse responsible for that floor (routing). And the alarm system has its own battery and a test light, because a silent alarm is the worst failure (dead man's switch).
+</Callout>
+
+## Interview questions
+
+<QA q="Push or pull for metrics collection? Which would you choose?">
+Both, for different hops. Pull works well inside a cluster: service discovery provides targets, the collector controls load, and a failed scrape is itself a health signal. Push is needed for short-lived jobs, serverless, devices behind NAT and for shipping from clusters to a central backend. A common design is local scraping by agents or OpenTelemetry Collectors with remote-write or OTLP push to the central store, with authentication, per-tenant quotas and explicit absence detection on the push side.
+</QA>
+
+<QA q="How does a time-series database store samples so compactly?">
+It buffers recent samples per series in memory and seals them into chunks of about 120 samples. Timestamps use delta-of-delta encoding, which is often a single bit when the scrape interval is regular. Values are XORed with the previous value and only the meaningful bits are written, since consecutive values share most bits. This brings 16 raw bytes down to around 1.4 bytes per sample. Chunks are grouped into immutable time blocks with an inverted label index and uploaded to object storage.
+</QA>
+
+<QA q="What is high cardinality and how do you protect the system from it?">
+Cardinality is the number of unique label combinations, and each one is a separate series with memory and index cost. Labels like user ID, request ID or full URL paths create millions of series and can crash ingesters. Protect with per-tenant and per-metric series limits, label value length limits, relabeling or normalization at the collector, edge aggregation that removes unneeded labels, cardinality reports per team, and guidance to put unbounded identifiers in logs and traces, linked via exemplars.
+</QA>
+
+<QA q="How do you query a year of data quickly?">
+Downsample. A compactor builds 5 minute and 1 hour resolution blocks from raw data, storing min, max, sum and count for each point so averages and peaks remain correct. The query engine chooses resolution based on range and step. The query frontend splits long ranges into parallel sub-queries and caches aligned results. Recording rules precompute expensive expressions. For percentiles, store histogram buckets and compute quantiles after summing buckets.
+</QA>
+
+<QA q="How do you avoid flapping and noisy alerts?">
+Use a for duration so the condition must hold for several evaluations before firing, alert on rates and ratios over windows rather than instantaneous values, add hysteresis where needed, and prefer symptom-based alerts tied to SLOs, such as multi-window burn rates, over every possible cause. In the alert manager, group related alerts, inhibit symptom alerts when the cause is already firing, and route low-severity alerts to tickets instead of pages.
+</QA>
+
+<QA q="How do you make sure alerting still works when the infrastructure is failing?">
+Evaluate critical rules close to the data in each region or cluster so they do not depend on a central system or cross-region links. Run evaluators and alert managers as replicated HA sets, with the alert manager deduplicating. Use a dead man's switch: an always-firing watchdog alert sent to an external service that pages if the heartbeat stops. Use a separate meta-monitoring stack and more than one notification provider.
+</QA>
+
+<QA q="How would you shard the storage layer?">
+Hash each series, using tenant plus sorted labels, onto a consistent hash ring of ingesters and replicate each series to three of them, with quorum writes. Ingesters keep the recent head in memory with a WAL, and flush immutable blocks to object storage, which holds long-term data with no sharding needed. Queriers fan out to the ingesters for recent data and to a store gateway for older blocks, deduplicating replicas. Shuffle sharding limits each tenant to a subset of ingesters for isolation.
+</QA>
+
+<QA q="Why can you not just average p99 latencies across instances?">
+Percentiles are not additive: the average of each instance's p99 is not the fleet p99, and a downsampled average of p99 values is also meaningless. Instead, export histograms with buckets, sum the bucket counts across instances and over time, and compute the quantile from the merged histogram. Native or exponential histograms make this accurate with low series cost.
+</QA>
+
+<QA q="How does the alert manager reduce 300 alerts into one useful notification?">
+It deduplicates identical alerts from replicated evaluators using a fingerprint of labels, groups alerts by configured labels such as alert name, cluster and service with a short group wait, applies inhibition rules so a root-cause alert suppresses dependent symptom alerts, checks silences, and then walks a routing tree to pick the right receiver. One notification contains the grouped list, and updates are batched by the group interval.
+</QA>
+
+<Callout type="key">
+Metrics monitoring = **label-based series, compressed time-series blocks, downsampling, cardinality limits and a noise-free, highly available alert path**. In interviews: combine pull inside clusters with push to the backend, explain the head, WAL, chunks and blocks write path with delta-of-delta and XOR compression, shard series on a hash ring with replication, downsample with min, max, sum and count, use histograms for percentiles, police cardinality with limits, evaluate rules with for durations close to the data, and dedup, group, inhibit and route alerts, with a dead man's switch proving the whole path works.
+</Callout>

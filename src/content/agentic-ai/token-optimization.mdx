@@ -1,0 +1,482 @@
+export const meta = {
+  title: 'Token Optimization for Agents',
+  summary: 'Where tokens go in an agent loop and how to stop paying for them twice: the quadratic maths of re-sent history, compaction strategies, tool result truncation and pagination, dynamic tool loading versus cache stability, compact formats, structured state, sub-agent isolation, reasoning effort controls and measuring tokens per successful task.',
+  level: 'Advanced',
+  tags: ['tokens', 'context window', 'compaction', 'tool results', 'dynamic tools', 'sub-agents', 'reasoning effort', 'context engineering', 'cost', 'agents'],
+  order: 16,
+};
+
+<Callout type="tldr">
+In an agent loop the model re-reads **everything so far** on every step, so total input tokens grow roughly with the **square** of the number of steps. The levers, in order of impact: keep the **static prefix cached**, keep **tool results small** (project, truncate, paginate, store out of band), **compact** history into structured state well before the window fills, **load tools on demand** without breaking the cache, **isolate exploration in sub-agents** that return summaries, pick **compact output formats**, and set **reasoning effort** per step. Measure **tokens per successful task**, never tokens per call.
+</Callout>
+
+## Definition
+
+- **Context**: every token the model reads on a call: system prompt, tool schemas, conversation and tool history, retrieved data and the new message.
+- **Agent loop**: repeated calls where each step appends the model's action and the tool's observation, then calls the model again with the whole transcript.
+- **Compaction**: replacing part of the context with a shorter representation (summary, structured state, stubs) while preserving what future steps need.
+- **Tokens per successful task (TPST)**: total input, output and reasoning tokens across a run, divided by successful runs. The metric to optimise.
+
+The overview in [LLM Cost & Latency Optimization](#/ai-llm/llm-cost-latency) covers trimming for single calls, and [Agent Memory](#/agentic-ai/agent-memory) covers context engineering principles. This page is the quantitative deep dive for multi-step agents.
+
+## Why it matters
+
+- **Input dominates agent spend**. Chat is often output-heavy; agents are input-heavy, commonly 20 to 100 input tokens per output token, because each step re-reads the transcript.
+- **Growth is superlinear**. Doubling task length roughly quadruples input tokens without compaction.
+- **Long context degrades quality**. Accuracy on retrieving and using facts tends to drop as context grows and fills with stale tool output, so fewer tokens often means better answers, not just cheaper ones.
+- **Latency follows tokens**. Prefill time grows with uncached input, and long contexts make each decode step slower.
+- **Quota is measured in tokens**. Provider limits are in tokens per minute, so tokens per run sets maximum runs per minute.
+
+## Where tokens go in an agent loop
+
+A representative breakdown for one step of a mid-task coding or support agent:
+
+| Component | Typical size | Changes per step? | Lever |
+| --- | --- | --- | --- |
+| System prompt and policies | 2k-6k | No | Cache, edit for brevity |
+| Tool schemas | 300-800 per tool, often 5k-30k total | Rarely | Fewer tools, dynamic loading, shorter descriptions |
+| Few-shot examples | 1k-5k | No | Cache, or remove once the model is good enough |
+| History of actions and thoughts | Grows with steps | Appends | Compaction, structured state |
+| Tool results | 100 to 50k per call | Appends | Projection, truncation, pagination, stubs |
+| Retrieved documents | 2k-20k | Often | Rerank, fewer chunks, just-in-time reads |
+| New user message | Small | Yes | Nothing to do |
+| Output and visible reasoning | 100-2k | Yes | Concise formats, max tokens |
+| Hidden reasoning tokens | 0 to tens of thousands | Yes | Reasoning effort per step |
+
+```mermaid
+%% Token flow of a single agent step
+flowchart LR
+  subgraph STATIC["Static prefix, cacheable"]
+    SP["System prompt"]
+    TS["Tool schemas"]
+    FS["Few-shot examples"]
+  end
+  subgraph GROWING["Grows every step"]
+    HI["Actions and thoughts"]
+    TR["Tool results"]
+  end
+  subgraph FRESH["New each step"]
+    UM["New message or observation"]
+  end
+  STATIC --> M["Model call"]
+  GROWING --> M
+  FRESH --> M
+  M --> OUT["Action plus reasoning tokens"]
+  OUT -->|"appended"| HI
+  OUT -->|"tool runs"| TR
+```
+
+The first job is to measure your own breakdown. Count tokens per component before sending, using the provider tokenizer or an approximate one, and log it per step:
+
+```python
+def token_breakdown(tok, system, tools, history, new_msg):
+    parts = {
+        "system": tok.count(system),
+        "tools": sum(tok.count(json.dumps(t)) for t in tools),
+        "history_actions": sum(tok.count(m.text) for m in history if m.kind == "action"),
+        "history_tool_results": sum(tok.count(m.text) for m in history if m.kind == "tool_result"),
+        "new": tok.count(new_msg),
+    }
+    parts["total"] = sum(parts.values())
+    return parts
+```
+
+In most agents the answer surprises the team: **tool results and tool schemas** together exceed everything else.
+
+## The quadratic growth of re-sent history
+
+Let `P` be the static prefix, `d` the tokens appended per step (action plus tool result), and `n` the number of steps. Step `k` sends `P + (k - 1) x d` input tokens. Summed over the run:
+
+```text
+total_input(n) = n x P + d x (0 + 1 + ... + (n - 1))
+               = n x P + d x n x (n - 1) / 2
+```
+
+The second term is quadratic in `n`. Worked numbers with `P = 8,000` and `d = 2,000`:
+
+| Steps n | Prefix term n x P | History term | Total input | Per-step average |
+| --- | --- | --- | --- | --- |
+| 5 | 40,000 | 20,000 | 60,000 | 12,000 |
+| 10 | 80,000 | 90,000 | 170,000 | 17,000 |
+| 30 | 240,000 | 870,000 | 1,110,000 | 37,000 |
+| 60 | 480,000 | 3,540,000 | 4,020,000 | 67,000 |
+
+Going from 30 to 60 steps multiplies total input by about 3.6x, not 2x. Two observations drive every strategy below:
+
+- **Prompt caching attacks the prefix term and the re-read part of history**: in a well-structured loop every step's input except the newest `d` tokens was already sent last step, so it can be a cache read. Caching changes the price of the quadratic term, not its size. See [Prompt & Context Caching Deep Dive](#/agentic-ai/prompt-context-caching).
+- **Shrinking `d` and capping history attack the size**. If you compact so history never exceeds a cap `H`, total input becomes roughly linear: `n x (P + H)`.
+
+With a cap of `H = 16,000` at 60 steps, total input is about `60 x 24,000 = 1,440,000` instead of 4 million, and every step stays in the zone where the model is accurate.
+
+```python
+def total_input(n, P, d, cap=None):
+    total, hist = 0, 0
+    for _ in range(n):
+        total += P + hist
+        hist = hist + d if cap is None else min(hist + d, cap)
+    return total
+
+print(total_input(60, 8000, 2000))             # 4,020,000
+print(total_input(60, 8000, 2000, cap=16000))  # 1,368,000 (exact simulation)
+print(total_input(60, 8000, 500))              # 1,365,000 by shrinking d alone
+```
+
+Shrinking `d` from 2,000 to 500 by keeping tool results small is as effective as compaction here, and it has none of compaction's information loss. **Fix tool results first.**
+
+## Tool result hygiene
+
+Tool results are the largest and least disciplined component. Treat every tool as an API whose consumer is a token budget.
+
+### Projection: return only what the agent needs
+
+```typescript
+// Raw order API response: about 4,000 tokens of nested JSON
+// Projected view for the agent: about 120 tokens
+function projectOrder(o: Order) {
+  return {
+    id: o.id,
+    status: o.status,
+    placed: o.createdAt.slice(0, 10),
+    total: `${o.total.amount} ${o.total.currency}`,
+    items: o.lines.map((l) => `${l.qty}x ${l.sku} ${l.title.slice(0, 40)}`),
+    refundable_until: o.policy.refundDeadline?.slice(0, 10) ?? null,
+  };
+}
+```
+
+Design tools at the **task level** (`get_refund_context(order_id)`) rather than mirroring a REST API (`get_order`, `get_lines`, `get_policy`, `get_shipments`). Fewer calls, fewer schemas and pre-joined results.
+
+### Truncation with a signal
+
+Hard-truncate long outputs but tell the model what was cut and how to get more:
+
+```python
+def bounded(text, tok, limit=2000):
+    n = tok.count(text)
+    if n <= limit:
+        return text
+    head = tok.decode(tok.encode(text)[: limit - 100])
+    return f"{head}\n[truncated: showing {limit} of {n} tokens. Call read_more(cursor='{store(text)}') or refine the query]"
+```
+
+Silent truncation is a pitfall: the model assumes it saw everything.
+
+### Pagination and search over dumps
+
+- Return the **first page plus a cursor**, not 500 rows. Most decisions need the top few.
+- For logs and files, offer `grep` and `read_range` tools instead of `read_all`. Coding agents work this way: search, then read the relevant lines.
+- Let the agent ask for **counts and aggregates** (`count_failed_jobs`) rather than listing everything to count it.
+
+### Out-of-band storage and stubs
+
+Store large results in a scratch store (object storage, a key-value store, a sandbox file) and put a **reference** in context: `result stored as artifact a17, 3,412 rows, columns: id, amount, status`. The agent reads slices when needed. After a result has been used, replace it in history with a one-line stub. Some providers now offer server-side context editing that clears old tool results automatically; the same idea is easy to implement client side.
+
+### Summarise only when you must
+
+LLM summarisation of a tool result costs a call and can drop the detail that mattered. Prefer deterministic projection and truncation. Use a small-model summary for genuinely unstructured blobs (web pages, long documents), and keep the raw result addressable by reference.
+
+## Compaction strategies for history
+
+When history still grows, compact it. Strategies from cheapest to richest:
+
+| Strategy | How | Keeps | Loses | Cost |
+| --- | --- | --- | --- | --- |
+| Sliding window | Keep last K turns verbatim | Recent detail | Early constraints and decisions | Free |
+| Stub old tool results | Replace used results with one-liners | All reasoning, IDs | Raw data, re-fetchable | Free |
+| Rolling summary | Summarise turns older than K into a running summary | Gist | Exact values, nuance | One small call per compaction |
+| Structured state | Maintain a typed state object and drop the transcript | Decisions, facts, plan, open items | Narrative | Small calls or code updates |
+| Hierarchical | Summaries of summaries for very long runs | Long-horizon gist | Detail of old phases | Occasional calls |
+
+Compaction should be **triggered by a threshold** (for example 60 to 80 percent of the window or a fixed token cap), **done in bulk** rather than every step, and **append-only where possible** so the prefix cache survives. Rewriting the middle of the transcript invalidates the cache for everything after it, so compact rarely and in large chunks: one cache miss after compaction is cheaper than a slow death of quality.
+
+```mermaid
+%% Context lifecycle with threshold-triggered compaction
+stateDiagram-v2
+  [*] --> Growing
+  Growing --> Growing: append action and stubbed result
+  Growing --> Compacting: history over cap
+  Compacting --> Growing: state block rewritten, transcript dropped
+  Growing --> Delegating: exploration subtask
+  Delegating --> Growing: summary returned from sub-agent
+  Growing --> [*]: task done
+```
+
+### Structured state instead of transcripts
+
+The most robust compaction keeps a **typed state block** the agent updates, and discards raw turns:
+
+```json
+{
+  "goal": "Refund damaged kettle on order 8812",
+  "facts": {
+    "order_id": "8812",
+    "item": "kettle",
+    "amount": "34.99 EUR",
+    "delivered": "2026-11-28",
+    "policy": "30 day returns, damaged items refundable without return"
+  },
+  "decisions": ["eligible: damaged, within 30 days"],
+  "done": ["fetched order", "checked policy"],
+  "next": ["issue_refund", "send confirmation"],
+  "open_questions": [],
+  "artifacts": ["photo_upload_a3"]
+}
+```
+
+This block is a few hundred tokens and replaces thousands. It is also inspectable, testable and a natural checkpoint for [Durable Agents](#/agentic-ai/durable-agents). Keep it at the **end** of the context (it changes) and the system prompt at the start (it does not).
+
+## Tool schemas and dynamic tool loading
+
+Fifty tools at about 400 tokens each is 20,000 tokens on every call. Options:
+
+- **Prune and merge**: fewer, task-level tools with short, precise descriptions. Examples in descriptions are expensive; keep one.
+- **Route tool sets by intent**: a triage step picks a toolset (billing, shipping, account) and the agent sees only 6 to 10 tools.
+- **Tool search**: expose a `search_tools(query)` meta-tool; matched tool definitions are added for the rest of the run. Useful with large [MCP](#/agentic-ai/tool-calling-mcp) catalogues.
+
+The trap is **cache stability**. Tool definitions usually sit near the start of the prompt. Adding or removing a tool mid-run rewrites the prefix and invalidates the cache for everything after it. Patterns that respect the cache:
+
+1. **Choose the toolset once** at run start and keep it fixed for the run.
+2. **Append newly loaded tools** at the end of the tool list or as a later message, never reorder.
+3. **Mask instead of remove**: keep all tool definitions stable and enforce which tools are allowed at this step through instructions, the API's tool choice controls, or constrained decoding. Practitioner write-ups on context engineering for production agents describe exactly this trade-off.
+4. **Sort tools deterministically** by name so set membership changes do not reshuffle order.
+
+## Compact formats
+
+Output tokens are the expensive ones, and the agent's own outputs become future inputs. Pick formats that carry the same information in fewer tokens.
+
+| Format | Relative tokens for a 20-row table | Notes |
+| --- | --- | --- |
+| Pretty-printed JSON | 1.0x (baseline) | Repeated keys, whitespace and quotes |
+| Minified JSON | about 0.7x | Keys still repeated per row |
+| YAML | about 0.7-0.8x | Readable, whitespace sensitive |
+| CSV or TSV with header | about 0.3-0.4x | Keys once; best for uniform rows |
+| IDs plus lookup | much smaller | Refer to `item_17` instead of repeating the object |
+
+Ratios vary by tokenizer and data; measure on your payloads. Other format wins:
+
+- Ask for **diffs or patches**, not whole rewritten files.
+- Ask for **labels and IDs**, not prose explanations, when code consumes the result.
+- Use **short enums** in schemas (`refund`, `track`) rather than sentences.
+- Set `max_tokens` per step from the profile, not a global maximum.
+
+## Sub-agent context isolation
+
+A sub-agent gets a **fresh context** with only the task description and the tools it needs, does its exploration, and returns a compact result. The parent never sees the 80,000 tokens of searching.
+
+```mermaid
+%% Sub-agents burn tokens in their own windows and return summaries
+sequenceDiagram
+  participant P as Parent agent
+  participant S1 as Sub-agent search
+  participant S2 as Sub-agent tests
+  P->>S1: find where auth tokens are validated
+  P->>S2: run failing test suite and report causes
+  S1->>S1: 25 searches and reads, 70k tokens
+  S2->>S2: run tests, read logs, 40k tokens
+  S1-->>P: 3 file paths and 1 paragraph, 600 tokens
+  S2-->>P: 2 root causes with line refs, 500 tokens
+  P->>P: continue with 1.1k new tokens, not 110k
+```
+
+Trade-offs. Isolation reduces **parent** context and quality-damaging noise, but total tokens can rise: each sub-agent re-sends its own system prompt, and parallel sub-agents may duplicate work. It pays off when exploration is large relative to the result and when sub-tasks are independent. See [Multi-Agent Systems](#/agentic-ai/multi-agent-systems). Define a **return contract**: a schema with a hard token cap for the sub-agent's answer.
+
+## Reasoning effort controls
+
+Reasoning models emit hidden thinking tokens billed as output. On agent loops this can be the largest single line item, because it repeats every step.
+
+- Most major providers expose a control: an effort level or an explicit thinking token budget. Set it **per step type**, not per application.
+- **Low effort** for tool argument filling, extraction and routing; **high effort** for initial planning, debugging and final synthesis of hard tasks.
+- Some APIs require passing previous reasoning items back on subsequent turns for tool-use continuity; follow the provider's rules, since dropping them can hurt quality and caching.
+- Measure the **effort curve**: success rate and tokens at each effort level on your evals. The knee of the curve is usually well below the maximum.
+
+```python
+EFFORT_BY_STEP = {
+    "triage": "low",
+    "fill_tool_args": "low",
+    "plan": "high",
+    "replan_after_error": "medium",
+    "final_answer": "medium",
+}
+
+def call(step_type, messages, tools):
+    return client.responses.create(
+        model=MODEL,
+        input=messages,
+        tools=tools,
+        reasoning={"effort": EFFORT_BY_STEP.get(step_type, "medium")},
+        max_output_tokens=MAX_OUT[step_type],
+    )
+```
+
+Parameter names differ by provider and change over time; the pattern of a per-step table is what matters.
+
+<Walkthrough
+  title="One agent step with a disciplined token budget"
+  height={380}
+  nodes={[
+    { id: 'orch', label: 'Agent loop', sub: 'context builder', x: 10, y: 50, kind: 'service' },
+    { id: 'state', label: 'State store', sub: 'typed state block', x: 32, y: 12, kind: 'db' },
+    { id: 'llm', label: 'Model', sub: 'cached prefix', x: 58, y: 50, kind: 'external' },
+    { id: 'tool', label: 'Search tool', sub: 'returns 3k rows', x: 86, y: 18, kind: 'service' },
+    { id: 'art', label: 'Artifact store', sub: 'object storage', x: 86, y: 82, kind: 'db' },
+    { id: 'meter', label: 'Token meter', sub: 'per step logs', x: 32, y: 88, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'orch', to: 'state', label: 'load state block', detail: 'Instead of replaying 40 turns, the loop loads a 400-token state block with goal, facts, decisions and next actions.' },
+    { from: 'orch', to: 'llm', label: 'stable prefix + state + new obs', tone: 'ok', detail: 'System prompt and a fixed toolset form a byte-stable prefix that is a cache read. Only the state block and newest observation are new tokens.' },
+    { from: 'llm', to: 'orch', label: 'tool call, low effort', detail: 'This is an argument-filling step, so reasoning effort is set low. Hidden reasoning is a few hundred tokens instead of thousands.' },
+    { from: 'orch', to: 'tool', label: 'search_invoices(status=failed)', detail: 'The tool returns 3,000 rows, about 90,000 tokens if pasted raw.' },
+    { from: 'orch', to: 'art', label: 'store full result as a17', detail: 'The full result goes to the artifact store. Context gets a count, the column names, the first 10 rows as CSV and a cursor.' },
+    { from: 'orch', to: 'state', label: 'update facts and next', detail: 'Code updates the state block: 3,000 failed invoices, artifact a17, next step aggregate by error code.' },
+    { from: 'orch', to: 'meter', label: 'log tokens by component', tone: 'ok', detail: 'Step added about 450 tokens to context instead of 90,000. The meter records input, cached, output and reasoning tokens for this step.' },
+  ]}
+/>
+
+## Measuring tokens per successful task
+
+Tokens per call is easy to improve by making the agent take more, smaller steps. Tokens per **successful task** is the honest metric.
+
+```sql
+-- Tokens and cost per successful task by intent, last 7 days
+SELECT r.intent,
+       COUNT(*) FILTER (WHERE r.success)                         AS successes,
+       SUM(s.input_tokens - s.cached_tokens)                     AS uncached_in,
+       SUM(s.cached_tokens)                                      AS cached_in,
+       SUM(s.output_tokens)                                      AS out_tok,
+       SUM(s.reasoning_tokens)                                   AS reasoning_tok,
+       SUM(s.input_tokens + s.output_tokens)::float
+         / NULLIF(COUNT(DISTINCT r.run_id) FILTER (WHERE r.success), 0) AS tokens_per_success,
+       SUM(s.cached_tokens)::float / NULLIF(SUM(s.input_tokens), 0)     AS cache_hit_rate
+FROM runs r
+JOIN llm_spans s ON s.run_id = r.run_id
+WHERE r.started_at >= now() - interval '7 days'
+GROUP BY r.intent
+ORDER BY tokens_per_success DESC;
+```
+
+Track alongside it: **steps per run** (distribution, not mean), **max context size per run**, **compaction count per run** and **success rate**. A token optimisation that lowers success is a cost increase per success.
+
+<KeyNumbers items={[
+  { value: 'n squared', label: 'Growth of total input tokens with steps when history is re-sent uncompacted' },
+  { value: '300-800', label: 'Typical tokens per tool schema with description and parameters' },
+  { value: '20-100x', label: 'Common input to output token ratio in agent loops' },
+  { value: '60-80%', label: 'Window fill level where many agents trigger compaction' },
+  { value: '2-4x', label: 'Typical token saving of CSV over pretty JSON for uniform rows' },
+]} />
+
+## Real-world examples
+
+<Callout type="example">
+- **Coding agents** such as Claude Code and similar tools search and read file ranges instead of loading whole repositories, compact long sessions into summaries, and delegate exploration to sub-agents with fresh contexts.
+- **Providers** have added features aimed at agent token costs: prompt caching, reasoning effort or thinking budget controls, and in some cases server-side clearing of old tool results.
+- **Context engineering write-ups** from teams building production agents (for example Anthropic's engineering blog and the Manus team's post on context engineering) emphasise stable prefixes, file-system-as-memory and keeping tool results small.
+- **MCP servers with large catalogues** increasingly pair with tool search or per-task tool filtering so agents do not load every schema.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Large cost reduction, often the biggest lever for agents after deleting steps',
+    'Better accuracy because the model sees less noise',
+    'Lower prefill latency and more runs per token quota',
+    'Structured state doubles as a checkpoint and debugging aid',
+    'Bounded context makes long-running agents possible at all',
+  ]}
+  cons={[
+    'Compaction can drop the one detail a later step needed',
+    'Rewrites in the middle of the context break prompt caching',
+    'Dynamic tool loading adds a step and can confuse the model',
+    'Sub-agents can increase total tokens even as parent context shrinks',
+    'Low reasoning effort can quietly lower success on hard tasks',
+  ]}
+/>
+
+## When to use and when not
+
+- **Always** project tool results, cap outputs and keep a stable prefix. These have almost no downside.
+- **Use compaction** for runs that routinely exceed a few tens of thousands of tokens or tens of steps.
+- **Use sub-agents** when exploration output is large relative to the useful answer.
+- **Skip heavy machinery** for short agents (under about 5 steps); caching and tool hygiene are enough.
+- **Be careful** in regulated flows where the full record of what the model saw must be retained: compact the model's context, but keep the full transcript in the audit log.
+
+## Best practices
+
+- Log a per-component token breakdown on every step; review the top intents weekly.
+- Design tools at task level with projected, bounded outputs and explicit truncation markers.
+- Keep system prompt and tool list byte-stable for a run; put volatile state at the end.
+- Compact rarely, in bulk, at a threshold; prefer structured state over prose summaries.
+- Give sub-agents a return schema with a token cap.
+- Set reasoning effort and `max_tokens` per step type from eval curves.
+- Optimise tokens per successful task, with a paired eval on every change.
+
+## Common pitfalls
+
+- Pasting raw API responses, HTML or logs into the transcript.
+- Silent truncation, so the model reasons from partial data as if complete.
+- Summarising every step, paying a call each time and breaking the cache each time.
+- Re-ordering or toggling tools mid-run, invalidating the cached prefix.
+- Using maximum reasoning effort everywhere because it was the default in a demo.
+- Measuring average tokens per call and declaring victory while steps per run doubled.
+- Dropping the transcript from the audit log along with the context.
+
+## What's new
+
+<Callout type="trend">
+- **Server-side context management**: providers are adding features that clear stale tool results or manage memory files for agents, moving compaction out of application code.
+- **Tool search for large catalogues**: on-demand tool discovery is becoming a standard pattern as MCP catalogues grow to hundreds of tools.
+- **Per-request reasoning budgets** are now a mainstream control, so tokens per task can be tuned per step.
+- **Larger context windows do not remove the problem**: cost and quality degradation with long contexts keep compaction relevant even with million-token windows.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Token optimisation', tagline: 'Send and generate fewer tokens', points: ['Changes what is in context', 'Saves cost and improves quality', 'Risk: lost information', 'Owned by agent engineers'] },
+  { title: 'Prompt caching', tagline: 'Pay less for repeated tokens', points: ['Same tokens, cheaper reads', 'Cuts prefill latency', 'Risk: low hit rate from churn', 'See Prompt & Context Caching'] },
+  { title: 'Agent memory', tagline: 'Remember across runs', points: ['Long-term facts and preferences', 'Retrieved into context when needed', 'Risk: stale or poisoned memories', 'See Agent Memory'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An agent's context is a **briefcase** it must carry into every meeting, and it is charged by weight at each door. Re-sent history is carrying every page from every previous meeting. Tool result hygiene is asking for the one-page summary instead of the whole binder. Out-of-band storage is leaving the binder in the office with a note saying where it is. Structured state is a single page of current decisions. A sub-agent is a junior colleague who reads the whole library and comes back with three sentences. The briefcase gets lighter, and the agent also finds things faster.
+</Callout>
+
+## Interview questions
+
+<QA q="Why do agent token costs grow quadratically, and what changes that?">
+Each step re-sends the full transcript, so step k carries the prefix plus k minus 1 increments. Summed over n steps, the history term is d times n times n minus 1 over 2. Prompt caching changes the price of re-read tokens but not their count. Capping history through compaction or structured state turns the total into roughly n times prefix plus cap, which is linear. Shrinking the per-step increment by keeping tool results small reduces the constant and often matters as much as compaction.
+</QA>
+
+<QA q="A tool returns 50 KB of JSON. What do you do?">
+Project it to the fields the agent needs at the task level, ideally in the tool itself. If it is a list, return the first page with a count and a cursor, or offer search and aggregate operations instead of the dump. Store the full result in an artifact store and put a reference plus a short description in context. Mark any truncation explicitly so the model knows to fetch more. After the result has been used, replace it with a one-line stub in history.
+</QA>
+
+<QA q="How do you compact history without destroying prompt caching?">
+Compact rarely and in bulk at a threshold rather than every step, because each rewrite invalidates the cache for everything after the edited point. Keep the system prompt and tools as an untouched prefix, so only the history part is re-written and the prefix still hits. Prefer append-only operations such as stubbing results as they are added. After compaction, the new compacted context becomes the next cacheable prefix, so the cost is one miss per compaction.
+</QA>
+
+<QA q="When does dynamic tool loading hurt more than it helps?">
+When it changes the tool list mid-run near the start of the prompt, invalidating the cache on every change, or when the model has to make an extra search step for tools it almost always needs. It helps when the catalogue is large, most tools are irrelevant to any given task, and the toolset can be chosen once per run. Mitigations: pick the toolset at the start, append rather than reorder, sort deterministically, or keep definitions stable and mask allowed tools per step.
+</QA>
+
+<QA q="Do sub-agents save tokens?">
+They save parent context, which improves the parent's quality and keeps its per-step cost bounded. Total tokens can go up because each sub-agent has its own system prompt and may duplicate work. They are a net win when exploration is large relative to the useful result and sub-tasks are independent, for example codebase search or log analysis. Enforce a return schema with a token cap, and give sub-agents a cheaper model when possible.
+</QA>
+
+<QA q="How would you set reasoning effort for an agent?">
+Per step type, from data. Build an eval per step type and measure success and tokens at each effort level. Use low effort for extraction, routing and argument filling, higher for planning, recovery from errors and final synthesis of hard tasks. Watch for the knee of the curve. Track reasoning tokens as their own metric, since they are billed as output and can dominate cost when repeated every step.
+</QA>
+
+<QA q="Structured state vs rolling summary: which and why?">
+Structured state is a typed object with goal, facts, decisions, done, next and open questions, updated by code or a small call. It preserves exact values, is testable and doubles as a checkpoint. A rolling summary is prose, cheaper to implement but lossy for exact values like IDs and amounts, and can drift. For task-oriented agents I prefer structured state with references to artifacts; for open conversation a summary plus recent turns can be enough.
+</QA>
+
+<QA q="What metric would you put on the dashboard for token efficiency, and why not tokens per call?">
+Tokens per successful task by intent, with cached, uncached, output and reasoning tokens shown separately, plus steps per run distribution and success rate. Tokens per call can be gamed by splitting work into more, smaller calls, and it ignores failures that waste a whole run. Per-success normalisation captures both efficiency and effectiveness.
+</QA>
+
+<Callout type="key">
+Agent input tokens grow with the **square of steps** unless you intervene. Fix **tool results** first (project, paginate, store by reference), keep the **prefix stable and cached**, **compact in bulk** into structured state, choose **tools once per run**, isolate exploration in **sub-agents**, and set **reasoning effort per step**. Judge every change by **tokens per successful task**.
+</Callout>

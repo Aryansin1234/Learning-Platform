@@ -1,0 +1,411 @@
+export const meta = {
+  title: 'Mobile & Client App Releases',
+  summary: 'Why shipping software you do not control is different: app store review, phased rollouts on iOS and Android, forced and soft updates, minimum supported versions, server-driven UI and remote config, over-the-air JS updates, backward-compatible APIs, crash-based rollout halts, and desktop and web client patterns.',
+  level: 'Intermediate',
+  tags: ['mobile release', 'phased release', 'staged rollout', 'forced update', 'remote config', 'server-driven UI', 'OTA updates', 'crash monitoring', 'app store', 'client compatibility'],
+  order: 8,
+};
+
+<Callout type="tldr">
+Once a mobile or desktop app is installed, **you cannot roll it back**. Old versions live on devices for months or years, store review adds delay, and users update when they want. So client release engineering is about **limiting exposure** (phased or staged rollouts on the App Store and Google Play), **watching crash and health metrics** to **halt** a bad rollout, keeping **APIs backward compatible** with every supported version, and moving as much behaviour as possible to the **server** through **remote config**, **feature flags** and **server-driven UI**. **Minimum supported versions** and **forced or soft updates** retire old clients; **over-the-air updates** patch JavaScript bundles within the store rules.
+</Callout>
+
+## Definition
+
+- **Client release**: shipping a new version of software that runs on user devices: iOS and Android apps, desktop apps, browser extensions, smart TV apps, and single-page web apps.
+- **Phased release (iOS)**: App Store Connect option that releases an automatic update to a growing share of users over seven days.
+- **Staged rollout (Google Play)**: Play Console option that releases to a percentage of users you choose, increased manually, with the ability to halt.
+- **Forced update (hard update)**: the app blocks use until the user updates. **Soft update**: the app suggests updating but lets the user continue.
+- **Minimum supported version**: the oldest client version the backend still serves; anything older is forced to update.
+- **Remote config**: values fetched by the app at runtime that change behaviour without a new binary.
+- **Server-driven UI (SDUI)**: the server sends a description of screens (components, layout, actions) and the app renders it.
+- **Over-the-air (OTA) update**: replacing the JavaScript bundle and assets of a React Native or similar app without going through a full store release, within store policy limits.
+
+## Why it matters
+
+- **No rollback.** A server deploy can be reverted in seconds. A shipped app binary is on devices until users update. A crash on launch can make users uninstall.
+- **Long tail of versions.** At any time a popular app has dozens of versions in the wild. The backend must serve them all.
+- **Store gatekeeping.** Review takes time and can reject builds, so an urgent fix is never instant.
+- **Device diversity.** Thousands of Android device models, OS versions, screen sizes and OEM quirks mean bugs that no test lab reproduces.
+- **Reputation is public.** Ratings and reviews react within hours to a bad release.
+
+## How it works
+
+### The mobile release pipeline
+
+```mermaid
+%% Typical mobile release train from trunk to full rollout
+flowchart LR
+  T["Trunk"] --> CUT["Weekly branch cut"]
+  CUT --> QA["Automated + manual QA"]
+  QA --> BETA["Beta: TestFlight, Play testing tracks"]
+  BETA --> SUB["Store submission"]
+  SUB --> REV{"Review"}
+  REV -->|"approved"| ROLL["Phased / staged rollout"]
+  REV -->|"rejected"| FIX["Fix and resubmit"]
+  FIX --> SUB
+  ROLL --> MON["Crash-free rate, ANRs, metrics"]
+  MON -->|"healthy"| FULL["100% of users"]
+  MON -->|"regression"| HALT["Pause rollout"]
+  HALT --> HOT["Hotfix build"]
+  HOT --> SUB
+```
+
+Most large apps run a **release train** (see [Release Engineering](#/delivery/release-engineering)): a branch is cut on a fixed schedule, often weekly, stabilised, submitted, and rolled out. Fixes land on trunk first and are cherry-picked to the release branch.
+
+### App store review cycles
+
+- **Apple App Store**: every build and metadata change goes through App Review. Many reviews complete within a day or two, but timing varies and rejections add a full cycle. Expedited review can be requested for critical fixes, but is not guaranteed.
+- **Google Play**: apps go through review as well; timing is often faster but can also take days, especially for new apps or policy-sensitive changes.
+- **Beta channels**: **TestFlight** for iOS (internal testers and external testers, with external builds also reviewed) and Play **internal, closed and open testing tracks** for Android.
+- **Plan for delay**: because a fix takes at least review time plus user adoption time, critical code paths should be controllable from the server.
+
+### Phased and staged rollouts
+
+| | iOS phased release | Google Play staged rollout |
+| --- | --- | --- |
+| Who it applies to | Users with automatic updates on | Users chosen by percentage |
+| Schedule | Fixed 7-day ramp: 1%, 2%, 5%, 10%, 20%, 50%, 100% | You set and raise the percentage |
+| Manual install | Anyone can still update manually from the store | Only users in the rollout get the update |
+| Pause | Yes, for up to 30 days total | Yes, halt the rollout |
+| Undo | No; release a new build | No downgrade; release a higher version code |
+| Skip ahead | Release to all users at any time | Raise to 100% at any time |
+
+Important consequences:
+
+- On iOS, phased release only controls **automatic** updates. Users who open the store page can update immediately, so even day 1 exposure is more than 1%.
+- **Halting does not remove** the build from devices that already have it. You fix forward with a new build.
+- Google Play also supports **country-targeted** staged rollouts, and both stores can schedule or gate releases.
+
+### Crash monitoring and halting a rollout
+
+Health signals for client releases:
+
+- **Crash-free users** and **crash-free sessions** (Firebase Crashlytics, Sentry, Bugsnag, Embrace and others).
+- **ANR rate** (Application Not Responding) on Android, a Play Console vital that affects store visibility when it exceeds thresholds.
+- **App start time**, frame rendering (jank), memory and battery use.
+- **Business funnels**: login success, checkout conversion, content load errors, split by app version.
+- **Backend errors by client version**: a new client may send malformed requests.
+
+Automated halt:
+
+```python
+def evaluate_rollout(version: str, baseline: str, stats) -> str:
+    cur = stats.crash_free_users(version)
+    base = stats.crash_free_users(baseline)
+    sessions = stats.sessions(version)
+    if sessions < 50_000:
+        return "wait"                       # not enough signal yet
+    if cur < base - 0.002 or cur < 0.995:   # 0.2 point drop or below floor
+        return "halt"
+    if stats.anr_rate(version) > stats.anr_rate(baseline) * 1.3:
+        return "halt"
+    if stats.funnel_conversion(version, "checkout") < stats.funnel_conversion(baseline, "checkout") * 0.98:
+        return "halt"
+    return "advance"
+```
+
+A release bot can call the store APIs (App Store Connect API, Google Play Developer API) to pause a phased release or halt a staged rollout when this returns halt, then page the release owner.
+
+```mermaid
+%% Lifecycle of one mobile release
+stateDiagram-v2
+  [*] --> Cut
+  Cut: release branch cut
+  Cut --> Beta
+  Beta: TestFlight and Play testing tracks
+  Beta --> InReview
+  InReview: store review
+  InReview --> Rejected: policy issue
+  Rejected --> InReview: resubmit
+  InReview --> Rolling: approved
+  Rolling: phased 1 to 50 percent
+  Rolling --> Halted: crash or ANR regression
+  Halted --> Superseded: hotfix build released
+  Rolling --> Complete: healthy at 100 percent
+  Complete --> [*]
+  Superseded --> [*]
+```
+
+### Forced updates, soft updates and minimum supported version
+
+Old versions accumulate. Eventually you must stop supporting them because of security fixes, removed APIs, or cost. The mechanism:
+
+1. The app calls a lightweight **version check** endpoint or reads remote config at startup.
+2. The server returns `min_supported` and `recommended` versions, per platform.
+3. If the app is older than `min_supported`, show a **blocking** screen linking to the store (hard update).
+4. If older than `recommended`, show a **dismissible** prompt (soft update).
+5. On Android, Google Play's **In-App Updates** API offers **immediate** (blocking, full-screen) and **flexible** (background download) flows. iOS has no equivalent system API, so apps build their own prompt.
+
+```typescript
+type VersionPolicy = { minSupported: string; recommended: string; message?: string };
+
+function compare(a: string, b: string): number {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+export function updateDecision(current: string, policy: VersionPolicy): 'force' | 'suggest' | 'none' {
+  if (compare(current, policy.minSupported) < 0) return 'force';
+  if (compare(current, policy.recommended) < 0) return 'suggest';
+  return 'none';
+}
+```
+
+```mermaid
+%% Version check at app launch
+sequenceDiagram
+  autonumber
+  participant App as App 8.2
+  participant C as Version config
+  participant S as Store
+  App->>C: GET version policy for ios
+  C-->>App: min 8.0, recommended 9.0
+  App->>App: 8.2 is above min, below recommended
+  App-->>App: show dismissible update prompt
+  Note over App: below min would show a blocking screen
+  App->>S: user taps Update
+  S-->>App: install 9.x
+```
+
+Guidelines:
+
+- Use hard updates **sparingly**: for security issues, broken core flows, or after a long deprecation period. They frustrate users and hurt retention.
+- Make the **version check endpoint itself** extremely stable and backward compatible, because every version ever shipped calls it.
+- Track the **version distribution** before raising the minimum: forcing 15% of daily users to update at once is a product decision.
+- Always ship the force-update capability in **version 1**. An app without it can never be forced off.
+
+### Backward-compatible APIs for old clients
+
+The backend must serve every supported client version at once:
+
+- **Additive changes only**: add fields, never rename or remove those old clients use. Old clients must ignore unknown fields (configure JSON decoders accordingly; Protobuf and similar formats handle this natively).
+- **Never change meaning** of an existing field or enum value; add a new one. Old clients must handle **unknown enum values** gracefully.
+- **Version explicitly** when you must break: a new endpoint or API version, with the old one kept until its clients fall below the minimum (see [API Versioning](#/communication/api-versioning)).
+- **Send client version on every request** (header such as `X-App-Version`) so the server can adapt responses and you can measure usage per version.
+- **Contract tests** against recorded requests from old app versions.
+- **Do not trust the client**: business rules and validation live on the server, since old clients cannot be fixed.
+
+<Walkthrough
+  title="A bad build is caught at 2% and fixed without a new binary"
+  height={400}
+  nodes={[
+    { id: 'rel', label: 'Release bot', sub: 'train 9.14', x: 10, y: 16, kind: 'worker' },
+    { id: 'store', label: 'App Store / Play', sub: 'phased rollout', x: 45, y: 16, kind: 'external' },
+    { id: 'crash', label: 'Crash reporting', sub: 'crash-free users', x: 84, y: 16, kind: 'db' },
+    { id: 'phone', label: 'Phones on 9.14', sub: 'about 2% of users', x: 45, y: 80, kind: 'client' },
+    { id: 'cfg', label: 'Remote config', sub: 'flags per version', x: 84, y: 80, kind: 'service' },
+    { id: 'api', label: 'Backend API', sub: 'serves 9.0 to 9.14', x: 12, y: 80, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'rel', to: 'store', label: 'approved, start phased release', detail: 'Version 9.14 passed review. The new video player is in the binary but behind a remote flag that is on for 9.14 only.' },
+    { from: 'store', to: 'phone', label: 'automatic updates begin', detail: 'Day one covers a small share of auto-updating users, plus anyone who updates manually from the store page.' },
+    { from: 'phone', to: 'crash', label: 'crash reports from 9.14', tone: 'bad', detail: 'Crash-free users drops from 99.8% to 99.1% on 9.14. Stack traces point at the new video player on one Android OS version.' },
+    { from: 'rel', to: 'store', label: 'pause rollout via API', tone: 'warn', detail: 'The automated check sees a drop far beyond the 0.2 point tolerance and pauses. Users who already have 9.14 keep it.' },
+    { from: 'rel', to: 'cfg', label: 'new_player off for 9.14', tone: 'ok', detail: 'Because the feature is remotely controllable, the team turns it off for affected devices without shipping a binary.' },
+    { from: 'cfg', to: 'phone', label: 'config refresh on next launch', tone: 'ok', detail: 'Phones fetch the new config and fall back to the old player. Crash-free users recover within hours.' },
+    { from: 'phone', to: 'api', label: 'X-App-Version: 9.14', detail: 'The backend keeps serving 9.0 through 9.14, because every change was additive. The fixed player ships in 9.15 on the next train.' },
+  ]}
+/>
+
+### Remote config and feature flags on clients
+
+Client flags differ from server flags (see [Feature Flags](#/architecture-ops/feature-flags)):
+
+- Clients use **remote evaluation**: they receive only their evaluated values, never the full rule set.
+- Values are **cached on device** and refreshed periodically or on launch, so changes take effect on the next fetch, not instantly.
+- **Defaults are compiled into the binary** for first launch and offline use. They must be safe.
+- **Target by app version, OS version and device**, which is how you disable a feature only for the build that crashes.
+- Firebase Remote Config, LaunchDarkly, Statsig and Optimizely are common tools; many large apps build their own.
+
+### Server-driven UI
+
+With SDUI, the server returns a tree of components that the app knows how to render:
+
+```json
+{
+  "screen": "home",
+  "version": 3,
+  "components": [
+    { "type": "banner", "id": "promo-1", "title": "Free delivery today", "action": { "type": "deeplink", "url": "app://offers/42" } },
+    { "type": "carousel", "id": "recs", "source": "/v2/recommendations", "itemType": "product_card" },
+    { "type": "unknown_future_widget", "fallback": "hide" }
+  ]
+}
+```
+
+- **Benefits**: change layout, order and content without a release; run experiments on every client version; ship the same screen to iOS, Android and web.
+- **Rules**: clients must **skip unknown component types**, the server must know which components each client version supports (capability negotiation by app version), and **actions** are a fixed, versioned vocabulary.
+- **Costs**: an extra layer of indirection, harder debugging, risk of building a poor browser inside your app, and store policies still prohibit changing the app's core purpose dynamically.
+- Several large companies (for example Airbnb and Lyft) have publicly described server-driven UI systems.
+
+### Over-the-air updates for JS-based apps
+
+React Native and similar frameworks run JavaScript bundles that can be replaced without a store release:
+
+- **Expo EAS Update** is a widely used OTA service for React Native. Microsoft **CodePush** (part of App Center) was a well-known option; App Center has been retired, so teams have moved to alternatives or self-hosted servers.
+- OTA updates can change **JS and assets only**. Any change to native code or native dependencies needs a full store release, so OTA bundles must be built against a matching **runtime version**.
+- **Store rules apply**: Apple's guidelines allow interpreted code downloads only if they do not change the app's primary purpose or bypass review for new features in a way that violates the guidelines. Use OTA mainly for fixes and small changes.
+- Roll OTA updates out **gradually** with a rollback path (re-publish the previous bundle), and make the app fall back to the embedded bundle if a new one crashes on launch.
+
+### Desktop and web clients
+
+| Client | Update mechanism | Rollout control | Rollback |
+| --- | --- | --- | --- |
+| Single-page web app | New assets on CDN, users get them on reload | Canary by cookie or edge routing, flags | Fast: repoint to previous assets |
+| Desktop (Electron, native) | Auto-updater (Squirrel, Sparkle, electron-updater) | Percentage-based update channel, staging feeds | New version only, unless updater supports downgrade |
+| Browser | Built-in updater with channels | Canary, Dev, Beta, Stable channels and percentage rollout | Ship a newer fix |
+| Browser extension | Store review, then auto-update | Limited staged rollout in some stores | New version |
+| Smart TV, console | Platform certification | Platform controlled | Slow, plan conservatively |
+
+Web specifics:
+
+- **Content-hashed asset filenames** (`app.3f9a1c.js`) with long cache lifetimes, and a short-cache `index.html` that references them.
+- **Keep old assets available** after deploy. Users with an open tab will lazy-load chunks from the old build; deleting them causes chunk load errors.
+- **Version skew**: an old tab talks to the new API for hours. The API must tolerate it, or the app should detect a new version and prompt a reload.
+- **Service workers** can pin users to old versions; design an update flow (skip waiting plus reload prompt) and a kill switch.
+
+<KeyNumbers items={[
+  { value: '7 days', label: 'iOS phased release ramp for automatic updates' },
+  { value: '1% to 50%', label: 'iOS phased release daily steps before 100%' },
+  { value: '30 days', label: 'Maximum total pause for an iOS phased release' },
+  { value: '99.5%+', label: 'Common crash-free users target for consumer apps' },
+  { value: 'months', label: 'How long old versions remain in active use' },
+]} />
+
+## Real-world examples
+
+<Callout type="example">
+- **Large consumer apps** commonly run **weekly release trains** with branch cuts, beta builds via TestFlight and Play testing tracks, and phased rollouts, and many have written about release automation bots that manage the train.
+- **Airbnb** and **Lyft** have published engineering posts about **server-driven UI** to change screens without app releases.
+- **Google Chrome** ships through Canary, Dev, Beta and Stable channels and rolls Stable updates out gradually.
+- **Firebase Remote Config** and **Crashlytics** are widely used together to gate features by app version and watch crash-free users during rollout.
+- **Expo EAS Update** is widely used for over-the-air updates in React Native apps.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  prosTitle="Server-controlled client behaviour"
+  consTitle="Costs and limits"
+  pros={[
+    'Disable a broken feature on shipped versions without a new build',
+    'Run experiments and layout changes on every supported version',
+    'Phased rollouts cap exposure to a bad binary',
+    'Minimum version policies retire insecure or costly old clients',
+    'OTA updates fix JS bugs quickly within store rules',
+  ]}
+  cons={[
+    'Cannot roll back a binary that is already installed',
+    'Backend must support many client versions simultaneously',
+    'Store review adds unpredictable delay to every fix',
+    'SDUI and remote config add complexity and harder debugging',
+    'Forced updates hurt user experience and retention',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Phased or staged rollout**: for essentially every production release of a consumer app.
+- **Remote flags**: for any new feature with meaningful risk, and for anything you might need to disable on a version that crashes.
+- **Server-driven UI**: for content-heavy, frequently changing surfaces (home feeds, promotions, onboarding), not for performance-critical or highly interactive screens.
+- **Forced update**: for security vulnerabilities, legal requirements, or after a planned deprecation window; not for routine releases.
+- **OTA updates**: for JS bug fixes and copy changes; not for native changes or to bypass review of new features.
+
+## Best practices
+
+- Ship a **force-update mechanism and remote config in the first version**.
+- **Send app version, build number, OS and device** on every API request and in all telemetry.
+- Keep APIs **additive** and test against **recorded traffic from old versions**.
+- **Automate halts** on crash-free, ANR and funnel regressions compared with the previous version.
+- **Gate risky features** behind flags targetable by app version.
+- **Keep old web assets** around after deploys and handle chunk load failures with a reload.
+- **Plan deprecations**: announce, soft-prompt, then hard-update, with dashboards on version distribution.
+- **Symbolicate crashes**: upload dSYMs and ProGuard or R8 mapping files with every build.
+
+## Common pitfalls
+
+- Releasing a native feature with no remote kill switch, then waiting days for review to fix it.
+- Removing an API field that a version from last year still requires.
+- Forgetting that iOS phased release does not stop manual updates, so exposure is higher than expected.
+- Strict JSON decoding on clients that crashes on a new enum value or field.
+- Deleting old JS chunks on deploy, breaking every open tab.
+- OTA bundles built against the wrong native runtime, crashing on launch.
+
+## What's new
+
+<Callout type="trend">
+- **Store APIs for automation**: App Store Connect and Google Play Developer APIs let release bots manage builds, testing tracks and rollout percentages end to end.
+- **Shift away from App Center CodePush** after Microsoft retired App Center, toward Expo EAS Update and self-hosted OTA servers.
+- **Server-driven UI goes mainstream**: more frameworks and in-house platforms support SDUI with typed schemas shared by server and clients.
+- **Kotlin Multiplatform and shared code** let teams share business logic across iOS and Android, which concentrates release risk in shared modules and makes per-version flags more important.
+- **On-device AI features** are gated by device capability and app version through remote config, since model availability varies by hardware.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Server deploy', tagline: 'You control every instance', points: ['Rollback in seconds', 'One version at a time, briefly two', 'Canary by traffic weight', 'No external review'] },
+  { title: 'Mobile release', tagline: 'Users control the device', points: ['No binary rollback, fix forward only', 'Dozens of versions live at once', 'Phased or staged rollout through stores', 'Review delay on every build'] },
+  { title: 'Web client release', tagline: 'In between', points: ['New assets on next load', 'Version skew with open tabs', 'Fast rollback by repointing assets', 'Canary by cookie or edge routing'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A server deploy is like changing the menu in **your own restaurant**: you can swap a dish tonight and swap it back tomorrow. A mobile release is like **printing a cookbook**. Once copies are sold, you cannot recall them; people keep cooking from last year's edition for years. So you print a small run first (phased rollout), listen for complaints (crash reports), keep a hotline that can say "skip the recipe on page 40" (remote config), make sure your ingredients still work with every edition in circulation (backward-compatible APIs), and eventually stop supporting very old editions with a clear notice (minimum supported version).
+</Callout>
+
+## Interview questions
+
+<QA q="How is releasing a mobile app fundamentally different from deploying a backend service?">
+- **No rollback**: installed binaries stay until users update; you can only fix forward.
+- **Many concurrent versions**: the backend must serve a long tail of old clients for months.
+- **External gatekeeper**: store review adds delay and uncertainty to every fix.
+- **User-controlled adoption**: updates arrive gradually and some users never update.
+- **Device diversity**: bugs appear on specific OS versions or devices you cannot reproduce easily.
+
+Consequently, mobile teams rely on phased rollouts, remote config and flags targetable by version, crash monitoring with automated halts, strict API compatibility, and minimum version policies.
+</QA>
+
+<QA q="Your new app version has a crash affecting 0.5% of sessions. It is at 10% of a staged rollout. What do you do?">
+Halt the rollout immediately through the store console or API to stop new exposure. If the crash is in a feature behind remote config, disable it for that app version, which fixes users who already have the build on their next config fetch. Investigate with symbolicated stack traces, device and OS breakdowns. Prepare a hotfix build on the release branch (fix on trunk first, cherry-pick), request expedited review if impact is severe, and roll the hotfix out with its own phased rollout. Users on the bad build will move to the hotfix as they update; if the crash is severe and not flag-controllable, consider a soft or hard update prompt once the fix is available. Afterwards, add an automated halt rule and a flag for similar features.
+</QA>
+
+<QA q="How do you design a forced update mechanism?">
+Build it into the very first release. At launch the app calls a tiny, extremely stable endpoint or reads remote config returning `min_supported` and `recommended` versions per platform, optionally per OS version. Below minimum, show a blocking screen with a store link (or use Android In-App Updates immediate flow); below recommended, show a dismissible prompt. The endpoint must never break for any client version ever shipped, should fail open (if unreachable, allow use) except for security-critical cases, and should be cached. Before raising the minimum, look at version distribution dashboards and announce deprecation with soft prompts first.
+</QA>
+
+<QA q="How do you keep a backend compatible with five years of app versions?">
+Make changes **additive**: add fields and endpoints, never remove or repurpose ones still used. Ensure clients ignore unknown fields and handle unknown enum values. Require clients to send version headers, and track usage of each endpoint and field by version so you know when it is safe to remove. When a break is unavoidable, add a new versioned endpoint and keep the old one until its users drop below the minimum supported version. Run contract tests with recorded requests from old versions. Keep business logic and validation on the server so old clients cannot corrupt state. Use the minimum supported version to cap how far back you need to go.
+</QA>
+
+<QA q="What is server-driven UI and when is it worth it?">
+Server-driven UI means the server sends a structured description of a screen (components, data bindings, actions) and the client renders it with a library of native components. It is worth it for surfaces that change often and need experimentation across many client versions: home feeds, promotions, onboarding, checkout upsells. It is less suited to highly interactive or performance-critical screens. Requirements: clients skip unknown components, the server tailors responses to each client version's supported components, actions come from a versioned, limited vocabulary, and observability covers both server rendering decisions and client rendering failures.
+</QA>
+
+<QA q="What can and cannot be changed with over-the-air updates in a React Native app?">
+OTA updates replace the **JavaScript bundle and assets**: business logic, UI written in JS, copy and images. They cannot change **native code**: new native modules, native dependency upgrades, permissions, entitlements or the app icon. Those require a store release, and OTA bundles must target a compatible native runtime version. Store policies also limit OTA to changes that do not alter the app's primary purpose or bypass review in ways the guidelines prohibit. Roll OTA updates out gradually, monitor crashes, and make the app fall back to the embedded bundle if an update fails to load.
+</QA>
+
+<QA q="How do iOS phased release and Google Play staged rollout differ?">
+iOS **phased release** applies to users with automatic updates and follows a fixed seven-day schedule from 1% to 100%; anyone can still update manually from the store, and you can pause (up to 30 days in total) or release to everyone early. Google Play **staged rollout** lets you pick the percentage of users who are eligible for the update and raise it whenever you want, optionally per country, and halt it; users outside the percentage do not get the update even manually. Neither can downgrade users who already have the new version, so fixes require a new build.
+</QA>
+
+<QA q="What release problems are specific to single-page web apps?">
+- **Version skew**: a tab opened before the deploy keeps running old code against the new API, sometimes for days. APIs must tolerate it, or the app should detect a new version and prompt reload.
+- **Missing chunks**: lazy-loaded chunks of the old build are requested after deploy. Keep old content-hashed assets available and retry or reload on chunk load errors.
+- **Caching**: `index.html` must have a short cache lifetime while hashed assets can be cached for a long time.
+- **Service workers** can pin old versions; implement an explicit update flow.
+
+Rollback is easy by comparison: point the CDN back to the previous build's `index.html`.
+</QA>
+
+<Callout type="key">
+Client releases are **fix-forward only**, so design for control before you ship. Roll out with **iOS phased release** and **Play staged rollouts**, **halt automatically** on crash-free, ANR and funnel regressions, and keep risky features behind **remote config** targetable by app version. Keep APIs **additive** for every supported version, retire old ones with **minimum supported version** and soft-then-hard updates, use **server-driven UI** and **OTA** updates where they fit store rules, and handle **version skew** on the web.
+</Callout>

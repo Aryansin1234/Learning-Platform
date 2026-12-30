@@ -1,0 +1,281 @@
+export const meta = {
+  title: 'Back-of-the-envelope Estimation',
+  summary: 'Quick, rounded math for traffic, storage, bandwidth and servers, so you can size a design in minutes.',
+  level: 'Core',
+  tags: ['estimation', 'capacity planning', 'QPS', 'powers of two', 'latency numbers', 'storage'],
+  order: 8,
+};
+
+<Callout type="tldr">
+Back-of-the-envelope estimation turns a few stated assumptions (users, actions per user, object size) into rough numbers for **QPS, storage, bandwidth, cache memory and server count**. Round aggressively, use powers of ten, and say your assumptions out loud. The goal is the right order of magnitude, not the exact figure.
+</Callout>
+
+## Definition
+
+A **back-of-the-envelope estimate** is a fast calculation, done with rounded numbers, that tells you whether a design needs one server or a thousand, gigabytes or petabytes. In interviews it usually comes right after clarifying requirements and before drawing the high-level design.
+
+It answers questions like:
+
+- How many requests per second at average and peak?
+- How much new data per day, and in total over five years?
+- How much network bandwidth in and out?
+- How much memory for a cache of the hot data?
+- Roughly how many application, database and cache machines?
+
+## Why it matters
+
+- It **drives design choices**: 100 writes per second fits on one Postgres primary; 1 million writes per second needs sharding or a log-structured store.
+- It **exposes the bottleneck** early: storage, bandwidth, or request rate.
+- It shows interviewers you can reason with numbers and state assumptions clearly.
+- In real life, it is the first step of capacity planning and cost estimates.
+
+## Numbers to remember
+
+### Powers of two
+
+| Power | Exact value | Approx | Name | Bytes |
+| --- | --- | --- | --- | --- |
+| 2^10 | 1,024 | 1 thousand (10^3) | Kilo | 1 KB |
+| 2^20 | 1,048,576 | 1 million (10^6) | Mega | 1 MB |
+| 2^30 | 1,073,741,824 | 1 billion (10^9) | Giga | 1 GB |
+| 2^40 | ~1.1 × 10^12 | 1 trillion (10^12) | Tera | 1 TB |
+| 2^50 | ~1.1 × 10^15 | 1 quadrillion (10^15) | Peta | 1 PB |
+
+Also useful: a byte is 8 bits, so a 1 Gbit/s link moves about **125 MB/s**, and 10 Gbit/s about **1.25 GB/s**.
+
+### Time shortcuts
+
+<KeyNumbers items={[
+  { value: '86,400', label: 'seconds per day, round to 10^5' },
+  { value: '~2.5 M', label: 'seconds per month' },
+  { value: '~3 × 10^7', label: 'seconds per year (31.5 M)' },
+  { value: '1 M / day', label: '≈ 12 requests per second' },
+  { value: '1 B / day', label: '≈ 12,000 requests per second' },
+  { value: '2-3x', label: 'typical peak over average traffic' },
+]} />
+
+### Latency numbers
+
+Approximate figures in the spirit of Jeff Dean's well-known list, adjusted for modern hardware. Learn the ratios, not the digits.
+
+| Operation | Approx time | Takeaway |
+| --- | --- | --- |
+| L1 cache reference | ~1 ns | Effectively free |
+| Main memory reference | ~100 ns | 100x L1 |
+| Read 1 MB sequentially from memory | ~10 µs | Memory is fast for scans |
+| Compress 1 KB (fast codec) | ~2 µs | Compression is cheap compared with the network |
+| Round trip within one datacenter | ~0.5 ms | Network hops add up quickly |
+| SSD random read (4 KB) | ~20-100 µs | SSD is about 1,000x slower than RAM |
+| Read 1 MB sequentially from NVMe SSD | ~0.3 ms | Sequential I/O is much faster than random |
+| Disk seek (HDD) | ~10 ms | Avoid random reads on spinning disks |
+| Round trip California to Europe | ~150 ms | Cross-continent calls dominate latency |
+
+### Rough capacity per machine
+
+These vary a lot with workload; treat them as starting points and say so.
+
+| Component | Ballpark per node |
+| --- | --- |
+| Stateless web/API server | 1,000-10,000 simple requests/s |
+| Redis or Memcached | ~100,000+ simple operations/s |
+| Relational DB primary (SSD) | a few thousand to ~10,000 simple writes/s |
+| Kafka broker | hundreds of MB/s of writes |
+| Common data sizes | UUID 16 B, timestamp 8 B, `bigint` 8 B, ASCII char 1 B |
+
+## The method
+
+```mermaid
+%% The same five steps work for almost any system
+flowchart LR
+  A["1. Assumptions: DAU, actions per user, object size, read:write ratio"] --> Q["2. QPS: daily total / 10^5, then x2-3 for peak"]
+  Q --> S["3. Storage: writes per day x size x retention x replicas"]
+  S --> B["4. Bandwidth: QPS x payload size, in and out"]
+  B --> C["5. Cache: about 20% of daily hot reads x size"]
+  C --> N["6. Servers: peak QPS / per-server capacity + headroom"]
+```
+
+1. **State assumptions** and write them down: daily active users, actions per user per day, average object size, read-to-write ratio, retention.
+2. **QPS**: `daily requests / 86,400`, rounded with `10^5`. Multiply by 2-3 for peak.
+3. **Storage**: `new objects per day × size`, then × 365 × years, then × replication factor (often 3).
+4. **Bandwidth**: `QPS × average payload` for ingress (writes) and egress (reads).
+5. **Cache memory**: the 80/20 rule: cache roughly 20% of the daily read volume, or the hot working set.
+6. **Servers**: `peak QPS / capacity per server`, plus headroom (run at 50-70%) and N+1 or N+2 for failures.
+
+Tips: round every number to one significant digit, keep units in every step, and sanity-check the result ("90 TB is about 45 large disks; plausible").
+
+## Worked example: URL shortener
+
+<Walkthrough
+  title="Estimating a URL shortener step by step"
+  height={340}
+  nodes={[
+    { id: 'assume', label: 'Assumptions', sub: 'stated up front', x: 12, y: 22, kind: 'user' },
+    { id: 'qps', label: 'QPS', sub: 'average and peak', x: 50, y: 22, kind: 'lb' },
+    { id: 'storage', label: 'Storage', sub: '5 years', x: 88, y: 22, kind: 'db' },
+    { id: 'bw', label: 'Bandwidth', sub: 'in and out', x: 88, y: 78, kind: 'edge' },
+    { id: 'cache', label: 'Cache memory', sub: 'Redis', x: 50, y: 78, kind: 'cache' },
+    { id: 'servers', label: 'Servers', sub: 'app tier', x: 12, y: 78, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'assume', to: 'qps', label: '100M new URLs/day, 10:1 reads', detail: 'Assume 100 million new short links a day, ten redirects per link created, 500 bytes per record and five years of retention.' },
+    { from: 'qps', to: 'qps', label: '~1.2K W/s, ~12K R/s', detail: '100M / 10^5 = 1,000, more precisely about 1,160 writes per second. Reads are ten times that. Peak at 2x: about 25K reads per second.' },
+    { from: 'qps', to: 'storage', label: '100M × 500 B = 50 GB/day', detail: 'Each record holds the short code, the long URL, timestamps and owner, rounded to 500 bytes including index overhead.' },
+    { from: 'storage', to: 'storage', label: '90 TB raw, 270 TB x3', detail: '50 GB × 365 ≈ 18 TB a year, about 90 TB over five years, or about 270 TB with three replicas. That means a sharded or distributed store.' },
+    { from: 'storage', to: 'storage', label: '182B keys: 7 chars', detail: '100M × 365 × 5 ≈ 182 billion links. 62^7 is about 3.5 trillion codes, so seven characters leave plenty of room.' },
+    { from: 'storage', to: 'bw', label: '12K × 500 B ≈ 6 MB/s out', tone: 'ok', detail: 'Ingress is about 0.6 MB/s and egress about 6 MB/s, roughly 50 Mbit/s. Bandwidth is not the bottleneck here.' },
+    { from: 'bw', to: 'cache', label: '20% × 1B reads × 500 B', detail: 'About 1 billion redirects a day. Caching the hottest 20% needs about 100 GB, an upper bound because popular links repeat.' },
+    { from: 'cache', to: 'cache', label: '100 GB: 3 Redis nodes', detail: 'Three nodes with 64 GB each, plus replicas, hold the hot set and absorb most of the 25K peak reads.' },
+    { from: 'cache', to: 'servers', label: '25K peak / 2K per server', detail: 'If one app server handles about 2,000 redirects per second, peak needs about 13 servers.' },
+    { from: 'servers', to: 'servers', label: '~20 servers, 3 AZs', tone: 'ok', detail: 'Add headroom to stay below the queueing knee and survive losing a whole zone: about 20 servers. The real bottleneck is storage, not compute.' },
+  ]}
+/>
+
+| Quantity | Result |
+| --- | --- |
+| Write QPS | ~1,200 average, ~2,500 peak |
+| Read QPS | ~12,000 average, ~25,000 peak |
+| Storage | ~18 TB/year, ~90 TB over 5 years, ~270 TB with 3 replicas |
+| Bandwidth | ~0.6 MB/s in, ~6 MB/s out |
+| Cache | ~100 GB hot set |
+| App servers | ~20 including headroom |
+
+## Worked example: Twitter-like timeline
+
+Assumptions (state them, then round):
+
+- 200M daily active users. Each posts 0.5 tweets a day and opens the home timeline 10 times a day.
+- A tweet record is about 1 KB with metadata. 10% of tweets carry media averaging 500 KB.
+- Average user has 200 followers.
+
+```mermaid
+%% Writes are few, but fan-out on write multiplies them
+flowchart LR
+  P["100M tweets/day ≈ 1.2K/s"] --> F["Fan-out: x200 followers"]
+  F --> T["20B timeline inserts/day ≈ 230K/s"]
+  R["2B timeline reads/day ≈ 23K/s, peak ~60K/s"] --> H["Timeline cache (Redis lists)"]
+  T --> H
+  P --> M["Media: 10M/day x 500 KB = 5 TB/day"]
+  P --> TX["Text: 100M x 1 KB = 100 GB/day"]
+```
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Tweet writes | 200M × 0.5 / 10^5 | ~1,000/s (1,200), peak ~3,000/s |
+| Timeline reads | 200M × 10 / 10^5 | ~20,000/s (23K), peak ~60,000/s |
+| Fan-out inserts | 100M × 200 / 10^5 | ~200,000/s (230K) |
+| Text storage | 100M × 1 KB | ~100 GB/day, ~36 TB/year |
+| Media storage | 10M × 500 KB | ~5 TB/day, ~1.8 PB/year before replication |
+| Timeline cache | 200M users × 800 tweet IDs × 8 B | ~1.3 TB of IDs |
+
+What the numbers tell you: media dominates storage (put it in object storage behind a CDN), and **fan-out on write** creates about 200x more writes than posting itself. That is why real designs use a hybrid: fan-out on write for normal users, fan-out on read for celebrities with millions of followers.
+
+## Worked example: photo storage
+
+Assumptions: 10M photo uploads a day, average original 2 MB, plus three resized versions totalling about 300 KB.
+
+```mermaid
+%% Storage per day grows quickly once replication is added
+flowchart TB
+  U["10M uploads/day"] --> O["Originals: 10M x 2 MB = 20 TB/day"]
+  U --> V["Thumbnails: 10M x 300 KB = 3 TB/day"]
+  O --> D["Raw: ~23 TB/day ≈ 8.4 PB/year"]
+  V --> D
+  D --> R3["3x replication: ~25 PB/year"]
+  D --> EC["Erasure coding ~1.5x: ~12.6 PB/year"]
+```
+
+- Upload QPS: `10M / 10^5 = 100/s` average, a few hundred at peak. Ingress: `100 × 2 MB = 200 MB/s`, about 1.6 Gbit/s.
+- Storage is the main cost. Erasure coding (as used by large object stores) halves raw capacity compared with triple replication.
+- Reads are served from a CDN, so origin read bandwidth is only the cache-miss share.
+
+## Common shortcuts and pitfalls
+
+<ProsCons
+  pros={[
+    'Minutes of math reveal the bottleneck before any design work',
+    'Powers of ten make mental arithmetic easy: 86,400 ≈ 10^5',
+    'Stated assumptions make the discussion concrete and easy to adjust',
+    'Same method works for traffic, storage, bandwidth, memory and cost',
+  ]}
+  cons={[
+    'Easy to be off by 10x if units slip (bits vs bytes, KB vs MB)',
+    'Average numbers hide peaks, seasonality and hot keys',
+    'Per-server capacity guesses can be wildly wrong for heavy queries',
+    'Forgetting replication, indexes and metadata understates storage by 3-5x',
+  ]}
+/>
+
+- **Bits vs bytes**: network links are quoted in bits per second, storage in bytes.
+- **Peak vs average**: size for peak. Many consumer products see 2-3x the average at the busiest hour, and launches or sales spike far higher.
+- **Overheads**: indexes, replication, backups and free-space headroom (keep disks below about 70-80% full).
+- **Read:write ratio**: most consumer systems are read-heavy (10:1 to 100:1), which points toward caches and replicas.
+
+## Real-world examples
+
+<Callout type="example">
+- **Capacity planning at large companies** starts from the same formula: expected traffic growth × cost per request → machines and budget for the next quarter.
+- **Cloud cost estimates** (object storage per GB-month, egress per GB) are back-of-the-envelope math with the provider's price list.
+- **Interview loops** at most large tech companies expect a quick estimate for designs like URL shorteners, chat systems, news feeds and video platforms.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Hardware moved the numbers**: NVMe SSDs reach several GB/s sequential reads, cloud instances with 100-200 Gbit/s networking are common, and single machines with terabytes of RAM are available. Old rules like "disk is always the bottleneck" need rechecking.
+- **GPU and LLM workloads** add new units to estimate: tokens per second, GPU memory per model and requests per GPU. The method is the same: assumptions, rate, size, capacity per machine.
+- **Egress and storage cost** often matter more than machine count now. Data-transfer fees and storage tiers belong in a serious estimate. In 2024 Google Cloud, AWS and Azure each announced free egress for customers moving their data off the platform, ahead of the EU Data Act switching rules.
+- **Serverless and managed services** shift estimates from "how many servers" to "how many requests, GB-seconds and read/write units", for example DynamoDB capacity units or Lambda invocations.
+</Callout>
+
+## Comparison with related concepts
+
+| | Back-of-the-envelope | Capacity planning | Load testing |
+| --- | --- | --- | --- |
+| Time | Minutes | Days to weeks | Hours to days |
+| Inputs | Assumptions, rounded numbers | Real traffic data, growth forecasts | Real system under synthetic load |
+| Output | Order of magnitude | Machine and budget plan | Measured limits and breaking points |
+| When | Design and interviews | Before quarters, launches | Before launch, after big changes |
+
+## Analogy
+
+<Callout type="analogy">
+Planning food for a party: 40 guests, about 3 slices of pizza each, 8 slices per pizza, so about 15 pizzas, plus a couple extra in case more people come. You do not count crumbs; you just make sure you are not off by a factor of ten.
+</Callout>
+
+## Interview questions
+
+<QA q="How do you convert daily active users into requests per second?">
+`QPS = DAU × requests per user per day / 86,400`. Round 86,400 to `10^5` for mental math. Example: 50M DAU × 20 requests = 1B a day, about 10,000 to 12,000 per second on average. Then multiply by a peak factor of 2-3 (or more for spiky products) and size for the peak.
+</QA>
+
+<QA q="Estimate storage for a service that stores 1 million 1 MB images per day for 5 years.">
+`1M × 1 MB = 1 TB/day`. Times 365 ≈ 365 TB a year, about 1.8 PB over five years. With three replicas about 5.5 PB; with erasure coding (about 1.5x) about 2.7 PB. Add thumbnails and metadata (small) and leave free-space headroom. Conclusion: use an object store, not a database.
+</QA>
+
+<QA q="How much cache memory do you need, and how do you estimate it?">
+Use the 80/20 rule: about 20% of items get 80% of the reads. Take the daily read volume (or the number of distinct hot items), multiply by 20% and by item size. Example: 1B reads a day × 20% × 500 B = 100 GB. That is an upper bound when the same keys repeat. Then divide by usable memory per node (for example about 50 GB on a 64 GB node) and add replicas.
+</QA>
+
+<QA q="What are the common mistakes in back-of-the-envelope estimation?">
+- Mixing up bits and bytes, or KB and MB.
+- Sizing for average instead of peak traffic.
+- Forgetting replication, indexes, metadata and backups.
+- Not stating assumptions, so the interviewer cannot follow or correct them.
+- Spending too long on precision instead of the order of magnitude.
+</QA>
+
+<QA q="Why does a cross-region call change a design so much compared with an in-datacenter call?">
+A round trip inside a datacenter is about 0.5 ms; across continents it is about 150 ms, around 300x slower. A page that makes five sequential calls costs a few milliseconds locally but most of a second across regions. That is why designs keep chatty calls in one region, replicate data close to users, and use CDNs and caches at the edge.
+</QA>
+
+<QA q="Estimate the bandwidth for a video streaming service with 1 million concurrent viewers.">
+Assume an average bitrate of 5 Mbit/s for HD. `1M × 5 Mbit/s = 5 Tbit/s`, which is about 625 GB/s. No single datacenter serves that, so the design needs a CDN with many edge locations and adaptive bitrate streaming. The origin only serves cache misses, which might be a small percentage of that.
+</QA>
+
+<QA q="How many servers do you need for 30,000 peak requests per second?">
+Estimate per-server capacity from the work per request. If a request takes about 20 ms of CPU and a server has 16 cores, it can do about `16 / 0.02 = 800` requests per second at full load; running at 60% gives about 500. So `30,000 / 500 = 60` servers, plus N+2 or a spare zone for failures: about 70. State the per-server assumption clearly, since it dominates the answer.
+</QA>
+
+<Callout type="key">
+Estimation is **assumptions → QPS → storage → bandwidth → cache → servers**, with numbers rounded to powers of ten and units kept at every step. Remember `86,400 ≈ 10^5`, the powers of two and the latency ratios, size for **peak**, and always add replication and headroom. The answer only needs to be right within a factor of a few.
+</Callout>

@@ -1,0 +1,373 @@
+export const meta = {
+  title: 'What a Forward Deployed Engineer Does',
+  summary: 'The FDE role compared with SWE, solutions, sales engineering, consulting and product engineering: a week in the life, the deployment lifecycle, the skills matrix, productizing field work, success metrics, career paths and the risks of the job.',
+  level: 'Core',
+  tags: ['forward deployed engineer', 'FDE', 'FDSE', 'Palantir', 'customer engineering', 'deployment lifecycle', 'productization', 'career'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A **Forward Deployed Engineer (FDE)** is a software engineer who works **embedded with a customer** and is accountable for one outcome: a production system that the customer actually uses to solve a real problem. They write real code in the customer's environment, against the customer's messy data and constraints, then feed what they learn back to the core product. The job is the overlap of **engineer, product manager and consultant**, measured by **adoption and impact**, not by lines of code or demos.
+</Callout>
+
+## Definition
+
+- **Forward Deployed Engineer**: an engineer from a software vendor who is placed "forward", next to the customer, to discover the real problem, build and integrate a solution on top of the vendor's platform, get it into production and drive adoption.
+- **Forward Deployed Software Engineer (FDSE)**: the title commonly associated with **Palantir**, which popularised the model. It is commonly reported that Palantir internally distinguished field engineers ("Deltas") from core product engineers ("Devs") and business-facing deployment strategists ("Echos").
+- **Deployment**: in FDE language, a deployment is not a CI/CD event. It is the whole engagement with one customer: the problem, the people, the integrated system and its usage over time.
+- **Platform vs field work**: the vendor sells a platform (a data platform, an LLM API, an agent framework). The FDE builds the **last mile** that turns that platform into value for one customer, and decides which parts of that last mile should become platform.
+
+The model has spread well beyond Palantir. AI labs and enterprise AI startups commonly hire FDEs because LLM products rarely work out of the box: they need customer data integration, evaluation against the customer's own tasks, guardrails, and workflow changes before anyone relies on them.
+
+## Why it matters
+
+- **Enterprise problems are under-specified**: the customer knows the pain ("claims take too long") but not the solution. Someone technical has to turn pain into a buildable spec, on site.
+- **Integration is the product**: most value is blocked by data access, identity, security reviews and legacy systems, not by missing features. Engineers who can ship through that are rare.
+- **AI raised the bar**: an LLM demo takes a day, a reliable LLM system in a regulated enterprise takes months of evals, data plumbing and change management. See [Enterprise AI Solutions](#/forward-deployed/enterprise-ai-solutions).
+- **Product discovery at the edge**: FDEs see the same problem at five customers before the product team does. That signal shapes the roadmap.
+- **Revenue**: in enterprise software, expansion revenue follows adoption. A deployment nobody uses is a churn risk; one that becomes critical infrastructure grows.
+
+## The role compared with neighbours
+
+| Role | Primary output | Writes production code? | Owns customer outcome? | Typical time horizon |
+| --- | --- | --- | --- | --- |
+| Product software engineer | Features in the core product, for all customers | Yes, in the vendor's codebase | Indirectly | Quarters, roadmap |
+| Forward deployed engineer | Working system in one customer's environment, plus product feedback | Yes, often in both customer and vendor code | Yes, directly | Weeks to months per deployment |
+| Solutions engineer / architect | Reference architectures, integration guidance | Some, usually samples | Shared with customer team | Pre and post sale |
+| Sales engineer | Winning the deal: demos, POCs, technical answers | Demo and POC code | No, owns the technical win | Sales cycle |
+| Consultant / systems integrator | Delivered project to a statement of work | Yes, but on billable scope | For the project scope | Contract duration |
+| Customer success manager | Renewal and adoption health | No | For adoption and renewal | Annual cycle |
+
+The distinctions interviewers push on:
+
+- **FDE vs SWE**: a product SWE optimises for generality, an FDE optimises for **one customer's outcome this quarter**, while protecting generality. FDEs touch more systems they did not write and own less code long term.
+- **FDE vs sales engineer**: the sales engineer's job mostly ends at signature. The FDE's job mostly starts there, and the FDE is judged on what is still running six months later.
+- **FDE vs consultant**: a consultant bills for scope and leaves. An FDE is a vendor employee whose incentive is reusable product, so they push back on bespoke work and try to make each deployment cheaper than the last.
+- **FDE vs product engineer**: product engineers build the platform. FDEs are its harshest users and the main source of "this is how it breaks in the real world".
+
+## How the work actually flows
+
+### The deployment lifecycle
+
+```mermaid
+%% One customer deployment, start to finish, with the loop back to product
+flowchart LR
+  D["Discover"] --> S["Scope"]
+  S --> P["Prototype"]
+  P --> I["Integrate"]
+  I --> DE["Deploy"]
+  DE --> A["Adopt"]
+  A --> H["Hand over"]
+  H --> F["Feed back to product"]
+  F -.->|"new platform feature"| P
+  A -.->|"new use case"| D
+  P -.->|"wrong problem"| D
+```
+
+| Phase | Key question | FDE output | Exit criterion |
+| --- | --- | --- | --- |
+| Discover | What hurts, for whom, and what is it worth? | Stakeholder map, problem statement | Sponsor agrees on the problem |
+| Scope | What exactly will we build first and how will we know it worked? | Scoping doc, mutual action plan | Signed-off success metrics |
+| Prototype | Can this work on their real data? | Working slice on real data | Users react to it, not to slides |
+| Integrate | Can it live in their systems? | Connectors, auth, pipelines | Runs on production data with real identities |
+| Deploy | Can it run safely without us watching? | Hardened service, runbooks, monitoring | Passes security and operational review |
+| Adopt | Do people actually use it, and does the metric move? | Training, workflow changes, usage dashboards | Usage and outcome targets hit |
+| Hand over | Who owns it after we leave? | Docs, runbooks, trained owners | Customer team handles incidents |
+| Feed back | What should the product learn from this? | Product requests, reusable modules | Field code upstreamed or retired |
+
+Each phase has its own topic: [Customer Discovery](#/forward-deployed/customer-discovery), [Enterprise Data Integration](#/forward-deployed/enterprise-data-integration), [Customer Environment Deployments](#/forward-deployed/customer-environment-deployments) and [From Prototype to Production](#/forward-deployed/prototype-to-production).
+
+### A week in the life
+
+There is no fixed schedule, but a mid-deployment week commonly looks like this:
+
+| Day | Morning | Afternoon |
+| --- | --- | --- |
+| Monday | Stand-up with customer team, review usage dashboard from last week | Shadow two claims handlers for an hour each; note where they leave the tool |
+| Tuesday | Debug a broken nightly data sync caused by a schema change upstream | Build the fix plus a schema contract test so it fails loudly next time |
+| Wednesday | Security review call: answer questions on data residency and logging | Ship a prompt and retrieval change behind a flag to 10% of users |
+| Thursday | Eval run on 300 labelled cases; regression on one document type | Pair with product engineering on a platform bug found at this customer |
+| Friday | Steering update to the exec sponsor: metric movement, risks, asks | Write the field report: what was bespoke, what should be product |
+
+Notice the mix: roughly a third coding, a third data and debugging, a third people. Weeks early in a deployment skew towards discovery; weeks late skew towards handover and adoption.
+
+### The field-to-product loop
+
+```mermaid
+%% How a customer-specific hack becomes a platform feature
+sequenceDiagram
+  autonumber
+  participant C as Customer users
+  participant F as FDE
+  participant P as Product team
+  participant O as Other FDEs
+  C->>F: needs PDF tables extracted from scanned claims
+  F->>F: builds custom extractor in deployment repo
+  F->>O: posts pattern in field channel
+  O-->>F: two other customers built the same thing
+  F->>P: product request with three customer examples
+  P->>P: generalises into platform document parser
+  P-->>F: feature released behind a flag
+  F->>C: migrate off custom code onto platform feature
+```
+
+<Walkthrough
+  title="A customer request becomes a platform feature"
+  height={380}
+  nodes={[
+    { id: 'user', label: 'Claims handler', sub: 'customer user', x: 9, y: 20, kind: 'user' },
+    { id: 'fde', label: 'FDE', sub: 'embedded on site', x: 38, y: 20, kind: 'service' },
+    { id: 'repo', label: 'Deployment repo', sub: 'customer-specific code', x: 38, y: 80, kind: 'db' },
+    { id: 'field', label: 'Field channel', sub: 'other FDEs', x: 70, y: 20, kind: 'queue' },
+    { id: 'prod', label: 'Product team', sub: 'platform roadmap', x: 92, y: 55, kind: 'worker' },
+    { id: 'plat', label: 'Platform', sub: 'shared feature', x: 70, y: 80, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'user', to: 'fde', label: 'tables in scanned PDFs are ignored', detail: 'During shadowing the FDE sees handlers retyping table data from scanned medical bills. The platform parser skips tables entirely.' },
+    { from: 'fde', to: 'repo', label: 'custom table extractor, 2 days', tone: 'warn', detail: 'The FDE ships a targeted extractor inside the deployment repo, behind a flag, with an eval set of 50 bills. It unblocks the customer now but it is a snowflake.' },
+    { from: 'fde', to: 'field', label: 'pattern posted with eval set', detail: 'The FDE writes up the problem, the hack and the evaluation data in the shared field channel instead of keeping it local.' },
+    { from: 'field', to: 'fde', label: 'two more customers hit this', tone: 'ok', detail: 'Other FDEs report the same gap. Three independent occurrences is a strong signal that this belongs in the product.' },
+    { from: 'fde', to: 'prod', label: 'request: 3 customers, evals, code', detail: 'The request includes concrete examples, the value at each customer, a working reference implementation and the eval set. That makes it cheap for product to say yes.' },
+    { from: 'prod', to: 'plat', label: 'general table parser shipped', tone: 'ok', detail: 'Product generalises the idea, tests it across document types and ships it as a platform feature with a flag.' },
+    { from: 'fde', to: 'repo', label: 'delete custom extractor', tone: 'ok', detail: 'The FDE migrates the customer to the platform feature, re-runs the eval set to confirm parity and deletes the bespoke code. Maintenance cost drops to zero.' },
+  ]}
+/>
+
+## The skills matrix
+
+FDE hiring rubrics commonly score four dimensions. Strong candidates are good at all four and exceptional at one or two.
+
+| Dimension | What good looks like | What weak looks like |
+| --- | --- | --- |
+| Technical depth | Ships production code fast in unfamiliar stacks, debugs across networks, data and auth, writes clean SQL and Python | Only comfortable in one framework, needs a clean spec and a clean environment |
+| Product sense | Finds the real problem behind the ask, cuts scope to the valuable slice, knows what should be platform | Builds exactly what was asked, gold-plates, or builds everything bespoke |
+| Communication | Explains trade-offs to a VP and to a database admin in the same day, writes crisp status updates, says no gracefully | Jargon with executives, vague with engineers, surprises stakeholders |
+| Ambiguity and ownership | Moves forward with partial information, makes reversible decisions quickly, owns the outcome end to end | Waits for permission or requirements, blames the customer's environment |
+
+Supporting skills that show up constantly:
+
+- **Data wrangling**: SQL, pandas or Polars, schema inference, joining badly keyed data. See [Enterprise Data Integration](#/forward-deployed/enterprise-data-integration).
+- **Enterprise plumbing**: SSO with SAML or OIDC, service accounts, VPNs, proxies, private networking. See [Authentication and Authorization](#/security/authn-authz).
+- **Debugging in someone else's environment**: limited access, no root, logs you cannot read directly. See [Debugging Customer Environments](#/forward-deployed/debugging-customer-environments).
+- **LLM application engineering**: retrieval, evals, guardrails. See [RAG](#/ai-llm/rag) and [LLM Evals](#/ai-llm/llm-evals).
+- **Security and procurement fluency**: answering questionnaires, data processing terms, audit logs. See [Security, Compliance and Procurement](#/forward-deployed/security-compliance-procurement).
+
+## Productizing field work
+
+The central tension of the role: **move fast for this customer** without leaving behind a fleet of unmaintainable one-offs. A useful decision rule:
+
+```mermaid
+%% Where should this piece of field code live
+flowchart TD
+  Q1{"Needed by this customer only?"} -->|"yes"| Q2{"Is it configuration or code?"}
+  Q2 -->|"configuration"| CFG["Customer config in platform"]
+  Q2 -->|"code"| REPO["Deployment repo, flagged as bespoke"]
+  Q1 -->|"no, seen 2 or more times"| Q3{"Stable shape across customers?"}
+  Q3 -->|"not yet"| LIB["Shared field library"]
+  Q3 -->|"yes"| PROD["Platform feature request"]
+  LIB -.->|"third occurrence"| PROD
+```
+
+Heuristics FDE teams commonly use:
+
+- **Rule of three**: build it bespoke the first time, copy and adapt the second time, generalise on the third.
+- **Configuration over code**: if two customers differ only in field names, thresholds or prompts, the platform needs a config surface, not two code forks.
+- **Build on extension points**: use the platform's plugin, connector or function hooks rather than forking it, so upgrades still work.
+- **Mark bespoke code clearly**: a directory, a tag, or a register of custom components per customer, with an owner and a reason.
+- **Upstream with evidence**: product teams respond to "three customers, this much value, here is a working reference and a test set", not to "the customer wants it".
+
+## Success metrics
+
+| Level | Metric | Example |
+| --- | --- | --- |
+| Customer outcome | Business KPI the sponsor cares about | Claim cycle time down from 9 days to 5 |
+| Adoption | Weekly active users over target users, tasks done in the tool | 70% of handlers use it daily |
+| Quality | Task accuracy on the customer's eval set, override rate | 92% field extraction accuracy, 8% human override |
+| Reliability | Uptime, failed job rate, incidents caused | 99.5% availability in business hours |
+| Efficiency | Time to first value, FDE weeks per deployment | First production use in 6 weeks |
+| Leverage | Field code upstreamed, bespoke code deleted, deployments reusing modules | 3 features upstreamed this half |
+| Commercial | Renewal, expansion, new use cases signed | Second business unit signs |
+
+<KeyNumbers items={[
+  { value: '1 metric', label: 'the outcome the exec sponsor will quote; agree it before building' },
+  { value: '4-8 weeks', label: 'a common target for first production value in a new deployment' },
+  { value: 'Rule of 3', label: 'occurrences before generalising field code into product' },
+  { value: '~1/3', label: 'rough share of an FDE week spent on people rather than code' },
+]} />
+
+The numbers above are heuristics from common practice, not industry standards. The principle that matters: **measure outcomes and adoption, not activity**. A team that shipped twelve features nobody uses has failed.
+
+## Career paths
+
+- **Senior and staff FDE**: lead larger or multiple deployments, define deployment playbooks, mentor, own the hardest technical integrations.
+- **Product engineering**: move into the core product team, often bringing the most valuable field patterns with you.
+- **Product management**: FDEs build strong product instinct from direct customer exposure; many move into PM.
+- **Engineering or deployment leadership**: run a field engineering organisation, staffing, and the field-to-product process.
+- **Founding a company**: FDEs see repeated, unsolved enterprise problems up close, and the role is commonly cited as a strong path to starting a startup.
+- **Solutions architecture or technical sales leadership** for those who prefer the pre-sale side.
+
+## Risks of the role
+
+### Bespoke snowflakes
+
+Every deployment drifts from the platform. After two years you have twenty customers on twenty variants, each needing its own FDE to maintain. Prevention: the productization rules above, a register of custom code, regular "debt days" to migrate customers onto platform features, and leadership that rewards deletion.
+
+### Scope creep
+
+Embedded engineers are helpful, and helpful engineers get asked for everything. The fix is a written scope with success metrics, a change process ("yes, and here is what moves out"), and a sponsor who arbitrates. See [Customer Discovery](#/forward-deployed/customer-discovery).
+
+### Burnout
+
+Travel, context switching, two sets of managers (yours and the customer's), on-call for systems in environments you do not control, and the emotional load of being the face of the product when it fails. Mitigations: rotation between deployments, explicit on-call boundaries in the handover plan, pairing so no single person is the only one who understands a deployment.
+
+### Going native
+
+Spending months inside one customer, an FDE can start advocating only for that customer, against product generality. Healthy teams keep FDEs connected to the home organisation through field reviews, shared channels and time spent with product.
+
+### Being the integration layer forever
+
+If the customer's team never learns to own the system, the FDE becomes permanent unpaid operations staff. Plan handover from day one.
+
+## Advantages and disadvantages
+
+<ProsCons
+  prosTitle="Why the model works"
+  consTitle="What it costs"
+  pros={[
+    'Turns an under-specified enterprise problem into a working system quickly',
+    'Unblocks the integration, data and security work that kills most enterprise deals',
+    'Gives the product team direct, high-quality signal from real deployments',
+    'Drives adoption, which drives renewal and expansion',
+    'Builds engineers with rare breadth: code, product and customer judgement',
+  ]}
+  cons={[
+    'Expensive: senior engineers per customer do not scale like software',
+    'Bespoke code accumulates unless productization is enforced',
+    'High burnout risk from travel, context switching and ambiguous ownership',
+    'Hard to measure individual impact cleanly',
+    'Can hide product gaps: the FDE patches over what the product should fix',
+  ]}
+/>
+
+## When the FDE model fits and when it does not
+
+- **Fits** when the product is a powerful but general platform (data platforms, LLMs, agent frameworks) and each customer needs significant last-mile work.
+- **Fits** for large contracts in complex environments: regulated industries, government, manufacturing, finance, healthcare.
+- **Fits** early in a product's life, when field work is the fastest way to discover what the product should be.
+- **Does not fit** low-price self-serve products, where the cost of an embedded engineer exceeds the contract value.
+- **Does not fit** mature products with well-understood integrations; documentation and partners scale better.
+- **Warning sign**: if every deployment needs the same months of FDE work, the product is missing features and the FDE team is subsidising it.
+
+## Best practices
+
+- **Start from the outcome**: write the success metric before writing code.
+- **Get to real data fast**: a prototype on sample data proves almost nothing.
+- **Ship small slices to real users** and iterate weekly.
+- **Write things down**: scoping docs, decision logs, weekly updates. Written records protect you when stakeholders change.
+- **Leave the environment better**: monitoring, runbooks and trained owners, not just a working system.
+- **Upstream relentlessly** and delete bespoke code when the platform catches up.
+- **Protect your time**: say no to work that does not move the agreed metric, and explain why.
+
+## Common pitfalls
+
+- **Building what was asked** instead of what was needed. The ask is a hypothesis; validate it.
+- **Demo-ware**: polished demos on curated data that collapse on real inputs.
+- **Hero mode**: one FDE holds all the context; when they leave, the deployment dies.
+- **Ignoring the non-technical blockers**: security review, procurement, union rules, training. They take longer than the code.
+- **No baseline**: without measuring the current process first, you cannot prove impact later.
+- **Forking the platform** instead of using extension points, making upgrades painful.
+
+## Real-world examples
+
+<Callout type="example">
+- **Palantir** is widely credited with popularising the forward deployed model, embedding engineers with government and commercial customers to deploy its data platforms.
+- **AI labs and AI application startups** commonly advertise FDE or "applied AI engineer" roles that sit with enterprise customers to build LLM and agent systems on their APIs and platforms.
+- **Data and infrastructure vendors** run similar functions under names like field engineering, customer engineering, resident engineering or professional services, with varying amounts of production coding.
+- A common shape of an LLM deployment: an insurer wants faster claims triage. The FDE maps the workflow, builds document extraction and retrieval over policy documents, sets up an eval set from historical claims, and rolls out to one team before expanding. See [Case: Insurance Claims AI](#/forward-deployed/case-insurance-claims-ai).
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **FDE roles spread with LLMs**: generative AI made the gap between demo and production very visible, and many AI companies responded by hiring forward deployed teams.
+- **Evals as deliverables**: in AI deployments, a customer-specific evaluation set is increasingly treated as a first-class artefact, alongside code and runbooks. See [LLM Evals](#/ai-llm/llm-evals).
+- **Agents in enterprise workflows**: deployments increasingly involve tool-calling agents wired into internal systems, raising the importance of permissions, audit and human review. See [Agent Security](#/agentic-ai/agent-security).
+- **Semantic layers and ontologies**: modelling customer business objects explicitly, so both people and AI agents can reason over them, is a growing theme. See [Ontologies and Semantic Layers](#/forward-deployed/ontologies-semantic-layer).
+- **AI-assisted field work**: coding assistants shorten the prototype phase, which shifts the FDE bottleneck further towards data access, trust and adoption.
+</Callout>
+
+## Comparison with related roles
+
+<Compare items={[
+  { title: 'Forward deployed engineer', tagline: 'Owns the customer outcome in production', points: ['Embedded with one or few customers', 'Writes production code in their environment', 'Measured by adoption and impact', 'Feeds patterns back to product'] },
+  { title: 'Solutions or sales engineer', tagline: 'Owns the technical win', points: ['Works across many prospects', 'Demos, POCs, architecture guidance', 'Measured by deals and technical validation', 'Hands off after signature'] },
+  { title: 'Product engineer', tagline: 'Owns the platform', points: ['Builds for all customers at once', 'Optimises for generality and quality', 'Measured by product metrics and roadmap', 'Learns about customers second hand'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A product engineer builds a high-quality **modular kitchen system** in a factory. An FDE is the **fitter who installs it in a real house**: the walls are not straight, the plumbing is in the wrong place, the owner actually wants a kitchen island, and the building inspector arrives on Thursday. The fitter cuts, adapts and connects until the family is cooking in it. A good fitter also calls the factory and says "every old house has crooked walls, please ship adjustable panels", so the next installation is easier.
+</Callout>
+
+## Interview questions
+
+<QA q="How would you explain the difference between an FDE and a software engineer on the core product?">
+Both write production code, but they optimise for different things. The product engineer builds features that must work for every customer and are judged on generality, quality and roadmap delivery. The FDE is accountable for **one customer's outcome in production**, works in environments they do not control, and spends a large share of time on discovery, data, integration and adoption. Good FDEs still care about generality: they build on extension points and push recurring patterns back into the product, so the distinction is about **who owns the outcome** and **where the code lives**, not about skill level.
+</QA>
+
+<QA q="Walk me through the lifecycle of a deployment.">
+- **Discover**: map stakeholders, shadow users, find the real pain and its value.
+- **Scope**: write a problem statement, measurable success metrics and a mutual action plan.
+- **Prototype**: a thin slice on real data in days or weeks, shown to real users.
+- **Integrate**: connect to source systems, identity and security controls.
+- **Deploy**: harden (auth, errors, monitoring, runbooks), pass reviews, staged rollout.
+- **Adopt**: training, workflow change, usage tracking, iteration.
+- **Hand over**: customer team owns operations with documentation and on-call.
+- **Feed back**: upstream reusable work, retire bespoke code.
+
+The loops matter: prototypes often reveal the wrong problem, and adoption usually reveals the next use case.
+</QA>
+
+<QA q="A customer asks for a feature that only they need. What do you do?">
+First understand the underlying need: often the request is one solution to a problem the platform already handles, or could handle with configuration. If it really is unique and valuable, build it **outside the core platform** using extension points, flag it as bespoke in a register, and agree who maintains it. If similar requests have come from other customers, gather the evidence and raise a product request. If it is low value and high maintenance, say no with a reason and an alternative, and involve the sponsor if needed. The goal is the customer outcome without creating a permanent fork.
+</QA>
+
+<QA q="How do you measure whether a deployment succeeded?">
+Agree the measurement in the scoping phase, with a **baseline** taken before launch. Use a hierarchy: the business outcome the sponsor cares about (cycle time, cost, revenue, risk), adoption (active users over target users, tasks completed in the tool), quality (accuracy on an agreed eval set, human override rate), and reliability. Activity metrics such as features shipped or meetings held are not success. Also track internal metrics: time to first value and how much field code was reused or upstreamed.
+</QA>
+
+<QA q="What is productizing field work and why does it matter?">
+It is the process of turning code and patterns built for one customer into reusable platform capabilities. Without it, every deployment becomes a unique snowflake that needs a dedicated engineer forever, and the business scales linearly with headcount. Practical mechanics: the rule of three, preferring configuration over code, building on extension points rather than forks, keeping a register of bespoke components, sharing patterns across the field team, and submitting product requests with evidence (several customers, quantified value, reference implementation, test data). Deleting bespoke code once the platform catches up is part of the job.
+</QA>
+
+<QA q="What are the biggest risks of the FDE model for the company?">
+- **Linear scaling**: engineers per customer is expensive; if the product never improves, margins suffer.
+- **Snowflakes**: divergent deployments that are costly to upgrade and support.
+- **Hidden product gaps**: FDEs patch over missing features so the product team never sees them.
+- **Key person risk**: one FDE holds all the context of a critical deployment.
+- **Burnout and attrition** from travel, ambiguity and on-call in uncontrolled environments.
+
+Mitigations include productization processes, deployment playbooks, rotation and pairing, explicit handover plans, and metrics that reward leverage, not just heroics.
+</QA>
+
+<QA q="Tell me how you would spend your first two weeks at a new customer.">
+- **Days 1 to 3**: meet the sponsor and confirm the outcome they care about; build a stakeholder map including IT, security and data owners; request access early because it takes longest.
+- **Days 3 to 7**: shadow users doing the actual workflow; collect sample data and documents; measure the baseline.
+- **Days 7 to 10**: write a one-page problem statement and draft scope with success metrics; review with the sponsor and key users.
+- **Days 10 to 14**: build a first thin slice on real data, even if crude, and put it in front of two or three users.
+
+Throughout: a short written weekly update, so expectations stay aligned and surprises are rare.
+</QA>
+
+<QA q="When would you push back on a customer executive?">
+When a request conflicts with the agreed outcome, creates serious risk, or would trap the customer in something unmaintainable. For example, an executive wants a flashy dashboard for a board meeting while the users' core workflow is still broken. Push back with data and options, not opinion: "We can build the dashboard in a week, which delays the cycle-time target by a week. Or we can show the board the pilot results, which are stronger evidence. Which matters more?" Make the trade-off explicit, let the sponsor decide, and record the decision.
+</QA>
+
+<QA q="Why have AI companies been hiring so many FDEs?">
+Because the gap between an impressive LLM demo and a dependable enterprise system is large. Real deployments need access to the customer's data and permissions, retrieval over their documents, an evaluation set built from their tasks, guardrails for their compliance rules, integration with their workflow tools, and change management for their staff. Model capability alone does not deliver that. FDEs do this last-mile work, prove value, and bring back the patterns that shape the platform, such as better connectors, eval tooling and agent permissions.
+</QA>
+
+<Callout type="key">
+An FDE is an engineer **accountable for a customer outcome in production**. The work runs through a lifecycle of discover, scope, prototype, integrate, deploy, adopt, hand over and feed back. Strong FDEs combine **technical depth, product sense, communication and comfort with ambiguity**, measure success by **adoption and impact**, and fight the role's main risks, **bespoke snowflakes, scope creep and burnout**, by productizing field work and planning handover from day one.
+</Callout>

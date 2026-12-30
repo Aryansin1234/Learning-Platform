@@ -1,0 +1,461 @@
+export const meta = {
+  title: 'LLM Gateway & Model Routing',
+  summary: 'A single control point for every model call: unified API, auth, per-tenant quotas, token-based rate limiting, provider failover, retries, prompt and semantic caching, routing by cost, latency and quality, redaction, cost attribution, streaming proxying and deployment topology.',
+  level: 'Advanced',
+  tags: ['LLM gateway', 'AI gateway', 'model routing', 'rate limiting', 'token quotas', 'failover', 'semantic caching', 'prompt caching', 'cost attribution', 'streaming', 'SSE', 'redaction'],
+  order: 7,
+};
+
+<Callout type="tldr">
+An **LLM gateway** is a reverse proxy that sits between every application or agent and every model provider. It gives teams **one API**, holds the **provider keys**, enforces **per-tenant quotas** and **token-based rate limits**, **retries and fails over** across providers, **caches** responses, **routes** each request to the right model by cost, latency and quality, **redacts and logs** traffic, and **attributes cost** to teams and customers. It must proxy **streaming** responses with almost no added latency. Think [API Gateway](#/traffic-edge/api-gateway), but where the unit of cost is the token rather than the request.
+</Callout>
+
+## Definition
+
+- **LLM gateway** (AI gateway, model proxy): a service that terminates model API calls from internal clients, applies policy, and forwards them to one or more upstream model providers or self-hosted inference servers.
+- **Model routing**: choosing which model and which deployment serves a request, based on rules, metadata or a learned classifier.
+- **Virtual key**: a gateway-issued credential for a team, app or tenant that maps to policies and budgets. The real provider keys never leave the gateway.
+- **Token-based rate limiting**: limits counted in input and output tokens per minute, not just requests.
+- **Failover**: automatically sending a request to a different provider, region or model when the primary is failing.
+
+## Why it matters
+
+Without a gateway, every team embeds provider SDKs and keys, implements its own retries, logs prompts (or does not) its own way, and nobody can answer "how much did customer X cost us last month?". Problems that appear at scale:
+
+- **Key sprawl**: provider API keys copied into dozens of services and CI systems.
+- **Noisy neighbours**: one batch job burns the organisation's tokens-per-minute quota and every interactive product starts returning 429s.
+- **Vendor lock-in**: switching a model means touching every codebase.
+- **Outages**: a provider incident takes down every AI feature at once.
+- **Compliance**: prompts contain personal data, and nobody controls where it goes or how long logs keep it.
+- **Cost opacity**: the bill arrives as one number.
+
+A gateway centralises these cross-cutting concerns, just as API gateways did for microservices.
+
+## How it works
+
+### Request path
+
+```mermaid
+flowchart LR
+  subgraph Apps["Callers"]
+    A1["Chat product"]
+    A2["Agent workers"]
+    A3["Batch jobs"]
+  end
+  subgraph GW["LLM gateway"]
+    AUTH["Auth and virtual keys"]
+    POL["Policy: quotas, guardrails, redaction"]
+    CACHE["Cache lookup"]
+    ROUTE["Router"]
+    RETRY["Retry and failover"]
+    METER["Metering and logs"]
+  end
+  subgraph Up["Upstreams"]
+    P1["Provider A"]
+    P2["Provider B"]
+    P3["Cloud-hosted model"]
+    SH["Self-hosted vLLM"]
+  end
+  A1 --> AUTH
+  A2 --> AUTH
+  A3 --> AUTH
+  AUTH --> POL --> CACHE
+  CACHE -->|"miss"| ROUTE
+  ROUTE --> RETRY
+  RETRY --> P1
+  RETRY -.->|"failover"| P2
+  RETRY --> P3
+  RETRY --> SH
+  RETRY --> METER
+  CACHE -->|"hit"| METER
+  METER --> LOG[("Usage store")]
+```
+
+Order matters. Authentication first (cheap, rejects garbage), then quota checks (before spending money), then guardrails and redaction (before data leaves), then cache (before routing), then routing and upstream calls, then metering on the way back.
+
+### Unified API
+
+Most gateways expose an **OpenAI-compatible** chat completions interface, because most SDKs and frameworks already speak it, and translate to each provider's native format (different message shapes, tool-calling schemas, streaming event types, error codes). Callers pick a **logical model name**, not a vendor model ID:
+
+```yaml
+models:
+  - name: chat-default            # what callers ask for
+    targets:
+      - provider: provider-a
+        model: large-model-v2
+        weight: 80
+      - provider: provider-b
+        model: large-model-equivalent
+        weight: 20
+    fallbacks: [chat-small]
+  - name: chat-small
+    targets:
+      - provider: self-hosted
+        model: open-weights-8b
+        base_url: http://vllm.inference.svc:8000/v1
+  - name: embed-default
+    targets:
+      - provider: provider-a
+        model: embedding-model
+```
+
+Logical names let the platform team **swap models**, run **A/B splits** and **migrate providers** without application changes. Translation is never perfect: features unique to one provider (special tool types, cache controls, reasoning settings) either pass through as extensions or are not portable.
+
+### Auth and virtual keys
+
+- Callers authenticate with **workload identity** (mTLS, OIDC tokens from the platform) or a **virtual key** scoped to a team, app and environment.
+- Each virtual key maps to: allowed models, quotas, budget, logging policy, data residency.
+- **Provider keys** live only in the gateway, loaded from a secrets manager (see [Secrets Management](#/security/secrets-management)), and can be rotated without touching apps.
+- For multi-tenant SaaS, the app passes a **tenant ID** and **end-user ID** header so the gateway can enforce and attribute per customer.
+
+### Per-tenant quotas and token-based rate limiting
+
+Request counts are a poor proxy for load: one request might be 50 tokens, another 150,000. Providers enforce **tokens per minute (TPM)** and **requests per minute (RPM)** per model and per account, and the gateway should mirror that internally.
+
+The challenge is that output tokens are unknown until the response finishes. A common approach:
+
+1. **Estimate** input tokens with the model's tokenizer (or a fast approximation) and reserve `input + max_tokens` from the tenant's bucket.
+2. **Forward** the request if the reservation succeeds; otherwise return 429 with `retry-after`.
+3. **Reconcile** when the response ends, using the actual usage reported by the provider, refunding the unused part of the reservation.
+
+```typescript
+// Token bucket in Redis, one bucket per tenant per model, refilled continuously
+const RESERVE = `
+local key, cap, rate, now, need = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local b = redis.call('HMGET', key, 'tokens', 'ts')
+local tokens = tonumber(b[1]) or cap
+local ts = tonumber(b[2]) or now
+tokens = math.min(cap, tokens + (now - ts) * rate)
+if tokens < need then
+  redis.call('HMSET', key, 'tokens', tokens, 'ts', now)
+  return -1
+end
+redis.call('HMSET', key, 'tokens', tokens - need, 'ts', now)
+redis.call('PEXPIRE', key, 120000)
+return tokens - need
+`;
+
+export async function reserve(tenant: string, model: string, inputTokens: number, maxTokens: number) {
+  const need = inputTokens + maxTokens;
+  const { capacity, perMs } = limitsFor(tenant, model);       // e.g. 400k TPM -> perMs = 400000 / 60000
+  const left = await redis.eval(RESERVE, 1, `tpm:${tenant}:${model}`, capacity, perMs, Date.now(), need);
+  if (left < 0) throw new RateLimited(retryAfterMs(tenant, model, need));
+  return need;
+}
+
+export async function reconcile(tenant: string, model: string, reserved: number, actualTotal: number) {
+  const refund = reserved - actualTotal;
+  if (refund > 0) await redis.hincrbyfloat(`tpm:${tenant}:${model}`, 'tokens', refund);
+}
+```
+
+Layers of limits that usually coexist:
+
+- **Per tenant and per user** TPM and RPM, for fairness and abuse protection.
+- **Budgets in money** per team or customer per day or month, with soft alerts and hard stops.
+- **Concurrency limits** on long-running streams, since each holds a connection.
+- **Global upstream limits** per provider account and model, so the gateway never exceeds what the provider allows and **queues or sheds** low-priority traffic first.
+- **Priority classes**: interactive above agents above batch.
+
+The algorithms are the same as in [Rate Limiting](#/traffic-edge/rate-limiting); the unit changes from requests to tokens.
+
+### Retries, failover and circuit breaking
+
+- **Retry** only retryable errors (timeouts, 429, 5xx, overload), with jittered exponential backoff and `retry-after` respected.
+- **Failover order** per logical model: same model in another region or deployment, same model via another provider that hosts it, equivalent model from another vendor, smaller model.
+- **Circuit breakers** per upstream: after an error-rate threshold, stop sending traffic for a cool-down, then probe.
+- **Health-aware load balancing** across deployments by latency and error rate.
+- **Never retry mid-stream** after tokens have been sent to the client, because the client would see duplicated or mismatched text. Fail over only before the first byte, or surface the error.
+- **Retry budgets**: cap retries as a fraction of traffic so a provider incident does not double load. If callers also retry, document which layer owns it.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App as Agent worker
+  participant G as Gateway
+  participant A as Provider A
+  participant B as Provider B
+  App->>G: POST chat model chat-default stream true
+  G->>G: auth, reserve 6k tokens, cache miss
+  G->>A: forward request
+  A-->>G: 529 overloaded
+  G->>G: breaker for A at 30 percent errors, open
+  G->>B: same request translated for B
+  B-->>G: SSE first token after 600 ms
+  G-->>App: SSE stream relayed chunk by chunk
+  B-->>G: final usage 5.1k tokens
+  G->>G: reconcile tokens, log cost to tenant
+  G-->>App: stream done
+```
+
+### Caching
+
+Three kinds of caching, often confused:
+
+| Cache | Where | Key | Saves | Risk |
+| --- | --- | --- | --- | --- |
+| Exact response cache | Gateway | Hash of model, messages, params | Whole call cost and latency | Low hit rate, stale or user-specific answers |
+| Semantic cache | Gateway, with embeddings and a vector index | Embedding similarity above a threshold | Whole call for similar questions | Wrong answer for a subtly different question |
+| Provider prompt caching | Provider side | Identical prompt prefix | Input token cost and time to first token | Needs stable prefixes, provider-specific rules |
+
+- **Exact caching** works for deterministic, repeated calls (temperature 0 classification, embeddings of the same text). Key must include tenant when outputs are tenant-specific.
+- **Semantic caching** embeds the query and returns a stored answer when a previous query is close enough. It helps FAQ-style traffic. It is dangerous for anything personalised or where small wording changes matter ("cancel my order" versus "do not cancel my order"). Scope by tenant, use a conservative threshold, and limit to allow-listed routes. See [Caching](#/data-storage/caching) and [Vector Databases](#/data-storage/vector-databases).
+- **Prompt caching** at the provider reuses computed state for a long shared prefix (system prompt, tool definitions, documents), with large discounts on cached input tokens. The gateway helps by keeping prefixes **byte-stable** (no timestamps at the top of system prompts) and routing a session to the same deployment for cache affinity. See [LLM Cost and Latency](#/ai-llm/llm-cost-latency).
+
+### Routing by cost, latency and quality
+
+Not every request needs the most capable model. Routing strategies, from simplest:
+
+- **Static by route**: the summarisation feature uses a small model; the code agent uses a large one.
+- **Rules on metadata**: tenant plan, input length (long contexts to models that support them), modality, region for data residency.
+- **Cascades**: try a cheap model first, check confidence or validate the output, escalate to a stronger model if it fails.
+- **Classifier routers**: a small model or classifier predicts difficulty and picks a tier. Research and open-source projects on learned routers report large cost savings at similar quality, but results depend heavily on the traffic mix, so validate on your own evals.
+- **Latency-aware**: pick the deployment with the best recent time to first token, or **hedge** by sending to two upstreams and cancelling the slower (expensive, so use sparingly).
+- **Weighted splits** for canaries and A/B tests of new models.
+
+```python
+def route(req: Request) -> list[str]:
+    """Return an ordered list of logical targets: primary then fallbacks."""
+    if req.tenant.region == "eu":
+        pool = EU_DEPLOYMENTS                         # data residency first
+    else:
+        pool = ALL_DEPLOYMENTS
+    if req.route in SMALL_MODEL_ROUTES:
+        return pool.tier("small") + pool.tier("medium")
+    tokens = estimate_tokens(req.messages)
+    if tokens > 120_000:
+        return pool.long_context()
+    difficulty = difficulty_classifier(req.messages[-1]["content"])   # cheap, local
+    if difficulty < 0.3:
+        return pool.tier("small") + pool.tier("large")                  # cascade on validation failure
+    return pool.healthy("large", order_by="p50_ttft")
+```
+
+Quality must be measured, not assumed: route changes should go through the same evaluation as prompt changes (see [LLM Evals](#/ai-llm/llm-evals)).
+
+### Logging, redaction and guardrails
+
+- **Structured logs per call**: request ID, trace ID, tenant, user, app, logical and actual model, provider, tokens in and out, cached tokens, latency, time to first token, status, cost, cache hit, fallback used.
+- **Prompt and completion logging** is optional per policy. Some tenants require zero retention; others need full logs for debugging and evals.
+- **Redaction** before logging and, where required, before sending upstream: detect and mask emails, phone numbers, card numbers, national IDs and secrets with pattern matching plus NER models. Reversible tokenisation lets the response be re-hydrated for the user.
+- **Guardrails** hooks: input moderation, prompt-injection classifiers, output filters (see [LLM Guardrails](#/ai-llm/llm-guardrails)). Keep them asynchronous or fast, because they sit on the hot path.
+- **OpenTelemetry** spans with GenAI semantic conventions let the gateway's spans join application traces (see [LLMOps and Observability](#/agentic-ai/llmops-observability)).
+
+### Cost attribution
+
+The gateway is the only place that sees every call, so it is where cost becomes accountable:
+
+- Compute cost per call from a **price table** per model: input tokens, cached input tokens, output tokens, plus per-request or per-image fees.
+- Attach dimensions: **organisation, team, app, feature, tenant, end user, agent run ID**.
+- Emit to a usage store (columnar warehouse or time-series DB) for dashboards, budgets, anomaly alerts and **chargeback or showback**.
+- For SaaS, per-customer cost feeds pricing and margin analysis, and lets you throttle unprofitable usage. This connects to [FinOps and Cost](#/architecture-ops/finops-cost).
+
+<KeyNumbers items={[
+  { value: 'single-digit ms', label: 'rule-of-thumb target overhead per request, excluding upstream time' },
+  { value: 'TPM and RPM', label: 'the two limits providers enforce, usually per model and per account' },
+  { value: 'input + max_tokens', label: 'what to reserve against a token bucket before the output length is known' },
+  { value: 'minutes', label: 'how long a single streamed response or agent call can keep a connection open' },
+  { value: 'large discount', label: 'providers price cached prompt-prefix input tokens well below normal input tokens' },
+  { value: '0 retries', label: 'after the first streamed token reaches the client' },
+]} />
+
+### Streaming proxying
+
+Most interactive calls stream tokens with **Server-Sent Events** or a similar chunked protocol. The gateway must:
+
+- **Pass chunks through immediately**: disable response buffering in the proxy and any intermediate load balancer, flush per event.
+- **Translate stream formats** between providers when the logical API differs from the upstream.
+- **Count tokens as they stream**, or read the final usage event, to reconcile quotas and cost.
+- **Apply output guardrails incrementally**, buffering a small window if needed, accepting that full-output checks only happen at the end.
+- **Handle client disconnects** by cancelling the upstream request, so you stop paying for tokens nobody reads.
+- **Tune timeouts** for long-lived connections: idle timeouts on load balancers must exceed the longest pause between tokens, and total timeouts must allow long generations.
+- Choose a runtime suited to many concurrent long connections: an event-driven proxy (Envoy, NGINX, or async Go, Rust or Node services) rather than thread-per-request.
+
+<Walkthrough
+  title="One streamed request through the gateway"
+  height={380}
+  nodes={[
+    { id: 'app', label: 'Support agent', sub: 'virtual key vk-support', x: 8, y: 50, kind: 'service' },
+    { id: 'gw', label: 'LLM gateway', sub: 'stateless pods', x: 38, y: 50, kind: 'lb' },
+    { id: 'redis', label: 'Quota store', sub: 'Redis buckets', x: 38, y: 12, kind: 'cache' },
+    { id: 'cache', label: 'Semantic cache', sub: 'per tenant index', x: 38, y: 88, kind: 'db' },
+    { id: 'pa', label: 'Provider A', sub: 'primary', x: 74, y: 18, kind: 'external' },
+    { id: 'pb', label: 'Provider B', sub: 'fallback', x: 74, y: 82, kind: 'external' },
+    { id: 'usage', label: 'Usage store', sub: 'cost by tenant', x: 94, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'gw', label: 'chat-default, tenant t-42, stream', detail: 'The app calls a logical model name with an OpenAI-compatible request. The gateway validates the virtual key and finds its policy: allowed models, budget, logging rules.' },
+    { from: 'gw', to: 'redis', label: 'reserve 3.2k in + 1k max out', tone: 'ok', detail: 'Input tokens are estimated with the tokenizer, and input plus max_tokens is reserved from the tenant bucket for this model. The tenant has room, so the call proceeds.' },
+    { from: 'gw', to: 'gw', label: 'redact email and card number', detail: 'PII patterns are masked before the prompt is logged. The tenant policy also requires masking before sending upstream, so placeholders replace the values.' },
+    { from: 'gw', to: 'cache', label: 'semantic lookup: miss', detail: 'The question is personalised, below the similarity threshold of any cached entry for this tenant, so the request goes upstream.' },
+    { from: 'gw', to: 'pa', label: 'forward, request times out', tone: 'bad', detail: 'Provider A returns no first byte within the 8 second time-to-first-token budget. Nothing has been streamed to the client yet, so failover is safe.' },
+    { from: 'gw', to: 'pb', label: 'failover, translated request', tone: 'warn', detail: 'The router picks the next target in the fallback chain, translating the tool schema to Provider B format. The circuit breaker records the failure for Provider A.' },
+    { from: 'pb', to: 'app', label: 'SSE tokens relayed live', tone: 'ok', detail: 'Chunks are flushed as they arrive with buffering disabled. If the client disconnects, the gateway cancels the upstream call.' },
+    { from: 'gw', to: 'usage', label: 'log 3.2k in, 640 out, cost', detail: 'Actual usage reconciles the reservation and refunds 360 unused tokens. Cost is recorded with tenant, app, feature, run ID and the fact that a fallback served it.' },
+  ]}
+/>
+
+### Deployment topology
+
+```mermaid
+flowchart TB
+  subgraph Region1["Region 1"]
+    LB1["Internal load balancer"] --> G1["Gateway pods"]
+    G1 --> R1[("Redis quotas")]
+    G1 --> V1["vLLM pool"]
+  end
+  subgraph Region2["Region 2"]
+    LB2["Internal load balancer"] --> G2["Gateway pods"]
+    G2 --> R2[("Redis quotas")]
+    G2 --> V2["vLLM pool"]
+  end
+  CFG["Config and policy store"] --> G1
+  CFG --> G2
+  G1 --> PROV["External providers"]
+  G2 --> PROV
+  G1 -.-> US[("Usage warehouse")]
+  G2 -.-> US
+```
+
+- **Stateless gateway pods** behind an internal load balancer, autoscaled on concurrent connections, not CPU alone.
+- **Shared fast state** (Redis or similar) for quotas and breaker state, per region. Accept that global quotas across regions are approximate, or split budgets per region.
+- **Config as code**: models, routes, prices and policies in Git, pushed to gateways (see [GitOps](#/delivery/gitops)), with hot reload.
+- **Per-region deployment** close to callers and providers, with data-residency routing.
+- **Sidecar or library mode** is an alternative for latency-critical paths, at the cost of decentralised policy.
+- **The gateway is now a critical dependency**: run it with the same SLOs and redundancy as your API gateway, and decide whether apps may bypass it in an emergency.
+
+### Example gateways, described generically
+
+- **Open-source proxies** offer an OpenAI-compatible endpoint across many providers, virtual keys, budgets, fallbacks and logging. LiteLLM is a widely used example.
+- **Extensions to existing API gateways** add token-based rate limiting, prompt guards and semantic caching as plugins. Kong and Envoy-based projects (Envoy AI Gateway) are examples.
+- **Managed AI gateways** from CDN and cloud providers, for example Cloudflare AI Gateway or cloud API management products, provide caching, analytics and rate limiting as a service.
+- **Commercial AI gateway platforms**, for example Portkey, focus on routing, observability, guardrails and governance.
+- **In-house gateways** are common at large companies that need tight integration with identity, billing and data governance.
+
+The concepts on this page apply to all of them; feature sets change quickly, so evaluate against your requirements.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'One API and logical model names, so models can change without app changes',
+    'Provider keys centralised and rotatable, virtual keys per team and tenant',
+    'Fair sharing through token-based quotas and priority classes',
+    'Resilience through retries, circuit breakers and cross-provider failover',
+    'Lower cost through caching and routing to cheaper models',
+    'Complete usage, cost and audit data in one place',
+  ]}
+  cons={[
+    'A new critical dependency and potential single point of failure',
+    'Added latency and another hop for every call',
+    'Lowest-common-denominator API can hide provider-specific features',
+    'Semantic caching and routing can silently reduce quality',
+    'Holding prompts and logs creates a sensitive data store to secure',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Use** as soon as more than one team or product calls models, or you serve multiple customers with AI features.
+- **Use** when you need failover across providers, cost attribution, or data governance on prompts.
+- **Use** for agent platforms, where runaway loops make per-run and per-tenant budgets essential.
+- **Avoid** building a heavy gateway for a single prototype; a thin client library with retries is enough.
+- **Avoid** forcing everything through a generic API if a product depends on provider-specific features; allow pass-through routes.
+
+## Best practices
+
+- **Expose logical model names** and keep vendor model IDs in gateway config.
+- **Reserve then reconcile tokens** for quotas, and mirror provider limits so you shed load before the provider does.
+- **Separate priority classes** and let batch work yield to interactive work.
+- **Fail over only before the first streamed byte**, and cancel upstream on client disconnect.
+- **Own retries in one layer** and tell client teams to disable SDK retries or set them to zero.
+- **Scope caches by tenant**, allow-list semantic caching per route, and evaluate hit quality.
+- **Keep prompt prefixes stable** to benefit from provider prompt caching.
+- **Redact before logging**, honour per-tenant retention, encrypt logs and restrict access.
+- **Gate routing and model changes behind evals and canaries**, like any release.
+- **Emit OpenTelemetry spans and cost metrics** with consistent dimensions.
+
+## Common pitfalls
+
+- **Request-based rate limits only**, so one huge prompt bypasses fairness.
+- **Retrying mid-stream**, giving users garbled or duplicated output.
+- **Global semantic cache** that returns one customer's answer to another.
+- **Proxy buffering** left on, so streaming arrives in one block at the end.
+- **Load balancer idle timeouts** that cut long generations.
+- **Fallback to a model with a smaller context window** without checking input length first.
+- **Price table drift**, making cost attribution wrong after providers change prices.
+
+## Real-world examples
+
+<Callout type="example">
+- Many companies describe building an **internal LLM platform or gateway** so product teams get approved models, central keys, logging and cost dashboards through one endpoint.
+- **LiteLLM**, **Portkey**, **Kong AI Gateway**, **Envoy AI Gateway** and **Cloudflare AI Gateway** are commonly cited options covering parts of this feature set.
+- **Cloud model platforms** offer multiple vendors' models behind one cloud API, which some teams use as a partial gateway for failover and governance.
+- **Self-hosted inference** (vLLM, TGI and similar) is usually exposed through the same gateway with an OpenAI-compatible endpoint, so callers do not care whether a model is hosted or external (see [LLM Inference Serving](#/ai-llm/llm-inference-serving)).
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **AI gateways converge with API gateways and service meshes**: token-aware rate limiting, model-aware load balancing and prompt guards become plugins of existing infrastructure.
+- **MCP and agent traffic through the gateway**: gateways begin to govern tool calls and MCP servers as well as model calls, applying auth and audit to both.
+- **Learned routers** that pick a model per request based on predicted difficulty are moving from research into products.
+- **Inference-aware load balancing** for self-hosted models, using signals like KV-cache utilisation and queue length (for example the Kubernetes Gateway API Inference Extension).
+- **Provider prompt caching and batch APIs** make the gateway responsible for prefix stability and for routing non-urgent work to cheaper batch endpoints.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'API gateway', tagline: 'Front door for APIs', points: ['Auth, routing, request rate limits', 'Short request and response cycles', 'Unit of cost is the request', 'See traffic-edge API gateway'] },
+  { title: 'LLM gateway', tagline: 'Front door for models', points: ['Token quotas and money budgets', 'Long streaming responses', 'Failover across providers and models', 'Caching, routing, redaction, cost attribution'] },
+  { title: 'Client SDK wrapper', tagline: 'Library in each app', points: ['No extra hop', 'Policy duplicated per service', 'Keys spread to every app', 'Fine for one team or a prototype'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An LLM gateway is a company's **travel desk**. Employees do not book flights directly with each airline using the corporate card. They tell the travel desk "I need to be in Berlin by 9 am". The desk knows the policy (economy for short trips), the budget for each department, which airlines are delayed today, and rebooks you on another carrier when your flight is cancelled. It keeps the receipts so finance can bill each team. And if the travel desk itself closes, nobody travels, so it needs to be very reliable.
+</Callout>
+
+## Interview questions
+
+<QA q="Why put a gateway in front of LLM providers instead of calling them directly?">
+To centralise cross-cutting concerns: a **unified API** with logical model names, **central keys** and per-team virtual keys, **per-tenant token quotas** and budgets, **retries and failover** across providers, **caching**, **routing** by cost and quality, **redaction and logging** policies, and **cost attribution**. Without it, every team reimplements these differently, keys sprawl, one batch job can exhaust shared quotas, and a provider outage takes down every AI feature. The cost is an extra hop and a new critical dependency.
+</QA>
+
+<QA q="How do you rate limit by tokens when you do not know the output length in advance?">
+Estimate input tokens with the tokenizer and **reserve input plus max_tokens** from a token bucket per tenant and model. If the reservation fails, return 429 with `retry-after`. When the response completes, read the provider's reported usage and **refund the difference**. Enforce `max_tokens` caps per route so reservations are realistic. Keep buckets in Redis with atomic scripts, and add separate RPM, concurrency and monetary budget limits. Mirror provider TPM limits globally so the gateway sheds low-priority traffic before the provider rejects everything.
+</QA>
+
+<QA q="How do you fail over during a streaming response?">
+Fail over freely **before the first byte** reaches the client: if the primary times out on time to first token or returns 429 or 5xx, send the request to the next target. After tokens have been streamed, **do not retry silently**, because the client would get duplicated or inconsistent text. Instead surface a clear error event and let the application decide, for example by asking the user to retry or resuming from a checkpoint in an agent. Circuit breakers stop sending new requests to the failing provider.
+</QA>
+
+<QA q="What are the risks of semantic caching and how do you mitigate them?">
+A semantic cache returns a stored answer when a new query is similar enough by embedding distance. The risk is returning the **wrong answer for a subtly different question** (negation, different entity, different date) or **leaking one tenant's or user's answer** to another. Mitigate by scoping caches per tenant and often per user, allow-listing only FAQ-like routes, using a conservative similarity threshold, including key parameters (model, system prompt version) in the key, expiring entries, and measuring hit accuracy in evals. Exact caching and provider prompt caching are safer defaults.
+</QA>
+
+<QA q="How would you route requests across cheap and expensive models?">
+Start with static routing by feature, then add **rules** (input length, tenant tier, residency), then **cascades** where a small model answers first and a validator or confidence check escalates to a large model, and possibly a **learned difficulty classifier**. Every routing policy is validated on an eval set for quality and measured for cost and latency, rolled out with weighted splits, and monitored per route. Keep fallbacks compatible on context length and tool-calling support.
+</QA>
+
+<QA q="How do you attribute LLM cost to customers in a multi-tenant SaaS?">
+Every request carries tenant, user, app, feature and run IDs as headers or virtual key metadata. The gateway computes cost per call from actual usage (input, cached input, output tokens and per-call fees) and a versioned **price table**, then emits usage events to a warehouse. Dashboards aggregate by any dimension, budgets alert and enforce limits, and finance uses it for chargeback and margin analysis. Agent runs aggregate cost across all their calls via the run ID.
+</QA>
+
+<QA q="What latency does the gateway add and how do you keep it low?">
+A common target is **single-digit milliseconds** of overhead, small compared with model latency. Keep the hot path lean: in-memory config, local tokenizer, one Redis round trip for quota (or local pre-allocated slices of the quota), asynchronous logging and metering, connection pooling and HTTP/2 to upstreams, no response buffering for streams, and deployment in the same region as callers. Heavy guardrails run in parallel or asynchronously where policy allows.
+</QA>
+
+<QA q="How do you make the gateway itself highly available?">
+Stateless pods behind a load balancer across zones, autoscaled on connections. Quota state in replicated Redis per region, with a **fail-open or fail-closed** decision documented if Redis is unavailable (often fail open with local limits). Config pushed from Git with last-known-good caching. Multi-region deployment with health-checked DNS or anycast for internal endpoints. Graceful drain of long streams on deploy. Optionally an emergency bypass path for critical services with a client library carrying minimal policy.
+</QA>
+
+<QA q="How should an LLM gateway handle prompts that contain personal data?">
+Classify routes and tenants by data sensitivity. Detect PII with patterns and NER, then **mask or tokenise** before logging, and before sending upstream where policy requires, re-hydrating in the response if needed. Route sensitive tenants only to providers and regions with appropriate data processing agreements and residency. Apply per-tenant retention, including zero retention, encrypt stored logs, restrict access, and audit who reads them. See [Privacy and Compliance](#/security/privacy-compliance).
+</QA>
+
+<Callout type="key">
+An LLM gateway is the **control plane for model traffic**. It provides a **unified API with logical models**, **central keys**, **token-based quotas and budgets**, **retries, breakers and failover** before the first streamed byte, **exact, semantic and prompt caching** used carefully, **routing by cost, latency and quality** validated by evals, **redaction and logging** by policy, and **per-tenant cost attribution**. In interviews, connect it to API gateway and rate limiting fundamentals, then show the token-specific twists: reserve and reconcile, streaming, and failover semantics.
+</Callout>

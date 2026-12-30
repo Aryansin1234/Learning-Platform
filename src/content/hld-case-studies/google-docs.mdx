@@ -1,0 +1,524 @@
+export const meta = {
+  title: 'HLD: Design Google Docs',
+  summary: 'A full system design walkthrough for a real-time collaborative editor: operational transformation vs CRDTs, document session servers, presence and cursors, op log plus snapshots, version history, offline editing and permissions.',
+  level: 'Advanced',
+  tags: ['HLD', 'Google Docs', 'collaborative editing', 'OT', 'CRDT', 'WebSocket', 'op log', 'snapshots', 'presence', 'version history', 'offline'],
+  order: 9,
+};
+
+<Callout type="tldr">
+A collaborative editor turns every keystroke into a small **operation** (insert "a" at position 42, delete 3 characters at 17). Each open document is owned by exactly one **document session server**, which gives every operation a **revision number**, **transforms** concurrent operations against each other so all copies converge (**operational transformation**, or OT), appends them to a durable **op log**, and broadcasts them to every editor over **WebSockets**. Periodic **snapshots** keep loading fast, the op log doubles as **version history**, and **presence** (cursors, selections) is ephemeral state that never touches the database. **CRDTs** are the alternative that removes the need for a central transformer and makes offline and peer-to-peer editing natural, at the cost of more metadata.
+</Callout>
+
+## Definition
+
+A **real-time collaborative editor** like Google Docs, Microsoft Word for the web, Notion or Dropbox Paper lets several people edit the same document at the same time, see each other's changes within a fraction of a second, see each other's cursors, and end up with **exactly the same document** on every screen, even when edits happen concurrently, arrive out of order or are made offline.
+
+The hard part is not storing text. It is **convergence**: two people typing at the same spot at the same moment must not corrupt the document or end up with different versions.
+
+## Step 1: Requirements
+
+### Functional
+
+- Create, open, edit and delete rich-text documents (text, formatting, headings, lists, tables, images).
+- **Real-time co-editing**: changes from other editors appear within about 100 to 300 ms.
+- **Presence**: see who is in the document, their cursor and selection, with a colour per user.
+- **Comments and suggestions** anchored to ranges of text that move as the text changes.
+- **Version history**: browse past versions, see who changed what, restore an old version, name versions.
+- **Offline editing**: keep editing without a connection and merge on reconnect.
+- **Sharing and permissions**: owner, editor, commenter, viewer; share with users, groups or "anyone with the link".
+
+### Non-functional
+
+- **Convergence**: all replicas end in the same state once they have seen the same operations.
+- **Intention preservation**: an edit should mean what the user meant (typing inside a word stays inside that word even if text before it changed).
+- **Low latency**: local edits apply instantly (optimistic), remote edits visible in under 300 ms in-region.
+- **Durability**: an acknowledged edit is never lost.
+- **High availability**: a server crash costs at most a reconnect, never data.
+- **Scale**: hundreds of millions of documents, millions open at once; up to about 100 simultaneous editors per document (Google Docs documents this limit) and many more viewers.
+
+### Out of scope
+
+- The rendering engine and layout (pagination, fonts).
+- Spreadsheets and slides (same ideas, different operation types).
+- Full-text search across documents (an indexing pipeline fed from snapshots).
+- Spell check, grammar and AI writing features.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 1B total documents, 100M daily active users, 10M documents open at peak, 3M of them actively being edited, clients batch keystrokes every 100 to 200 ms, so an active editor sends about 1 to 2 operations per second while typing. Average document 50 KB of content, average operation 100 bytes including metadata.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Operations per second | 3M active docs x 1.5 editors typing x 1 op/s | about **4.5M ops per second** at peak |
+| Broadcast messages | each op sent to about 2 other participants | about 9M outbound messages per second |
+| Op log growth | 4.5M x 100 B | about 450 MB/s, about 40 TB per day before compaction |
+| Snapshot storage | 1B docs x 50 KB | about 50 TB of current content |
+| Open WebSocket connections | 10M docs x about 2.5 clients | about 25M connections |
+| Session servers | 10M open docs / 20K docs per server | about 500 servers, plus headroom |
+| Presence updates | cursor moves throttled to about 5 per second per user | about 20M tiny ephemeral messages per second, never stored |
+
+<KeyNumbers items={[
+  { value: '~4.5M/s', label: 'operations at peak' },
+  { value: '~25M', label: 'open WebSocket connections' },
+  { value: 'under 300 ms', label: 'remote edit visible to others' },
+  { value: '~100', label: 'simultaneous editors per document' },
+  { value: '~40 TB/day', label: 'raw op log before snapshots and compaction' },
+]} />
+
+The numbers show two things. Per document, the load is tiny (a few ops per second), so **one server per document** is easy. In aggregate it is huge, so the system must **partition by document** and keep the op log compact.
+
+## Step 3: API design
+
+Editing traffic runs over one WebSocket per open document tab. REST is used for everything that is not real time.
+
+```http
+# REST: documents, history, sharing
+POST   /v1/docs                              { "title": "Q3 plan" }  -> { "docId": "d_81" }
+GET    /v1/docs/{docId}                      -> { "snapshot": {...}, "rev": 5120, "acl": {...} }
+GET    /v1/docs/{docId}/revisions?before=5120&limit=50
+POST   /v1/docs/{docId}/revisions/{rev}:restore
+POST   /v1/docs/{docId}/permissions          { "principal": "group:eng", "role": "commenter" }
+POST   /v1/docs/{docId}/comments             { "anchor": { "start": 120, "end": 140, "rev": 5120 }, "text": "..." }
+
+# WebSocket: real-time session
+GET /v1/docs/{docId}/session
+Upgrade: websocket
+
+# client -> server
+{ "type": "JOIN", "lastRev": 5120, "clientId": "c_77" }
+{ "type": "OP", "clientId": "c_77", "seq": 14, "baseRev": 5120,
+  "ops": [ { "retain": 42 }, { "insert": "a", "attrs": { "bold": true } } ] }
+{ "type": "CURSOR", "anchor": 43, "head": 43 }
+
+# server -> client
+{ "type": "ACK", "clientId": "c_77", "seq": 14, "rev": 5121 }
+{ "type": "REMOTE_OP", "rev": 5122, "author": "u_9", "ops": [ { "retain": 10 }, { "delete": 3 } ] }
+{ "type": "PRESENCE", "users": [ { "user": "u_9", "color": "#2f6db5", "anchor": 12, "head": 12 } ] }
+{ "type": "CATCH_UP", "fromRev": 5121, "ops": [ ... ] }
+```
+
+- `baseRev` is the last server revision the client had seen when it created the op. The server uses it to know which concurrent ops to transform against.
+- `(clientId, seq)` makes every op **idempotent**: a resend after a dropped connection is recognised and acknowledged again, not applied twice.
+- Operations use a **retain, insert, delete** format (as in the ot.js and Quill Delta formats): walk the document, keep N characters, insert text, delete N characters.
+
+## Step 4: Data model
+
+| Store | Key / schema | Notes |
+| --- | --- | --- |
+| Document metadata (Spanner, PostgreSQL) | `docs(doc_id, owner_id, title, created_at, latest_rev, latest_snapshot_rev, deleted_at)` | Small, strongly consistent |
+| Op log (Bigtable, Cassandra, Spanner) | partition `doc_id`, clustering `rev`; `author`, `client_id`, `client_seq`, `ops`, `server_ts` | Append-only, the source of truth for edits |
+| Snapshots (object storage or blob column) | `snapshots(doc_id, rev, blob)` | Full document state at a revision, taken every N ops |
+| Named versions | `versions(doc_id, rev, name, created_by)` | Pointers into the op log, cheap |
+| ACL | `acl(doc_id, principal, role)` plus link-sharing setting | Cached at the session server |
+| Comments | `comments(doc_id, comment_id, anchor_start, anchor_end, anchor_rev, thread)` | Anchors are transformed like cursors |
+| Presence | in memory on the session server | Ephemeral, rebuilt on reconnect |
+
+```mermaid
+erDiagram
+  DOC ||--o{ OP : "has"
+  DOC ||--o{ SNAPSHOT : "has"
+  DOC ||--o{ ACL_ENTRY : "grants"
+  DOC ||--o{ COMMENT : "has"
+  DOC ||--o{ VERSION : "names"
+  DOC {
+    string doc_id
+    string owner_id
+    string title
+    int latest_rev
+  }
+  OP {
+    string doc_id
+    int rev
+    string author
+    string client_id
+    int client_seq
+    blob ops
+  }
+  SNAPSHOT {
+    string doc_id
+    int rev
+    blob state
+  }
+  ACL_ENTRY {
+    string doc_id
+    string principal
+    string role
+  }
+  COMMENT {
+    string doc_id
+    string comment_id
+    int anchor_start
+    int anchor_end
+  }
+  VERSION {
+    string doc_id
+    int rev
+    string name
+  }
+```
+
+Loading a document is "latest snapshot plus the ops after it". With a snapshot every 500 ops, a load never replays more than 500 small ops.
+
+## Step 5: Deep dive: why naive syncing breaks
+
+Alice and Bob both see `"cat"` at revision 10.
+
+- Alice inserts `"s"` at position 3, intending `"cats"`.
+- At the same moment Bob deletes position 0 (the `"c"`), intending `"at"`.
+
+If each side applies the other's op **as sent**:
+
+- Alice: `"cats"` then delete position 0 gives `"ats"`. Correct.
+- Bob: `"at"` then insert `"s"` at position 3 fails (the string has only 2 characters) or appends in the wrong place.
+
+The positions in an op are only valid against the state it was created on. Locking the document or sending the whole document on every keystroke would work but kills latency and collaboration. Last-writer-wins on the whole document loses edits. The two real solutions are **OT** and **CRDTs**.
+
+## Step 6: Deep dive: operational transformation (OT)
+
+OT keeps operations position-based but **transforms** an incoming op against every concurrent op it has not seen, shifting positions so it still means what the author intended.
+
+```js
+// transform(a, b): rewrite op a so it applies after op b (both made on the same state)
+function transform(a, b) {
+  if (a.type === 'insert' && b.type === 'insert') {
+    // tie-break on equal positions so every replica picks the same order
+    if (a.pos < b.pos || (a.pos === b.pos && a.client < b.client)) return a;
+    return { ...a, pos: a.pos + b.text.length };
+  }
+  if (a.type === 'insert' && b.type === 'delete') {
+    if (a.pos <= b.pos) return a;
+    return { ...a, pos: Math.max(b.pos, a.pos - b.len) };
+  }
+  if (a.type === 'delete' && b.type === 'insert') {
+    if (a.pos >= b.pos) return { ...a, pos: a.pos + b.text.length };
+    return a; // a real implementation also splits a delete that spans the insert point
+  }
+  // delete vs delete: shrink a by the overlap so text is not deleted twice
+  // ...
+}
+```
+
+In the example, Bob's server transforms Alice's `insert("s", 3)` against his `delete(0, 1)` and gets `insert("s", 2)`: `"at"` becomes `"ats"`. Both converge.
+
+### Server-centric OT (the Jupiter model)
+
+Peer-to-peer OT, where every client transforms against every other client, is notoriously hard to get right (many published algorithms were later shown to diverge in corner cases). Google Docs, like Google Wave before it, uses a **central server that defines one total order**, based on the Jupiter system from Xerox PARC (1995):
+
+- The **server** is the single source of order. It holds the history `op[1..rev]`. An incoming op with `baseRev = 10` when the server is at 12 is transformed against ops 11 and 12, then stored as revision 13 and broadcast.
+- Each **client** has three states: the server-confirmed document, one **in-flight** op awaiting ACK, and a **buffer** of local ops not yet sent. It sends only one op at a time and composes new keystrokes into the buffer.
+- When a remote op arrives, the client transforms it against its in-flight and buffered ops before applying it, and transforms its own pending ops against the remote op.
+- Only two-way transforms are ever needed (client against server history), which is far easier to prove correct than general peer-to-peer OT.
+
+```mermaid
+%% Client-side OT state: one op in flight, the rest buffered
+stateDiagram-v2
+  [*] --> Synchronized
+  Synchronized --> AwaitingAck: local edit, send op
+  AwaitingAck --> AwaitingWithBuffer: more local edits, compose into buffer
+  AwaitingAck --> Synchronized: ACK received
+  AwaitingWithBuffer --> AwaitingAck: ACK received, send buffer
+  AwaitingWithBuffer --> AwaitingWithBuffer: remote op, transform both
+  AwaitingAck --> AwaitingAck: remote op, transform in-flight op
+```
+
+**Rich text** makes transform functions grow: formatting (bold a range), embedded objects, tables, lists. Each pair of op types needs a rule, and the number of pairs grows quadratically. This is the main engineering cost of OT.
+
+## Step 7: Deep dive: CRDTs as the alternative
+
+A **CRDT** (conflict-free replicated data type) avoids positions altogether. Every character gets a **globally unique, immutable ID** (for example `(clientId, counter)`), and an insert says "put this character after the character with ID X". Deletes mark a character as a **tombstone** instead of removing it. Because IDs never shift, operations **commute**: any replica can apply them in any order and still converge, without a server to transform anything. See [CRDTs and local-first software](#/foundations/crdts-local-first) for the theory.
+
+<Compare items={[
+  { title: 'Operational transformation', tagline: 'Positions plus a central transformer', points: ['Ops are small: position plus text', 'Needs a central server to define order (in practice)', 'Transform rules per op pair, hard to get right for rich text', 'No per-character metadata, no tombstones', 'Long offline periods mean large transforms on reconnect', 'Used by Google Docs and many classic editors'] },
+  { title: 'CRDT', tagline: 'Unique IDs per element, ops commute', points: ['No central authority needed: peer-to-peer and offline friendly', 'Convergence is a mathematical property of the type', 'Every character carries an ID; tombstones grow the document', 'Modern libraries (Yjs, Automerge, Loro) compress metadata well', 'Interleaving of concurrent inserts needs care (Fugue addresses it)', 'Used by Zed, many local-first apps, and Yjs-based editors'] },
+]} />
+
+A server is still useful with CRDTs, for authentication, persistence, permissions and fan-out, but it becomes a **relay and storage node**, not an authority that must transform every op. Many products choose a hybrid: a server-ordered log of CRDT updates.
+
+For this design we use **server-centric OT**, matching Google Docs, and note where a CRDT would change things.
+
+## Step 8: High-level architecture
+
+```mermaid
+%% Each open document lives on exactly one session server; edits flow through it
+flowchart LR
+  subgraph Clients
+    A(["Alice browser"])
+    B(["Bob browser"])
+    V(["Viewers"])
+  end
+  subgraph Edge
+    LB{{"L7 load balancer · WebSocket"}}
+    GW["Connection gateways"]
+  end
+  subgraph Realtime["Realtime tier"]
+    RT["Session router"]
+    S1["Doc session server 1"]
+    S2["Doc session server 2"]
+    CO[("Lease store · etcd / Chubby")]
+  end
+  subgraph Storage
+    OPS[("Op log · Bigtable / Spanner")]
+    SNAP[("Snapshots · object storage")]
+    META[("Doc metadata + ACL")]
+  end
+  subgraph Async
+    K[["Change stream"]]
+    SNW["Snapshot workers"]
+    IDX["Search indexer"]
+    NOT["Notifications · comments, mentions"]
+  end
+  A --> LB
+  B --> LB
+  V --> LB
+  LB --> GW
+  GW --> RT
+  RT --> S1
+  RT --> S2
+  RT --> CO
+  S1 --> OPS
+  S1 --> META
+  S1 --> SNAP
+  OPS --> K
+  K --> SNW
+  K --> IDX
+  K --> NOT
+  SNW --> SNAP
+```
+
+- **Connection gateways** terminate TLS and WebSockets and forward frames; they are stateless apart from sockets.
+- The **session router** maps `doc_id` to the session server that currently owns it, using consistent hashing plus a **lease** in a coordination service so that exactly one server owns each document.
+- The **document session server** is the heart: it loads the snapshot and recent ops, holds the document in memory, transforms incoming ops, assigns revisions, persists, broadcasts, and tracks presence.
+- The **op log** is append-only and partitioned by `doc_id`. A change stream feeds snapshotting, search indexing and notifications asynchronously.
+
+## Step 9: Key flow: a concurrent edit
+
+```mermaid
+%% Alice and Bob edit concurrently from revision 10. The server orders and transforms.
+sequenceDiagram
+  participant A as Alice client
+  participant S as Session server
+  participant L as Op log
+  participant B as Bob client
+  A->>S: OP insert s at 3, baseRev 10
+  B->>S: OP delete 0..1, baseRev 10
+  S->>L: append rev 11 (Alice insert at 3)
+  S-->>A: ACK rev 11
+  S-->>B: REMOTE_OP rev 11 insert s at 3
+  Note over S: Bob op based on 10, server at 11. Transform against rev 11.
+  S->>L: append rev 12 (Bob delete 0..1)
+  S-->>B: ACK rev 12
+  S-->>A: REMOTE_OP rev 12 delete 0..1
+  Note over B: Bob had already applied his delete locally. He transforms rev 11 against his in-flight op and gets insert s at 2.
+  Note over A,B: Both now show ats at rev 12
+```
+
+<Walkthrough
+  title="One keystroke: optimistic apply, transform, persist, broadcast"
+  height={400}
+  nodes={[
+    { id: 'alice', label: 'Alice', sub: 'browser editor', x: 9, y: 25, kind: 'client' },
+    { id: 'gw', label: 'Gateway', sub: 'WebSocket', x: 30, y: 25, kind: 'lb' },
+    { id: 'router', label: 'Session router', sub: 'doc to owner', x: 30, y: 78, kind: 'service' },
+    { id: 'sess', label: 'Session server', sub: 'owns d_81', x: 55, y: 50, kind: 'service' },
+    { id: 'log', label: 'Op log', sub: 'Bigtable', x: 80, y: 85, kind: 'db' },
+    { id: 'bob', label: 'Bob', sub: 'browser editor', x: 91, y: 25, kind: 'client' },
+  ]}
+  steps={[
+    { from: 'alice', to: 'alice', label: 'apply insert locally', detail: 'Alice types a letter. Her editor applies it immediately so typing never waits for the network, and puts the op in flight with baseRev 5120.' },
+    { from: 'alice', to: 'gw', label: 'OP c_77 seq=14 baseRev=5120', detail: 'The op travels over the already open WebSocket. It carries clientId and seq so a resend can be recognised.' },
+    { from: 'gw', to: 'router', label: 'who owns d_81?', detail: 'The gateway looks up (and caches) the owning session server for this document. The router answers from its lease table.' },
+    { from: 'gw', to: 'sess', label: 'forward op to owner', detail: 'All ops for one document go to one server, which gives a single total order without distributed locking.' },
+    { from: 'sess', to: 'sess', label: 'transform vs rev 5121', tone: 'warn', detail: 'Bob committed rev 5121 a moment earlier. The server transforms Alice’s op against it so the position still points at the same spot in the text.' },
+    { from: 'sess', to: 'log', label: 'append rev 5122', detail: 'The transformed op is appended to the op log with a conditional write on the next revision. The ACK waits for this to be durable.' },
+    { from: 'sess', to: 'gw', label: 'ACK seq=14 rev=5122', tone: 'ok', detail: 'Alice’s client learns its op is rev 5122 and sends the next buffered op, if any.' },
+    { from: 'sess', to: 'bob', label: 'REMOTE_OP rev 5122', tone: 'ok', detail: 'Bob’s client transforms the op against any of his own unacknowledged ops, applies it, and moves Alice’s coloured cursor accordingly.' },
+  ]}
+/>
+
+### Opening a document and catching up
+
+1. Client calls `GET /v1/docs/d_81`, gets the latest snapshot (often from a cache) at, say, rev 5000.
+2. It opens the WebSocket with `JOIN lastRev=5000`.
+3. The session server checks the ACL, sends `CATCH_UP` with ops 5001 to current, and the current presence list.
+4. From then on the client receives live ops.
+
+A reconnecting client does the same with its own `lastRev` plus a resend of its unacknowledged ops; the server dedupes on `(clientId, seq)`.
+
+## Step 10: Document session servers and ownership
+
+- **One owner per document.** The router hashes `doc_id` onto the ring of session servers, and the chosen server takes a **lease** in etcd, ZooKeeper or Chubby. Other servers refuse ops for documents they do not own.
+- **Fencing**: every op log append is a conditional write on `rev = latest + 1` (or includes the lease epoch). If an old owner was paused and wakes up after losing its lease, its writes fail instead of forking history.
+- **Load**: a session server holds thousands of documents in memory. A hot document (a company all-hands doc with 100 editors and 5,000 viewers) is still a modest load for one server, because each op is tiny.
+- **Viewers at scale**: viewers do not send ops, so the owner can publish to a **fan-out tier** (pub/sub relays) instead of holding every viewer socket itself.
+- **Idle documents** are evicted from memory after a few minutes with no connected clients; the next open reloads snapshot plus tail.
+- **Migration**: for deploys or rebalancing, the owner stops accepting ops, flushes, releases the lease, and clients reconnect to the new owner and catch up from their `lastRev`.
+
+## Step 11: Presence, cursors and comments
+
+- **Presence is ephemeral.** The session server keeps a map of connected users, colours and cursor ranges in memory and broadcasts changes. Nothing is written to a database, so a crash only means clients re-announce themselves.
+- **Throttle and coalesce**: cursor moves are sent at most every 100 to 200 ms, and the server merges several updates into one broadcast.
+- **Cursors must be transformed too.** A cursor is a position; when text is inserted before it, it moves. Each client transforms remote cursors with every op it applies, just like an op.
+- **Comments and suggestions** have anchors stored with the revision they were created at. When rendering, the anchor is transformed forward through later ops (or stored as stable character IDs with a CRDT). Suggestions are ops that are kept in a pending layer until accepted.
+- **Typing indicators and "Bob is viewing"** follow the same ephemeral path.
+
+## Step 12: Storage, snapshots and version history
+
+- **Op log is the truth.** It is append-only, partitioned by `doc_id` and ordered by `rev`, which suits Bigtable, Cassandra or Spanner. A single document's log is written by a single owner, so there are no write conflicts at the storage level.
+- **Snapshots** are taken every N ops (say 500) or every few minutes by snapshot workers reading the change stream, never on the hot path. A snapshot is the full document state at a revision.
+- **Compaction**: ops older than the retention window for fine-grained history are folded into snapshots. Consecutive ops by the same author within a few seconds are composed into one op (typing "hello" becomes one insert), which shrinks the log a lot.
+- **Version history UI** groups ops by author and time window ("Alice, 10:42 to 10:58"). Showing an old version means loading the nearest snapshot at or before it and replaying ops to the target revision. Named versions are just pointers to a revision.
+- **Restore** is not a rewrite of history. It creates a **new op** at the head that transforms the current document into the old one, so collaborators see it as a normal edit and nothing is lost.
+- **Sharding**: everything is keyed by `doc_id`, so metadata, op log and snapshots shard the same way. Hot documents do not create hot partitions in practice because each op is small and a document's write rate is bounded by human typing speed.
+
+## Step 13: Offline editing
+
+- The client stores the snapshot, its `lastRev` and every unacknowledged op in **IndexedDB** (or app storage on mobile).
+- While offline, ops are applied locally and composed in the buffer.
+- On reconnect, the client sends its buffered ops with `baseRev = lastRev`. The server transforms them against every op committed since, which may be thousands. This is where OT is weakest: long divergence means a large transform and a higher chance of surprising merges.
+- **Guard rails**: cap how long a document can stay offline-editable, warn when a large merge happened, and if the gap is too large, fall back to saving the offline copy as a separate version for the user to compare.
+- **With a CRDT**, offline is natural: the client and server exchange the updates each is missing (using version vectors) and merge in any order.
+
+## Step 14: Permissions and sharing
+
+- The **ACL** is checked on `JOIN`, and the role (editor, commenter, viewer) is attached to the session. Every incoming op is checked against that role: a viewer's op is rejected, a commenter may only create comment and suggestion ops.
+- **Revocation**: when a permission is removed, the metadata service publishes an event; the session server re-checks and disconnects or downgrades the affected sessions within seconds.
+- **Link sharing** ("anyone with the link can view") is a special principal in the ACL; the link carries the doc ID, and access is still checked server-side.
+- **Domain policies** (only share inside the company, no downloads) are enforced in the same check.
+- See [Authentication and authorization](#/security/authn-authz) for the general patterns.
+
+## Caching
+
+| What | Where | Why |
+| --- | --- | --- |
+| Open document state | Session server memory | Every op needs it; no database read on the hot path |
+| Latest snapshot | Regional cache (Memcached) and CDN for published docs | Opening a doc is the most common read |
+| ACL and user profile (name, avatar colour) | Session server, short TTL plus invalidation events | Checked on every join and needed for presence |
+| Doc to owner mapping | Gateway local cache, refreshed on miss or redirect | Avoids a router call per op |
+
+## Scaling and bottlenecks
+
+| Bottleneck | Why it hurts | Fix |
+| --- | --- | --- |
+| Connection count | About 25M WebSockets | Event-loop gateways, separate from session servers |
+| Many viewers on one doc | One owner cannot hold thousands of sockets cheaply | Pub/sub fan-out tier for read-only clients |
+| Many editors on one doc | Transform cost grows with concurrency | Cap simultaneous editors (about 100), extra users join read-only |
+| Huge documents | Snapshot load and memory per doc | Chunk the document model, lazy-load sections, size limits |
+| Op log size | 40 TB per day raw | Compose consecutive ops, snapshot and compact old history |
+| Rebalancing owners | Clients must reconnect | Graceful handoff, clients resume from `lastRev` |
+| Multi-region teams | Owner in one region adds latency for others | Place the owner near most editors; optimistic local apply hides latency |
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Session server crash | Editors disconnected for a few seconds | Lease expires, new owner loads snapshot plus op log tail, clients reconnect and resend unacked ops |
+| Two servers think they own a doc | Forked history | Lease plus fencing: conditional append on next `rev` lets only one succeed |
+| Client sends an op twice | Duplicate text | Dedupe on `(clientId, seq)`, return the original ACK |
+| Op log write slow | Edits not acknowledged | Clients keep editing locally and buffer; ACK only after durable write |
+| Transform bug causes divergence | Users see different text | Clients send periodic checksums of their state at a revision; mismatch triggers a full reload from server |
+| Snapshot worker lagging | Slow document opens | Replay more ops on load; snapshots are an optimisation, never the truth |
+| Long offline edit | Large or surprising merge | Limit offline window, keep the offline copy as a version |
+| Permission revoked mid-session | Unauthorized edits | Revocation events, server-side role check on every op |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Concurrency control | Server-centric OT | CRDT is better offline and peer-to-peer but carries per-character metadata; locks kill collaboration |
+| Ordering | One owner per document assigns revisions | Distributed consensus per op is slow and unnecessary for one document's tiny write rate |
+| Transport | WebSocket per open doc | Polling adds latency and load; WebRTC peer-to-peer complicates auth and persistence |
+| Persistence | Append-only op log plus periodic snapshots | Saving the full document on every edit wastes bandwidth and loses history |
+| Presence | In memory only | Persisting cursors adds write load for data nobody needs later |
+| Restore | New op at head | Rewriting history breaks other clients and audit |
+| Local edits | Optimistic apply | Waiting for the server makes typing feel laggy |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Typing is instant thanks to optimistic local apply',
+    'One owner per document gives a simple total order without distributed locks',
+    'The op log provides durability, version history and audit for free',
+    'Presence is cheap because it never touches storage',
+    'Partitioning by document scales horizontally',
+  ]}
+  cons={[
+    'OT transform functions for rich text are complex and bug-prone',
+    'The owner of a document is a single point of serialization and a failover hop',
+    'Offline editing over long periods produces large, sometimes surprising merges',
+    'Op log grows fast and needs compaction and snapshot workers',
+    'A cap on simultaneous editors is needed to keep transforms cheap',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Google Docs** uses operational transformation with a central server, an approach that came from **Google Wave** and earlier work on the **Jupiter** system at Xerox PARC. Google documents that up to 100 people can edit a document at the same time.
+- **Microsoft Fluid Framework** (behind Microsoft Loop) uses an **ordering service** that stamps every op with a sequence number and broadcasts it; clients merge using distributed data structures.
+- **Figma** described its multiplayer system in 2019: a central server per document, with properties merged last-writer-wins, inspired by CRDTs but simplified because the server is authoritative.
+- **Zed**, the code editor, uses a CRDT for collaborative editing, as described on its engineering blog.
+- **Yjs** and **Automerge** are widely used open-source CRDT libraries; editors such as ProseMirror, Tiptap and Lexical have Yjs bindings.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Eg-walker** (Gentle and Kleppmann, EuroSys 2025) combines ideas from OT and CRDTs: it stores a simple op log like OT but merges branches with CRDT-style reasoning, with low memory use in the common case.
+- **Fugue** (Weidner and Kleppmann, 2023) is a sequence CRDT designed to avoid interleaving characters when two users type concurrently at the same position.
+- **Automerge 2** moved to a Rust core compiled to WebAssembly, with large gains in speed and memory, and **Loro** reached 1.0 as another Rust-based CRDT library.
+- **Local-first software** has become a popular design direction: the app works fully offline on local data and syncs in the background, with CRDTs as the main building block.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **meeting with one note-taker at the whiteboard**. Everyone shouts changes from their seat and also scribbles them on their own copy right away (optimistic apply). The note-taker (session server) hears the requests in some order, numbers each one, adjusts each request to the current board ("you said line 3, but someone just added a line above it, so that is now line 4": transformation), writes it in the official minutes (op log) and reads it out to the room (broadcast). Every so often a clean photo of the whiteboard is taken (snapshot) so latecomers do not have to replay the whole meeting.
+</Callout>
+
+## Interview questions
+
+<QA q="Why can't you just send the whole document on every change, or lock the document while someone edits?">
+Sending the whole document is wasteful (50 KB per keystroke at millions of ops per second) and still needs a rule for concurrent saves, which in practice becomes last-writer-wins and **loses edits**. Locking the whole document, or even a paragraph, makes real collaboration impossible: people block each other and a disconnected client holding a lock freezes everyone. Small operations plus a convergence algorithm (OT or CRDT) let everyone edit anywhere at once with instant local feedback and no lost work.
+</QA>
+
+<QA q="Explain operational transformation with an example.">
+Two users start from `cat`. Alice inserts `s` at position 3, Bob deletes position 0. If Bob applies Alice's op as sent, position 3 no longer exists in `at`. OT defines `transform(a, b)` that rewrites op `a` to apply after concurrent op `b`: an insert after a deleted range shifts left by the deleted length, so Alice's insert becomes position 2 for Bob. Ties at the same position are broken deterministically (for example by client ID). With a central server that orders all ops, each client only transforms its pending ops against the server's ops, and every replica converges to `ats`.
+</QA>
+
+<QA q="OT or CRDT: which would you choose and why?">
+For a centrally hosted editor like Google Docs, **server-centric OT** is proven, keeps ops tiny and has no per-character metadata, and a central server is needed anyway for auth, storage and permissions. A **CRDT** is the better choice when offline editing is a first-class feature, when you want peer-to-peer or edge sync, or when you do not want correctness to depend on a central transformer. Its costs are a unique ID per element, tombstones and more complex storage, although libraries like Yjs and Automerge compress this well. Many modern systems combine them: a server-ordered log of CRDT updates.
+</QA>
+
+<QA q="How do you make sure all edits to one document are ordered consistently?">
+Route every op for a document to **one session server** that owns it. The router uses consistent hashing on `doc_id`, and the owner holds a **lease** in a coordination service. The owner assigns a monotonically increasing revision to each op and appends it with a **conditional write** on the next revision, which acts as a fencing token: if a stale owner tries to write after losing its lease, the write fails. A document's write rate is bounded by human typing, so one owner is plenty.
+</QA>
+
+<QA q="A session server crashes. What happens to the editors?">
+Their WebSockets drop. Clients keep editing locally and buffer ops. The lease of the dead server expires within seconds; the router assigns the document to another server, which loads the latest snapshot and replays the op log tail to the current revision. Clients reconnect with their `lastRev` and resend unacknowledged ops; the new owner dedupes by `(clientId, seq)`, transforms them against anything they missed and sends a catch-up. Because ACKs were only sent after durable writes, no acknowledged edit is lost.
+</QA>
+
+<QA q="How do you implement version history and restore?">
+The append-only **op log** is the history. Snapshots every N ops make it cheap to reconstruct any revision: load the nearest snapshot at or before the target and replay forward. The history UI groups ops by author and time window, and named versions are just pointers to revisions. Old fine-grained ops are compacted into snapshots after a retention period. **Restore** creates a new op at the head that turns the current state into the old one, so history is never rewritten and collaborators see it as an ordinary edit.
+</QA>
+
+<QA q="How are remote cursors and comment anchors kept in the right place while text changes?">
+They are positions, so they are **transformed like ops**. When a client applies a remote insert before a cursor, the cursor shifts right by the inserted length; a delete around it collapses it to the delete position. Comment anchors are stored with the revision they were created at and transformed forward through later ops when displayed (or, with a CRDT, stored as stable character IDs that never move). Cursor updates themselves are ephemeral, throttled to a few per second, and never persisted.
+</QA>
+
+<QA q="How does offline editing work, and what are its risks?">
+The client persists the snapshot, `lastRev` and unacknowledged ops locally (IndexedDB). Edits continue against the local copy. On reconnect it sends the buffered ops with their base revision, and the server transforms them against everything committed since. The risk with OT is a **long divergence**: thousands of transforms and merges that are technically convergent but surprising to users. Mitigations are a limited offline window, a notice after large merges, and keeping the offline copy as a named version. CRDTs handle this more gracefully because updates commute and can be merged in any order.
+</QA>
+
+<QA q="How would you support a document with 100 editors and 10,000 viewers?">
+Editors connect to the document owner, which transforms and orders their ops; cap simultaneous editors (about 100) so transform work stays small, and move extra users to view or comment mode. Viewers never send ops, so the owner publishes each committed op once to a **pub/sub fan-out tier**, and relay servers push it to thousands of viewer sockets. Viewers load the snapshot from a cache or CDN rather than from the owner. Presence for viewers is aggregated ("and 9,800 others") instead of showing every cursor.
+</QA>
+
+<QA q="How do you enforce permissions in a real-time session?">
+Check the ACL on `JOIN` and attach the role to the session. Validate every incoming op against the role on the server: viewers cannot send edit ops, commenters can only create comment and suggestion ops. When sharing changes, the metadata service emits an event and the session server re-checks affected sessions, downgrading or disconnecting them within seconds. Never rely on the client UI hiding the edit button; the server is the enforcement point.
+</QA>
+
+<Callout type="key">
+Collaborative editing = **small operations, one ordering authority per document, and an algorithm that guarantees convergence**. In interviews: apply edits optimistically on the client, route each document to one session server with a lease and fencing, transform concurrent ops (OT) or use unique-ID CRDTs, persist an append-only op log with periodic snapshots, build version history and restore on top of the log, keep presence ephemeral and transform cursors like ops, and explain why OT suits a central server while CRDTs suit offline and peer-to-peer.
+</Callout>

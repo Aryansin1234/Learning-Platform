@@ -1,0 +1,346 @@
+export const meta = {
+  title: 'Caching',
+  summary: 'Keep frequently used data in a faster layer so reads are quick and the database is not hammered.',
+  level: 'Core',
+  tags: ['Redis', 'Memcached', 'CDN', 'cache-aside', 'write-through', 'LRU', 'TTL', 'invalidation'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A cache stores copies of frequently accessed data in a faster layer (memory, the browser, a CDN edge) so you don't recompute or refetch it every time. It cuts **latency**, reduces **backend load** and helps the system **scale**. The hard parts are keeping it **fresh** (invalidation) and choosing what to **evict** when it is full.
+</Callout>
+
+## Definition
+
+**Caching** is the technique of storing frequently accessed data in a faster storage layer so future requests for that data are served quicker than going back to the original source (database, API, disk, or an expensive computation).
+
+Its three goals:
+
+- **Reduce latency**: memory reads take microseconds; a database query takes milliseconds.
+- **Reduce backend load**: fewer queries reach the database, so it needs less capacity.
+- **Improve scalability**: the same backend can serve far more users when most reads are cache hits.
+
+<KeyNumbers items={[
+  { value: '~100 ns', label: 'Read from local RAM' },
+  { value: '~0.5 ms', label: 'Redis GET over the network in the same data centre' },
+  { value: '5-50 ms', label: 'Typical database query with disk or joins' },
+  { value: '80%+', label: 'Target cache hit ratio for a healthy read cache' },
+]} />
+
+## Types of caching
+
+### By location
+
+Caches exist at every layer between the user and the database. A request is served by the first layer that has the answer.
+
+```mermaid
+%% A request falls through cache layers until one of them has the data
+flowchart LR
+  U([User]) --> B["Browser cache / service worker"]
+  B -->|miss| CDN["CDN edge"]
+  CDN -->|miss| APP["App server + local in-process cache"]
+  APP -->|miss| R[("Distributed cache: Redis / Memcached")]
+  R -->|miss| DB[("Database")]
+```
+
+- **Client-side**: the browser cache (controlled by `Cache-Control`, `ETag`) and service workers for offline-capable apps. Zero network cost on a hit.
+- **Server-side**: an in-process cache (a hash map, Caffeine, Guava) inside each app server, or a shared cache such as **Redis** or **Memcached**.
+- **CDN edge**: copies of content stored at points of presence close to users (Cloudflare, Akamai, CloudFront).
+
+### By use case
+
+| Type | What is cached | Example |
+| --- | --- | --- |
+| Database caching | Query results, hot rows | Hot product list on an e-commerce home page |
+| Application caching | Computed results | Rendered HTML fragments, ML model predictions |
+| Content caching | Static files and media | Images, JS/CSS bundles, YouTube thumbnails |
+| Distributed caching | Shared data across many app servers | Redis Cluster holding sessions and user profiles |
+
+## Expiration and eviction
+
+A cache is smaller than the data behind it, so it needs rules for **when data goes stale** (expiration) and **what to throw out when full** (eviction).
+
+| Policy | Rule | Good for | Weakness |
+| --- | --- | --- | --- |
+| TTL (time to live) | Entry expires after a fixed time | Data with a known freshness window | Too long = stale, too short = misses |
+| LRU (least recently used) | Evict the item not accessed for longest | General purpose, recency matters | One big scan can flush hot items |
+| LFU (least frequently used) | Evict the item with fewest accesses | Stable popularity (top products) | Old popular items linger |
+| FIFO (first in, first out) | Evict the oldest inserted item | Simple, predictable | Ignores how often items are used |
+| Random | Evict a random item | Very cheap, surprisingly decent | Can evict a hot item by chance |
+
+Redis supports several of these via `maxmemory-policy` (for example `allkeys-lru`, `allkeys-lfu`, `volatile-ttl`, `allkeys-random`). Redis and Memcached use approximate LRU/LFU to save memory.
+
+Try it. The simulator below sends skewed traffic (a few keys are very popular) into a small cache. Compare the hit ratio of **LRU**, **LFU** and **FIFO** and watch which keys get evicted.
+
+<CacheEviction />
+
+## Caching patterns
+
+### Cache-aside (lazy loading)
+
+The application manages the cache itself. It is the most common pattern.
+
+```mermaid
+%% Cache-aside: the app checks the cache, falls back to the DB and fills the cache
+sequenceDiagram
+  autonumber
+  participant A as App
+  participant C as Cache
+  participant D as Database
+  A->>C: GET product:42
+  alt cache hit
+    C-->>A: value
+  else cache miss
+    C-->>A: null
+    A->>D: SELECT * FROM products WHERE id = 42
+    D-->>A: row
+    A->>C: SET product:42 (TTL 10 min)
+  end
+  Note over A,D: On update, write the DB, then DELETE product:42
+```
+
+- Only requested data is cached, so memory is not wasted.
+- A cache failure is not fatal: the app falls back to the database.
+- The first request for each key is always a miss, and data can be stale until TTL or invalidation.
+
+Step through a full cache-aside cycle: a miss that fills the cache, a hit on the next request, and an update that invalidates the key.
+
+<Walkthrough
+  title="Cache-aside: miss, hit, then invalidate on write"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'API server', sub: 'product service', x: 14, y: 50, kind: 'service' },
+    { id: 'cache', label: 'Redis', sub: 'cache', x: 64, y: 20, kind: 'cache' },
+    { id: 'db', label: 'PostgreSQL', sub: 'primary', x: 64, y: 80, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'cache', label: 'GET product:42', detail: 'A request for product 42 arrives. The app always asks the cache first.' },
+    { from: 'cache', to: 'app', label: '(nil) miss', tone: 'warn', detail: 'The key is not in Redis yet, either because nobody asked for it or because it expired or was deleted.' },
+    { from: 'app', to: 'db', label: 'SELECT * FROM products WHERE id=42', detail: 'The app falls back to the database, the source of truth.' },
+    { from: 'db', to: 'app', label: '1 row (price 499)', detail: 'The database returns the row. This is the slow path, often several milliseconds.' },
+    { from: 'app', to: 'cache', label: 'SET product:42 json EX 600', detail: 'The app stores the serialized row with a 10 minute TTL, then answers the user.' },
+    { from: 'app', to: 'cache', label: 'GET product:42', detail: 'The next request for the same product checks the cache again.' },
+    { from: 'cache', to: 'app', label: 'cached JSON (hit)', tone: 'ok', detail: 'Hit. The database is not touched and the read takes well under a millisecond inside the data centre.' },
+    { from: 'app', to: 'db', label: 'UPDATE products SET price=449 ...', detail: 'An admin changes the price. The write always goes to the database first.' },
+    { from: 'app', to: 'cache', label: 'DEL product:42', tone: 'warn', detail: 'After the commit, the app deletes the key instead of updating it. The next read misses and reloads the fresh row, which avoids racing writers leaving an old value behind.' },
+  ]}
+/>
+
+### Write-through and write-back
+
+These patterns put the cache on the **write path**.
+
+```mermaid
+%% Write-through is synchronous; write-back acknowledges early and flushes later
+sequenceDiagram
+  participant A as App
+  participant C as Cache
+  participant D as Database
+  rect rgba(120,120,120,0.08)
+  Note over A,D: Write-through
+  A->>C: write user:7
+  C->>D: write user:7 (same request)
+  D-->>C: ok
+  C-->>A: ok
+  end
+  rect rgba(120,120,120,0.08)
+  Note over A,D: Write-back (write-behind)
+  A->>C: write user:7
+  C-->>A: ok (immediately)
+  C--)D: batched flush later
+  end
+```
+
+- **Write-through**: every write goes to the cache and the database synchronously. Cache is always consistent with the DB, but writes are slower.
+- **Write-back (write-behind)**: write to the cache, acknowledge, and flush to the DB asynchronously. Very fast writes and batching, but **data loss risk** if the cache node dies before flushing.
+
+### All patterns compared
+
+| Pattern | Read path | Write path | Strength | Risk |
+| --- | --- | --- | --- | --- |
+| Cache-aside | App checks cache, loads DB on miss | App writes DB, deletes cache key | Simple, resilient | Stale reads, miss on first access |
+| Read-through | Cache library loads DB on miss itself | Usually combined with write-through | App code stays simple | Cache layer must know the DB |
+| Write-through | Always hits a warm cache | Cache + DB synchronously | Strong freshness | Slower writes, caches cold data |
+| Write-back | Always hits a warm cache | Cache now, DB later | Fastest writes, batching | Data loss on cache failure |
+| Write-around | Cache-aside style | Write DB only, skip cache | Avoids polluting cache with write-once data | Recently written data misses |
+
+## Common failure modes
+
+### Cache stampede (thundering herd)
+
+When a hot key expires, thousands of requests miss at once and all hit the database to rebuild the same value.
+
+```mermaid
+%% Without protection every miss hits the DB; with a lock only one request rebuilds
+flowchart TB
+  K["Hot key expires"] --> M{"Many concurrent misses"}
+  M -->|no protection| DB1[("DB gets 10,000 identical queries")]
+  M -->|"lock / request coalescing"| L["One request rebuilds the value"]
+  L --> DB2[("DB gets 1 query")]
+  L --> W["Others wait briefly or serve the stale value"]
+```
+
+Fixes:
+
+- **Request coalescing / locking**: only one caller rebuilds a key (a mutex or `SET key NX` lock); others wait or get the old value.
+- **Probabilistic early expiration**: each request has a small, growing chance of refreshing the key before it expires, so refreshes spread out.
+- **Jittered TTLs**: add randomness (for example 10 min plus or minus 60 s) so many keys don't expire at the same instant.
+- **Stale-while-revalidate**: serve the old value while one background job refreshes it.
+
+### Hot keys
+
+One key (a celebrity profile, a flash-sale item) gets so much traffic that the single cache node holding it is overloaded. Fixes: a small **local in-process cache** in front of Redis, **replicating** the key under several names (`item:42#1` ... `item:42#8`) and reading a random copy, or read replicas.
+
+### Cache penetration
+
+Requests for keys that **don't exist** (often malicious, like random IDs) always miss and always hit the DB. Fixes: **cache the negative result** (store "not found" with a short TTL) or put a **Bloom filter** of valid keys in front, which answers "definitely not present" without touching the DB.
+
+### Cold start
+
+After a restart or a new deployment, the cache is empty and the DB takes the full load. Fix by **warming** the cache with known hot keys before taking traffic, and by rolling restarts.
+
+## Technologies
+
+| Tool | Layer | Notes |
+| --- | --- | --- |
+| Redis | Distributed in-memory store | Rich data structures, persistence, pub/sub, clustering |
+| Memcached | Distributed in-memory cache | Simple key-value, multi-threaded, no persistence |
+| CDNs (Cloudflare, Akamai, CloudFront) | Edge | Static assets, media, cacheable API responses |
+| Nginx / Varnish | Reverse proxy | HTTP response caching in front of app servers |
+| Browser (`Cache-Control`, `ETag`) | Client | `max-age`, `no-cache`, conditional requests returning `304 Not Modified` |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Much lower read latency for hot data',
+    'Reduces database load and cost',
+    'Absorbs traffic spikes, improving scalability',
+    'Can keep serving reads during short backend outages',
+  ]}
+  cons={[
+    'Stale data: the cache can disagree with the source of truth',
+    'Invalidation is hard to get right across many services',
+    'Cold start: an empty cache sends full load to the database',
+    'More moving parts: another system to run, monitor and size',
+  ]}
+/>
+
+## Best practices
+
+- **Cache read-heavy data**. Data that is read far more often than written gives the best return.
+- **Set TTLs by business need**: a product catalog can live for minutes; a stock price only for seconds.
+- **Use namespaced keys** such as `user:123:profile` or `product:42:v3`, so keys are readable and can be invalidated by group.
+- **Pick an invalidation strategy up front**: TTL only, delete on write, or event-based.
+- **Monitor the hit ratio**. Aim for 80% or more; a low hit ratio means you are paying for a cache that doesn't help.
+- **Plan for redundancy**: replicas or a cluster so one node failure doesn't send all traffic to the DB.
+- Add **jitter** to TTLs and **protect hot keys** from stampedes.
+
+## Real-world examples
+
+<Callout type="example">
+- **Facebook**: one of the largest Memcached deployments in the world, serving billions of reads per second. Their paper 'Scaling Memcache at Facebook' introduced leases to prevent stampedes and stale sets.
+- **Netflix**: **Open Connect** places Netflix's own CDN appliances inside ISP networks, so most video bytes are served from a box close to the viewer.
+- **Amazon**: Redis (ElastiCache) in front of databases, and **DAX**, an in-memory cache built specifically for DynamoDB with microsecond reads.
+- **Twitter / X**: home timelines are precomputed and stored in Redis-based clusters so opening the app is a cache read, not a fan-in query.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Valkey**: after Redis changed its license away from BSD in March 2024, the Linux Foundation launched **Valkey**, an open-source fork. AWS, Google Cloud and others now offer managed Valkey. In 2025 **Redis 8** added AGPLv3 as a licensing option, so Redis is open source again under that license.
+- **Dragonfly**: a multi-threaded, Redis- and Memcached-compatible store that uses all CPU cores on one machine, a common choice when a single Redis thread becomes the bottleneck.
+- **Semantic caching for LLMs**: cache model responses keyed by the **embedding** of the prompt, so similar questions reuse an answer (Redis LangCache, GPTCache, AI gateways).
+- **Prompt caching** by LLM providers (Anthropic, OpenAI, Google Gemini): repeated prompt prefixes are cached on the provider side, cutting cost and latency for long system prompts and documents.
+- **Client-side caching with Redis tracking**: Redis's `CLIENT TRACKING` sends invalidation messages to clients holding local copies, and official clients now support it, giving near-local reads that stay fresh.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'CDN caching', tagline: 'Close to the user', points: ['Caches static files, media, some API responses', 'Lives at edge locations around the world', 'Cuts network distance and origin bandwidth', 'Invalidated by TTL, purge API or versioned URLs'] },
+  { title: 'Database caching', tagline: 'Close to the data', points: ['Caches query results and objects', 'Lives next to app servers (Redis, Memcached)', 'Cuts DB load and query latency', 'Invalidated by TTL, delete on write or events'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **shortcut notebook**. Instead of searching the whole library (database) every time someone asks a common question, you write the answer in a small notebook on your desk (cache). It is fast, but it only has room for so many pages (eviction), and if the library's book is updated, your notebook can be wrong until you fix it (invalidation).
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between cache-aside and write-through?">
+- **Cache-aside**: the application loads data into the cache only when it is requested and missing. On writes, the app updates the DB and deletes (or updates) the cache key. Simple and resilient, but the first read is a miss and data can be stale.
+- **Write-through**: every write goes to the cache and the database at the same time. The cache is always up to date, at the cost of slower writes and caching data that may never be read.
+
+Many systems combine them: cache-aside for reads, delete-on-write for freshness.
+</QA>
+
+<QA q="How do you handle cache invalidation?">
+- **TTL**: entries expire automatically after a set time.
+- **Write-through / write-back**: the cache is updated as part of every write.
+- **Event-based**: the DB or service publishes a change event (CDC, Kafka, Redis pub/sub) and consumers delete the affected keys.
+- **Versioned keys**: change the key when the data changes, for example `user:v2:123`, so old entries are simply never read again.
+
+Prefer **delete** over **update** on write; it avoids races where an older value overwrites a newer one.
+</QA>
+
+<QA q="What eviction policies do you know?">
+- **LRU**: remove the least recently used item.
+- **LFU**: remove the least frequently used item.
+- **FIFO**: remove the oldest inserted item.
+- **Random**: remove any item at random.
+- **TTL-based**: remove items once they expire.
+
+LRU is the usual default. LFU is better when popularity is stable and you don't want a one-off scan to flush hot items.
+</QA>
+
+<QA q="Redis vs Memcached: which would you pick?">
+| Feature | Redis | Memcached |
+| --- | --- | --- |
+| Data structures | Strings, hashes, lists, sets, sorted sets, streams | Strings only |
+| Persistence | Yes (RDB snapshots, AOF log) | No |
+| Pub/Sub | Yes | No |
+| Scalability | Redis Cluster, replication | Client-side sharding, multi-threaded |
+| Best use case | Complex caching, leaderboards, queues, sessions | Simple, high-throughput key-value cache |
+
+Pick **Redis** by default for its features. Pick **Memcached** for a very simple, large, multi-threaded object cache where persistence doesn't matter.
+</QA>
+
+<QA q="How do you handle stale data in a cache?">
+- **Short TTLs** for data that changes often.
+- **Write-through** so the cache is updated on every write.
+- **Event-driven invalidation**: delete keys when a change event arrives.
+- **Stale-while-revalidate**: serve the slightly old value while refreshing it in the background.
+- **Versioned keys** so a new version is a new key.
+
+The right mix depends on how stale the business can tolerate: seconds for prices, minutes for a catalog.
+</QA>
+
+<QA q="What is the difference between CDN caching and database caching?">
+**CDN caching** stores static content (images, videos, JS/CSS, sometimes API responses) at edge servers near users, cutting network latency and origin bandwidth. **Database caching** stores query results or objects in memory (Redis, Memcached) next to the app servers, cutting DB load and query time. A typical system uses both: CDN for assets, Redis for data.
+</QA>
+
+<QA q="When should you NOT use a cache?">
+- **Frequently changing data**: it would be invalidated before anyone reads it.
+- **Strong consistency required**: banking balances, inventory decrements where stale reads cause real harm.
+- **Low-latency critical paths** where an extra hop and the miss penalty hurt more than they help.
+- **Small datasets** that the DB already serves from its own memory.
+- **Write-heavy workloads** with few repeated reads.
+</QA>
+
+<QA q="What is a cache stampede and how do you prevent it?">
+A stampede (thundering herd) happens when a popular key expires and many requests miss at the same time, all hitting the database to rebuild the same value. Prevent it with:
+
+- **Request coalescing or a lock** so only one request rebuilds the key.
+- **Probabilistic early expiration** so the key is refreshed before it expires.
+- **Jittered TTLs** so keys don't expire together.
+- **Stale-while-revalidate** so readers get the old value during the rebuild.
+
+Related problems: **hot keys** (fix with local caching or key replication) and **cache penetration** for missing keys (fix with negative caching or a Bloom filter).
+</QA>
+
+<Callout type="key">
+Cache = **fast copy of hot data**. In interviews, say where the cache sits, which pattern you use (usually cache-aside), how you invalidate (TTL plus delete on write), the eviction policy, and how you handle stampedes, hot keys and cold starts.
+</Callout>

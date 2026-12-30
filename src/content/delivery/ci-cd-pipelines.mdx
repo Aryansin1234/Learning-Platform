@@ -1,0 +1,438 @@
+export const meta = {
+  title: 'CI/CD Pipelines',
+  summary: 'How a commit becomes a running release: pipeline stages, immutable artifacts, build once deploy many, caching and parallelism, environment promotion, secrets in CI, DORA metrics, monorepos and flaky tests.',
+  level: 'Core',
+  tags: ['CI/CD', 'continuous integration', 'continuous delivery', 'GitHub Actions', 'artifacts', 'build cache', 'DORA metrics', 'monorepo', 'flaky tests', 'OIDC'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A **CI/CD pipeline** is an automated assembly line from commit to production. **CI** proves every change builds and passes tests within minutes; **CD** turns the result into one **immutable, signed artifact** and promotes that same artifact through environments with automated checks and, where needed, approvals. Good pipelines are **fast** (caching, parallelism, the right test mix), **trustworthy** (no flaky tests, reproducible builds) and **safe** (short-lived credentials, least privilege, gated promotion). Measure them with the **DORA** metrics.
+</Callout>
+
+## Definition
+
+- **Continuous Integration (CI)**: developers merge small changes into a shared main branch often (at least daily), and every change is automatically built and tested. The goal is that main is always in a working state.
+- **Continuous Delivery**: every change that passes CI yields a **releasable artifact**, and deploying it to production is a routine, low-risk, automated action that a human may trigger.
+- **Continuous Deployment**: the same, minus the human trigger: every green change goes to production automatically.
+- **Pipeline**: the ordered set of stages, jobs and gates that carries a change from commit to production. **Pipeline as code** means this definition lives in the repo next to the application.
+- **Artifact**: the output of the build that gets deployed, such as a container image, a JAR, a binary or a static bundle, identified by an immutable digest.
+
+The strategies that decide **how** the new version replaces the old one (rolling, blue-green, canary) are covered in [Deployment Strategies](#/architecture-ops/deployment-strategies). This page is about the pipeline that feeds them.
+
+## Why it matters
+
+- **Small batches are safer**: a deploy containing one change is easy to reason about and easy to revert. A deploy containing three weeks of changes is a mystery.
+- **Fast feedback**: a developer who learns about a broken test in 8 minutes fixes it while the context is fresh. After 2 hours they have moved on.
+- **Repeatability**: humans running deploy scripts by hand make mistakes. A pipeline does the same thing every time and leaves an audit trail.
+- **Security and compliance**: the pipeline is the natural place to enforce scanning, signing, provenance and separation of duties (see [Supply Chain Security](#/security/supply-chain-security)).
+- **Interview signal**: system design answers that end with "and then we deploy it" lose points. Saying how changes reach production safely, and how you roll back, shows operational maturity.
+
+## How it works
+
+### The stages
+
+```mermaid
+%% One commit flows through CI, produces one artifact, and CD promotes it
+flowchart LR
+  subgraph CI["CI · per commit or PR"]
+    C([Commit]) --> L["Lint and typecheck"]
+    L --> B["Build"]
+    B --> UT["Unit tests"]
+    B --> SC["Scan · SAST, deps, secrets"]
+    UT --> IT["Integration tests"]
+  end
+  subgraph PKG["Package"]
+    IT --> IMG[("Image by digest + SBOM + signature")]
+    SC --> IMG
+  end
+  subgraph CD["CD · promotion"]
+    IMG --> DEV["Dev"]
+    DEV --> STG["Staging · E2E, smoke"]
+    STG --> GATE{"Approval or auto"}
+    GATE --> PROD["Prod · canary then full"]
+  end
+```
+
+| Stage | What it does | Typical tools | Fails the build when |
+| --- | --- | --- | --- |
+| Lint and typecheck | Static style and type correctness | ESLint, ruff, golangci-lint, tsc | Any error |
+| Build | Compile, bundle, resolve dependencies from a lockfile | Gradle, Maven, Go, Bazel, esbuild | Compilation fails |
+| Unit tests | Fast, isolated logic tests | JUnit, pytest, Jest, go test | Any failure, coverage drop if enforced |
+| Static and dependency scan | Known vulnerable packages, insecure code patterns, committed secrets | CodeQL, Semgrep, Trivy, Grype, gitleaks | Findings above an agreed severity |
+| Integration tests | Real database, broker or neighbour via containers | Testcontainers, docker compose | Any failure |
+| Package | Build the image, generate SBOM, sign, push by digest | Docker BuildKit, ko, Jib, Syft, Cosign | Push or signing fails |
+| Deploy to environment | Apply manifests or update GitOps repo | Helm, Kustomize, Argo CD, Terraform | Rollout does not become healthy |
+| Verify | Smoke tests, synthetic checks, metric analysis | k6, Playwright, Argo Rollouts analysis | Error rate or latency over threshold |
+
+### Artifacts and immutability
+
+An artifact must be **immutable** and **addressable by content**. For containers this means deploying by **digest** (`image@sha256:...`), not by a mutable tag like `latest` or even `v1.4.2`, because tags can be moved to point at different bytes.
+
+- The same digest that passed tests is the one that runs in production, so "it worked in staging" actually means something.
+- Rollback is trivial: point back at the previous digest, which is still in the registry.
+- Attach metadata to the artifact: the git SHA, build time, an **SBOM** and a **provenance attestation** (who built it, from what source, with which workflow). SLSA defines levels for this provenance.
+- Make builds **reproducible** where you can: pinned base images by digest, lockfiles, no network fetches of floating versions during the build.
+
+### Build once, deploy many
+
+Build the artifact **once**, at the start of the pipeline, and promote it. Never rebuild for each environment.
+
+- Rebuilding per environment can pull different dependency versions, a different base image, or different compiler output. You end up testing one thing and shipping another.
+- Environment differences go in **configuration**, injected at deploy time: environment variables, config maps, a config service, secrets from a secrets manager.
+- Corollary: no environment names baked into the code (`if env == "prod"`) except via configuration, and no secrets in the image.
+
+### Caching and parallelism
+
+Pipeline speed is mostly about **not redoing work** and **not waiting in line**.
+
+- **Dependency caches**: cache `~/.m2`, `~/.gradle`, `node_modules` store, Go module cache, keyed by a hash of the lockfile.
+- **Docker layer caching**: order the Dockerfile so rarely changing layers (base image, dependency install) come first and source code last. BuildKit can export and import cache to a registry or the CI cache.
+- **Remote build caches**: Bazel, Gradle, Nx and Turborepo can share task outputs across machines keyed by input hashes, so a test that already ran on identical inputs is skipped.
+- **Parallel jobs**: lint, unit tests and scans do not depend on each other; run them at the same time.
+- **Test sharding**: split a large suite across N runners by historical timing so each shard takes about the same time.
+- **Fail fast**: put the cheapest, most likely to fail checks first.
+
+### The test pyramid in CI
+
+```mermaid
+%% Many fast tests at the bottom, few slow ones at the top
+flowchart TB
+  E2E["E2E and UI · few, slow, run on staging"]
+  CT["Contract and integration · some, minutes"]
+  U["Unit · many, milliseconds, every commit"]
+  E2E --- CT
+  CT --- U
+```
+
+- **Unit tests** run on every commit and PR. Thousands of them should finish in a few minutes.
+- **Integration and contract tests** run on every PR against real dependencies in containers. Consumer-driven **contract tests** (for example Pact) catch API breakage between services without a full environment.
+- **End-to-end tests** are slow and brittle. Keep a small set of critical journeys (sign up, checkout) and run them after deploying to staging, or nightly.
+- **Post-deploy checks** in production (smoke and synthetic tests) are the top of the pyramid and the only ones that test the real thing.
+
+### Environments and promotion
+
+A common shape is **dev, staging, production**, sometimes with a pre-production or a per-PR **preview environment**.
+
+- **Promotion** moves the same artifact to the next environment once the current one passes its checks. Promotion is a pipeline event (a job, or a commit to a GitOps repo, see [GitOps](#/delivery/gitops)).
+- **Staging parity**: staging should run the same manifests, same infrastructure modules and similar data shapes as production. Differences are where surprises come from.
+- **Ephemeral preview environments** per PR give reviewers a running version and let E2E tests run in isolation. They need automatic teardown or they become a cost leak.
+- **Production is several environments**: regions and cells are usually promoted one at a time, smallest first. That is the bridge to [Progressive Delivery](#/delivery/progressive-delivery).
+
+### Approvals and gates
+
+- **Automated gates**: tests, scan results, policy checks (for example, "image must be signed and from our registry"), metric analysis after a canary.
+- **Manual approvals**: required by some compliance regimes or for high-risk services. Keep them few, make them a single click with context (diff, test results, change ticket), and record who approved.
+- **Change windows and freezes**: deploy freezes around peak events are common. Encode them in the pipeline instead of relying on memory.
+- **Separation of duties**: the author of a change should not be the only approver for production. Branch protection with required reviews plus protected environments achieve this.
+
+### Secrets in CI
+
+CI runners are high-value targets: they have access to source code, registries and production credentials.
+
+- **Prefer short-lived credentials via OIDC federation**. GitHub Actions, GitLab CI and others can issue a signed identity token per job; the cloud provider (AWS, GCP, Azure) trusts that token for a role scoped to a repo, branch or environment. No long-lived cloud keys stored in CI.
+- **Scope secrets to environments**: production credentials are only available to jobs targeting the protected production environment, after approval.
+- **Never expose secrets to untrusted code**: workflows triggered by PRs from forks must not get secrets. Be careful with triggers that run in the context of the base repository.
+- **Pin third-party actions** to a full commit SHA, not a tag. A compromised action tag can exfiltrate every secret the job can see.
+- **Mask and avoid printing** secrets, and scan logs. Use least-privilege tokens (for example `permissions: contents: read` by default in GitHub Actions).
+- Pull runtime secrets from a manager at deploy or run time rather than baking them in (see [Secrets Management](#/security/secrets-management)).
+
+### Pipeline as code: GitHub Actions
+
+A realistic workflow: parallel checks, one image build pushed by digest, signed with keyless Cosign via OIDC, then promotion through environments.
+
+```yaml
+name: ci-cd
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - run: npm run lint && npm run typecheck
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - run: npx jest --shard=${{ matrix.shard }}/4
+
+  build:
+    needs: [lint, test]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write   # OIDC token for keyless signing and cloud auth
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: push
+        uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: ghcr.io/acme/orders:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@v3
+      - run: cosign sign --yes ghcr.io/acme/orders@${{ steps.push.outputs.digest }}
+
+  deploy-staging:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - run: ./deploy.sh staging ghcr.io/acme/orders@${{ needs.build.outputs.digest }}
+      - run: ./smoke.sh https://staging.acme.internal
+
+  deploy-prod:
+    needs: [build, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production   # protected: required reviewers, branch rule
+    steps:
+      - run: ./deploy.sh production ghcr.io/acme/orders@${{ needs.build.outputs.digest }}
+```
+
+Points worth noticing: `concurrency` cancels superseded runs on the same branch, the test matrix shards the suite, only the `build` job gets write and `id-token` permissions, and both deploys use the **same digest**. In real repos, pin actions to commit SHAs rather than version tags.
+
+### A commit's journey
+
+<Walkthrough
+  title="From merge to production with one artifact"
+  height={380}
+  nodes={[
+    { id: 'dev', label: 'Developer', sub: 'merges PR', x: 8, y: 18, kind: 'user' },
+    { id: 'ci', label: 'CI runner', sub: 'lint, test, build', x: 36, y: 18, kind: 'worker' },
+    { id: 'reg', label: 'Registry', sub: 'image + SBOM + sig', x: 68, y: 18, kind: 'db' },
+    { id: 'cloud', label: 'Cloud IAM', sub: 'trusts OIDC', x: 92, y: 18, kind: 'external' },
+    { id: 'stg', label: 'Staging', sub: 'cluster', x: 36, y: 80, kind: 'service' },
+    { id: 'prod', label: 'Production', sub: 'canary then full', x: 72, y: 80, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'dev', to: 'ci', label: 'push to main, sha 9f2c1e', detail: 'Branch protection already required a green PR run and a review. The merge triggers the main-branch pipeline.' },
+    { from: 'ci', to: 'ci', label: 'lint, 4 test shards, scan in parallel', detail: 'Dependency and layer caches keyed by lockfile hash make this take minutes. Any failure stops the pipeline here.' },
+    { from: 'ci', to: 'cloud', label: 'exchange OIDC token for role', detail: 'The job presents a signed token naming the repo and branch. IAM issues credentials valid for about an hour. No stored keys.' },
+    { from: 'ci', to: 'reg', label: 'push orders@sha256:ab12...', tone: 'ok', detail: 'One image is built, pushed by digest, signed and given an SBOM and provenance. This digest is the only thing that will ever be deployed for this commit.' },
+    { from: 'reg', to: 'stg', label: 'deploy digest to staging', detail: 'Staging gets environment-specific config at deploy time. Smoke and E2E tests run against it.' },
+    { from: 'stg', to: 'stg', label: 'E2E checkout test fails', tone: 'bad', detail: 'A flaky test? The pipeline retries once and records the result. It fails again, so this is a real failure and promotion is blocked.' },
+    { from: 'dev', to: 'ci', label: 'fix merged, new digest cd34...', detail: 'The fix produces a brand new artifact. The failed one is never promoted, and nothing is patched in place.' },
+    { from: 'reg', to: 'prod', label: 'approved: canary 5% then 100%', tone: 'ok', detail: 'After staging passes and an approver signs off, the same digest goes to production through a canary with automated metric analysis.' },
+  ]}
+/>
+
+## DORA metrics
+
+The DORA research programme (DevOps Research and Assessment, now part of Google Cloud) identified a small set of metrics that correlate with software delivery performance:
+
+| Metric | Measures | How to compute |
+| --- | --- | --- |
+| Deployment frequency | Throughput | Production deploys per day or week |
+| Lead time for changes | Throughput | Time from commit to running in production |
+| Change failure rate | Stability | Share of deploys that cause a failure needing remediation |
+| Time to restore service | Stability | Time from failure to recovery (often called MTTR) |
+
+Later reports added **reliability** as a fifth dimension and discussed **rework rate**. The key finding is that throughput and stability are **not a trade-off**: top performers deploy more often **and** fail less, because small changes are easier to verify and revert.
+
+<KeyNumbers items={[
+  { value: '~10 min', label: 'common target for PR CI feedback' },
+  { value: 'less than 1 day', label: 'lead time reported for elite performers in DORA' },
+  { value: '4', label: 'core DORA metrics' },
+  { value: '1 build', label: 'artifacts per commit, promoted everywhere' },
+  { value: '1-2%', label: 'flaky test rate that already erodes trust' },
+  { value: '~1 hour', label: 'typical lifetime of an OIDC-issued CI credential' },
+]} />
+
+## Monorepo CI
+
+```mermaid
+%% Affected-only CI: a change to a shared library rebuilds only its dependents
+flowchart LR
+  CH(["Change in libs/money"]) --> G["Dependency graph"]
+  G --> M["libs/money · test"]
+  M --> O["services/orders · build and test"]
+  M --> P["services/payments · build and test"]
+  G -.->|"not affected, cache hit"| S["services/search"]
+  O --> MQ{{"Merge queue"}}
+  P --> MQ
+  MQ --> MAIN[("main stays green")]
+```
+
+A monorepo puts many services and libraries in one repository. Running every test on every commit stops scaling quickly.
+
+- **Affected-only builds**: compute the dependency graph and only build and test what changed plus its dependents. Bazel, Nx, Turborepo, Pants and Gradle all do this.
+- **Path filters** are the cheap version (`paths: ['services/orders/**']` in GitHub Actions), but they miss transitive dependencies on shared libraries.
+- **Remote caching and remote execution** turn a cold build of the whole repo into mostly cache hits.
+- **Merge queues** (GitHub merge queue, GitLab merge trains, Bors-style tools) test each change on top of the changes ahead of it before merging, so main does not break from two individually green PRs that conflict semantically.
+- **Ownership**: CODEOWNERS files route reviews, and per-directory pipelines let teams own their deploy stages.
+
+## Flaky tests
+
+A flaky test passes and fails on the same code. It is the main reason engineers stop trusting CI.
+
+- **Common causes**: timing and sleeps, test order dependence and shared state, real network calls, time zones and clocks, unseeded randomness, resource limits on shared runners.
+- **Detect**: track pass and fail per test across runs; a test that fails then passes on retry with no code change is flaky. Many CI systems and test analytics tools report this.
+- **Quarantine**: move known flaky tests out of the blocking path into a non-blocking job, with an owner and a ticket. Do not delete them silently.
+- **Retries**: a single automatic retry hides symptoms; use it as a stopgap and record every retry as a signal.
+- **Fix the root cause**: replace sleeps with waiting on conditions, use fake clocks, isolate data per test, run tests in random order locally to expose order dependence.
+
+## Variants and pipeline topologies
+
+- **Push-based CD**: the pipeline itself runs `kubectl apply`, `helm upgrade` or a cloud deploy command. Simple, but the CI system needs production credentials.
+- **Pull-based CD (GitOps)**: the pipeline only updates a Git repository; an agent inside the cluster pulls and applies. Production credentials stay in the cluster. See [GitOps](#/delivery/gitops).
+- **Trunk-based development**: short-lived branches, merge to main daily, unfinished work behind [Feature Flags](#/architecture-ops/feature-flags). Pairs naturally with continuous deployment.
+- **Release branches**: cut a branch per release, cherry-pick fixes. Common for mobile apps and on-premise software with slower cadences (see [Release Engineering](#/delivery/release-engineering)).
+
+## Real-world examples
+
+<Callout type="example">
+- **Etsy** was an early, widely cited example of continuous deployment, deploying many times a day with its Deployinator tool and feature flags.
+- **Google** runs a very large monorepo with Bazel-style build tooling (Blaze internally) and presubmit testing of affected targets.
+- **Amazon** has described pipelines that promote changes through stages and waves of regions automatically, with automated rollback on alarm.
+- **GitHub Actions**, **GitLab CI**, **Jenkins**, **CircleCI**, **Buildkite** and **Tekton** are common CI engines; **Argo CD**, **Flux**, **Spinnaker** and cloud-native deploy services handle CD.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Small, frequent, reversible changes lower risk per deploy',
+    'Fast feedback keeps main green and developers productive',
+    'Immutable artifacts make staging results meaningful and rollback trivial',
+    'Audit trail and policy enforcement in one place',
+    'DORA metrics give an objective view of delivery health',
+  ]}
+  cons={[
+    'Pipelines are software: they need owners, maintenance and upgrades',
+    'Slow or flaky pipelines destroy trust and encourage bypassing',
+    'CI runners are a supply-chain attack target with powerful credentials',
+    'Full environments for testing cost money and drift from production',
+    'Continuous deployment requires strong tests, observability and rollback first',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use CI everywhere**, including infrastructure code, data pipelines and ML training code.
+- **Use continuous delivery** for almost every service. The question is only whether the final step is automatic.
+- **Use continuous deployment** when tests, monitoring and rollback are mature and changes are small. Many web services deploy to production on every merge.
+- **Be more cautious** with mobile apps (store review, no instant rollback, see [Mobile Client Releases](#/delivery/mobile-client-releases)), firmware, regulated systems and one-way changes like destructive database migrations.
+
+## Best practices
+
+- Keep PR feedback under about 10 minutes; make the slowest 5% of tests visible and fix them.
+- Build once, deploy by digest, inject configuration per environment.
+- Default `permissions` to read-only, use OIDC for cloud access, pin third-party actions to SHAs.
+- Run the same deploy mechanism for every environment, so staging exercises the production path.
+- Verify after deploy with smoke tests and metrics, and automate rollback on failure.
+- Treat the pipeline definition as production code: review it, test changes on a branch, keep it DRY with reusable workflows.
+- Track DORA metrics per team and use them to find bottlenecks, not to rank people.
+
+## Common pitfalls
+
+- **Rebuilding per environment**, so production runs bytes no test has seen.
+- **Deploying `latest`**, making it impossible to know what is running or to roll back precisely.
+- **A giant E2E suite** as the main safety net: slow, flaky, and still misses production-only failures.
+- **Long-lived cloud keys** stored as CI secrets, available to every job and every branch.
+- **Ignoring flaky tests** until everyone clicks re-run by reflex.
+- **Deploy and migrate in one step** with an incompatible schema change (see [Zero-downtime Database Migrations](#/delivery/zero-downtime-db-migrations)).
+- **No concurrency control**, so two deploys of the same service race.
+
+## What's new
+
+<Callout type="trend">
+- **OIDC federation from CI to clouds** has become the standard way to avoid stored cloud credentials.
+- **Supply-chain attestations**: SLSA provenance, SBOMs and keyless signing with Sigstore are increasingly built into CI templates and registries, and admission policies in clusters verify them before running images.
+- **Merge queues** are now a built-in feature of major Git hosts, making "main is always green" achievable for busy repos.
+- **Test impact analysis** and remote caching are moving from big-tech-only to mainstream tools.
+- **AI in pipelines**: teams experiment with AI-assisted code review, failure triage and flaky test diagnosis inside CI. Treat outputs as suggestions, not gates.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Continuous Integration', tagline: 'Is main healthy?', points: ['Every merge built and tested', 'Feedback in minutes', 'Output: a verified commit', 'Fails the PR, not production'] },
+  { title: 'Continuous Delivery', tagline: 'Can we release any time?', points: ['Every green commit yields an artifact', 'Promotion automated through envs', 'Prod deploy is a button press', 'Human decides when'] },
+  { title: 'Continuous Deployment', tagline: 'Every green change ships', points: ['No manual gate to prod', 'Needs strong tests and observability', 'Relies on canary and auto rollback', 'Highest deploy frequency'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A CI/CD pipeline is a **car factory line with quality stations**. Each car is assembled once, stamped with a VIN (the digest) and inspected at every station. Cars that pass are shipped to the regional dealer, then the national one, without ever being rebuilt. If a car fails inspection, you do not hammer the dent out on the lot; you build a new one. A flaky inspection station that rejects good cars at random soon gets ignored, and then a bad car slips through.
+</Callout>
+
+## Interview questions
+
+<QA q="Why build once and deploy the same artifact everywhere?">
+Because the purpose of testing in earlier environments is to gain confidence in **the thing you will run in production**. Rebuilding per environment can produce different bytes: a dependency range resolves to a newer version, a base image tag moved, a build flag differs. Then staging results say little about production. With one artifact addressed by **digest**, the only variable between environments is configuration, which is injected at deploy time and versioned separately. It also makes rollback precise: redeploy the previous digest.
+</QA>
+
+<QA q="Your CI takes 45 minutes. How do you make it faster?">
+- **Measure first**: break down time per job and per test; usually a few tests and steps dominate.
+- **Cache**: dependency caches keyed by lockfile, Docker layer cache, remote build cache for Bazel, Gradle, Nx or Turborepo.
+- **Parallelise**: independent jobs concurrently, shard the test suite by historical timing.
+- **Run less**: affected-only builds in a monorepo, test impact analysis, move broad E2E suites to post-merge or nightly.
+- **Fix the pyramid**: replace slow E2E checks with unit and contract tests where possible.
+- **Hardware**: larger or warm runners, local caches on self-hosted runners.
+- **Fail fast**: cheapest checks first, cancel superseded runs.
+</QA>
+
+<QA q="How should a pipeline handle secrets for deploying to the cloud?">
+Avoid long-lived keys. Use **OIDC federation**: the CI job requests a signed identity token whose claims name the repository, branch and environment, and the cloud IAM trusts tokens matching those claims for a narrowly scoped role. Credentials live about an hour. Scope production roles to the protected production environment so only approved jobs on main get them. Default job permissions to read-only. Never pass secrets to workflows running untrusted fork code. Pin third-party actions to commit SHAs. Better still, use **pull-based GitOps** so CI never needs production cluster credentials at all.
+</QA>
+
+<QA q="What are the DORA metrics and how would you use them?">
+Deployment frequency and lead time for changes measure **throughput**; change failure rate and time to restore measure **stability**. Compute them from pipeline and incident data automatically, not from surveys. Use them per team to find bottlenecks: a long lead time with fast CI points at review queues or manual approvals; a high change failure rate points at weak tests or large batches. DORA's research shows high performers do well on both throughput and stability, so improving one does not require sacrificing the other. Do not turn them into individual targets, or they will be gamed.
+</QA>
+
+<QA q="How do you deal with flaky tests?">
+Detect them by tracking per-test outcomes across runs and flagging tests that pass on retry without code changes. **Quarantine** them into a non-blocking job with an owner and a deadline, so they stop blocking merges but are not forgotten. Allow at most one automatic retry, and record retries as a metric. Then fix root causes: replace sleeps with condition waits, use fake clocks, isolate test data, avoid real network calls, seed randomness, and run tests in random order. Treat a rising flaky rate as an incident for developer productivity.
+</QA>
+
+<QA q="How would you design CI for a large monorepo?">
+Model the repo as a **dependency graph** (Bazel, Nx, Pants, Gradle) and build and test only targets affected by the change plus their dependents. Back it with a **remote cache** so identical inputs never rebuild, and optionally remote execution for parallelism. Use a **merge queue** so each change is tested on top of the ones ahead of it. Give teams ownership through CODEOWNERS and per-service deploy pipelines triggered by affected targets. Keep a periodic full build to catch gaps in the graph. Watch for hidden dependencies (shared config files, generated code) that path filters miss.
+</QA>
+
+<QA q="Where do approvals belong in a pipeline, and how do you keep them from slowing everyone down?">
+Put automated gates everywhere and manual approvals only where they add real value: production for high-risk or regulated services, or schema changes that cannot be reversed. Make an approval a single, informed click: show the diff since the last deploy, test and scan results, and linked tickets. Use protected environments so approvals are enforced and recorded. Prefer **policy as code** (signed image, passing checks, no critical CVEs) over human judgement for routine checks, and reserve humans for judgement calls. Measure approval wait time as part of lead time.
+</QA>
+
+<QA q="Push-based deploys from CI versus pull-based GitOps: which do you prefer?">
+Push is simpler and gives a single place to see the whole flow, but CI needs credentials to every cluster, and nothing corrects drift after the deploy. Pull-based GitOps keeps credentials inside the cluster, continuously reconciles the desired state from Git, gives an audit trail through commits, and makes rollback a revert. It adds a second system and a slight delay. For Kubernetes at scale, most teams prefer CI for build and test and GitOps for deploy. For simple serverless or single-environment apps, push is often fine.
+</QA>
+
+<QA q="How do you make a pipeline safe against a compromised dependency or action?">
+Pin dependencies with lockfiles and verify checksums, pin CI actions and base images to digests, restrict default token permissions, isolate untrusted PR workflows from secrets, and run builds in ephemeral runners. Generate **SBOMs** and **provenance**, sign artifacts, and verify signatures with an admission policy before anything runs. Scan dependencies and images continuously, not just at build time. These map to SLSA and the controls described in [Supply Chain Security](#/security/supply-chain-security).
+</QA>
+
+<Callout type="key">
+A strong pipeline builds **one immutable artifact** per commit, verifies it with a **fast, trustworthy** test mix, and **promotes the same digest** through environments with automated gates and minimal manual approvals. Keep credentials **short-lived** via OIDC, keep tests **non-flaky**, scale monorepos with **affected-only builds and remote caching**, and judge the whole system by the **DORA** metrics.
+</Callout>

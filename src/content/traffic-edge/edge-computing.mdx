@@ -1,0 +1,249 @@
+export const meta = {
+  title: 'Edge Computing',
+  summary: 'Running code in CDN locations close to users: what belongs at the edge, the platforms, edge data stores and the limits.',
+  level: 'Intermediate',
+  tags: ['edge', 'Cloudflare Workers', 'Lambda@Edge', 'CloudFront Functions', 'Fastly Compute', 'V8 isolates', 'Workers KV', 'Durable Objects'],
+  order: 9,
+};
+
+<Callout type="tldr">
+Edge computing runs your code in the same points of presence that serve CDN traffic, a few milliseconds from users, instead of in one or two cloud regions. It is ideal for **fast, stateless decisions on each request**: auth checks, redirects, A/B bucketing, personalisation, image transforms. It is weak at anything needing **strongly consistent data** that lives in one region, because the code is near the user but the data is not.
+</Callout>
+
+## Definition
+
+**Edge computing** means executing application logic at the network edge: in CDN PoPs (hundreds of cities), telecom sites, or on the device itself, rather than only in centralised data centres.
+
+In web system design it usually means **edge functions**: small programs deployed globally that intercept HTTP requests and responses at the CDN layer. You deploy once; the platform runs the code in every location.
+
+```mermaid
+%% Three places code can run, trading latency for data access and power
+flowchart LR
+  D["Device · browser, phone, IoT · 0 ms, private data, limited power"] --> E["Edge PoP · 5-30 ms · stateless logic, cached data"]
+  E --> R["Cloud region · 50-200 ms · databases, heavy compute, source of truth"]
+```
+
+| Where | Latency to user | Good at | Poor at |
+| --- | --- | --- | --- |
+| Device | None | Offline use, privacy, instant UI, on-device AI models | Trust (users control it), heavy compute, shared state |
+| Edge PoP | Single-digit to tens of ms | Per-request logic, caching, security filters, routing | Strongly consistent writes, long-running jobs, large memory |
+| Region | Tens to hundreds of ms | Databases, transactions, batch and heavy compute | Global latency |
+
+## Why it matters
+
+- **Latency**: a round trip to a far region can cost 100-200 ms; the nearest PoP is often under 20 ms. Work that can finish at the edge saves the full trip.
+- **Origin offload**: bad requests (no token, bot, over quota) are rejected before they cost origin capacity.
+- **Personalised caching**: the edge can serve cached content and still vary it per user, country or experiment.
+- **Global by default**: no multi-region deployment to manage for the logic that runs there.
+
+## Platforms
+
+| Platform | Runtime | Where it runs | Notes |
+| --- | --- | --- | --- |
+| Cloudflare Workers | V8 isolates (JS, TS, Wasm, Python) | Every Cloudflare PoP | KV, D1, Durable Objects, R2, Queues, Workers AI |
+| CloudFront Functions | Lightweight JavaScript runtime | Every CloudFront edge location | Viewer request and response only, sub-millisecond budget, KeyValueStore for lookups |
+| Lambda@Edge | Node.js, Python (Lambda) | CloudFront regional edge caches | Viewer and origin triggers, network access, seconds of runtime, slower cold starts |
+| Fastly Compute | WebAssembly (Rust, JS, Go) | Fastly PoPs | Wasm sandbox per request, fast start, KV and config stores |
+| Deno Deploy | V8 isolates (JS, TS) | Deno's global regions | Web-standard APIs, Deno KV |
+| Vercel / Netlify edge functions | V8 isolates | Provider edge networks | Middleware for frameworks like Next.js |
+| Akamai EdgeWorkers | JavaScript | Akamai edge | Integrated with Akamai CDN rules |
+
+### V8 isolates vs containers
+
+Most edge platforms do not start a container or micro-VM per tenant. They run many customers' code inside **one process**, each in its own **V8 isolate**: a separate heap and execution context, the same sandbox that isolates browser tabs.
+
+<Compare items={[
+  { title: 'V8 isolates', tagline: 'Workers, Deno Deploy, Vercel Edge', points: ['Start in about a millisecond or less, so cold starts are negligible', 'Thousands of tenants per machine, memory measured in MB', 'Web-standard APIs (fetch, Request, Response, WebCrypto) rather than full Node.js', 'Limits on CPU time per request, memory and bundle size', 'No arbitrary native binaries'] },
+  { title: 'Containers and micro-VMs', tagline: 'Lambda, Lambda@Edge, Cloud Run', points: ['Cold starts of hundreds of ms or more', 'Full OS and language runtime, native libraries', 'More memory and longer execution allowed', 'Higher cost per idle tenant, so fewer locations', 'Easier to run existing code unchanged'] },
+]} />
+
+Fastly takes a third approach: each request gets a fresh **WebAssembly** instance, which starts in microseconds and is discarded after the request.
+
+## Data at the edge
+
+Code at 300 locations is easy; data at 300 locations is the hard part.
+
+| Store | Model | Consistency | Use for |
+| --- | --- | --- | --- |
+| Workers KV | Key-value, cached in PoPs | Eventually consistent; writes can take up to about a minute to appear everywhere | Config, feature flags, session lookups, cached API responses |
+| D1 | SQLite database | Single primary, with read replication | Relational data for small to medium apps |
+| Durable Objects | One object instance per ID, in one location, with its own storage | Strongly consistent, single-threaded per object | Counters, rate limits, chat rooms, collaborative docs, coordination |
+| R2 / S3 | Object storage | Strong per object | Images, files, model weights |
+| CloudFront KeyValueStore | Key-value read by CloudFront Functions | Eventually consistent | Redirect maps, A/B config |
+| Hyperdrive, connection poolers | Proxy to a regional database | Database's own | Using an existing Postgres or MySQL from the edge |
+
+```mermaid
+%% Read-heavy data is replicated to the edge; coordinated writes go to one place
+flowchart TB
+  W1["Worker · Mumbai"] -->|read| KV1["KV cache · Mumbai"]
+  W2["Worker · London"] -->|read| KV2["KV cache · London"]
+  KV1 -.->|miss| CENTRAL[("KV central store")]
+  KV2 -.->|miss| CENTRAL
+  W1 -->|"write room:42"| DO["Durable Object room:42 · one location"]
+  W2 -->|"write room:42"| DO
+```
+
+## How a request flows
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant W as Edge function
+  participant K as Edge KV
+  participant O as Origin (region)
+  U->>W: GET /api/feed + Bearer JWT
+  W->>W: Verify JWT signature and expiry
+  alt Invalid token
+    W-->>U: 401 (origin never contacted)
+  else Valid
+    W->>K: get feed:user:42
+    alt Hit
+      K-->>W: cached JSON
+    else Miss
+      K-->>W: null
+      W->>O: GET /feed?user=42
+      O-->>W: 200 JSON
+      W->>K: put with 60 s TTL
+    end
+    W-->>U: 200 JSON
+  end
+```
+
+<Walkthrough
+  title="Edge function: verify JWT, read KV, origin only on miss"
+  height={340}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'phone in Singapore', x: 9, y: 50, kind: 'user' },
+    { id: 'worker', label: 'Edge function', sub: 'Worker · SIN PoP', x: 40, y: 50, kind: 'edge' },
+    { id: 'kv', label: 'Workers KV', sub: 'FEED namespace', x: 74, y: 18, kind: 'cache' },
+    { id: 'origin', label: 'Origin API', sub: 'us-east-1', x: 84, y: 80, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'user', to: 'worker', label: 'GET /api/feed · Bearer eyJhbGci...', detail: 'Anycast routes the request to the Singapore PoP, where the Worker runs in an isolate that is usually already warm.' },
+    { from: 'worker', to: 'worker', label: 'crypto.subtle.verify ES256 + exp', detail: 'The Worker verifies the token signature with a cached public key using WebCrypto, then checks expiry and audience. No network call.' },
+    { from: 'worker', to: 'kv', label: 'KV get feed:user:42', detail: 'Look up a cached copy of this user’s feed. Hot keys are served from the local PoP cache.' },
+    { from: 'kv', to: 'worker', label: 'null (miss)', tone: 'warn', detail: 'Nothing cached, or the entry expired. Only now does the request need the origin.' },
+    { from: 'worker', to: 'origin', label: 'GET /feed?user=42 · X-User-Id: 42', detail: 'The Worker calls the regional API with the verified user ID, travelling over the provider’s backbone.' },
+    { from: 'origin', to: 'worker', label: '200 OK · application/json', detail: 'This is the one slow leg: a full round trip from Singapore to Virginia.' },
+    { from: 'worker', to: 'kv', label: 'KV put feed:user:42 ttl=60', detail: 'Written in the background with ctx.waitUntil, so the user does not wait. Requests in the next 60 s are served at the edge.' },
+    { from: 'worker', to: 'user', label: '200 OK · application/json', tone: 'ok', detail: 'Response returned from the PoP. On a KV hit the whole request would have finished in a few ms.' },
+    { from: 'user', to: 'worker', label: 'GET /api/feed · expired token', detail: 'Later, a request arrives with an expired or forged token.' },
+    { from: 'worker', to: 'user', label: '401 Unauthorized', tone: 'bad', detail: 'Rejected at the edge. The origin never spends a cycle on it, which also blunts credential-stuffing floods.' },
+  ]}
+/>
+
+## Use cases
+
+- **Auth at the edge**: verify JWTs or session cookies and reject early; add the verified user ID as a header for the origin.
+- **A/B testing and feature flags**: assign a bucket by cookie, rewrite the request to the right variant, and still cache each variant.
+- **Personalisation**: insert country, currency or language into cached HTML; geolocation headers are available on every request.
+- **Redirects and URL rewrites**: large redirect maps from an edge key-value store, without origin round trips.
+- **Image resizing and format conversion**: produce WebP or AVIF at the requested size on the fly and cache the result.
+- **Security**: bot scoring, request validation, custom WAF logic, geo-blocking, rate limiting with Durable Objects or edge counters.
+- **AI inference at the edge**: small models (classification, embeddings, speech, small LLMs) run on GPUs in PoPs; AI gateways cache and rate-limit calls to big model providers.
+
+## Limits and pitfalls
+
+- **Data gravity**: if every request needs the regional database, running code at the edge adds a hop and can be **slower**. Several platforms offer smart placement to run the function near its backend instead.
+- **Consistency**: edge KV stores are eventually consistent; never use them for balances or inventory counts.
+- **Runtime limits**: CPU time per request, memory, bundle size and no native modules. Some Node.js libraries do not run.
+- **Cold data**: rarely used keys miss the PoP cache and pay the trip to central storage.
+- **Debugging and observability** across hundreds of locations is harder; rely on structured logs and tracing.
+- **Lock-in**: edge APIs and data stores differ between vendors, although web-standard APIs reduce this.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Lowest latency for per-request logic, close to every user',
+    'Rejects bad traffic before it reaches the origin',
+    'Near-zero cold starts with isolates',
+    'Global deployment without managing regions',
+    'Pay per request, scales automatically',
+  ]}
+  cons={[
+    'Data is usually still in one region, limiting the benefit',
+    'Eventual consistency in edge key-value stores',
+    'Restricted runtime: CPU, memory, APIs',
+    'Vendor-specific platforms and storage',
+    'Harder debugging across many locations',
+  ]}
+/>
+
+## Best practices
+
+- Put **stateless, latency-sensitive** logic at the edge; keep transactional logic in the region near the database.
+- Treat edge KV as a **cache or config store**, with TTLs and a clear source of truth.
+- Use **single-location coordination** (Durable Objects, or the regional database) for anything that must be strongly consistent.
+- Write against **web-standard APIs** (`fetch`, `Request`, `Response`, WebCrypto) for portability.
+- Do background work with `waitUntil` so responses are not delayed.
+- Measure: compare edge vs regional latency for real users before moving logic.
+
+## Real-world examples
+
+<Callout type="example">
+- **Image CDNs**: services such as Cloudflare Images and imgix-style pipelines resize and convert images at the edge per device.
+- **E-commerce A/B testing**: experiments assigned at the edge so the page stays cacheable per variant and there is no client-side flicker.
+- **Multiplayer and collaboration**: apps use one Durable Object per room or document to coordinate users with strong consistency.
+- **Next.js middleware**: auth redirects and locale detection run as edge middleware before pages render.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Compute moves toward data**: Vercel now recommends regional Node.js functions over its Edge runtime for most workloads and launched **Fluid compute** in 2025, and Cloudflare's **Smart Placement** runs Workers near their backend when that is faster. The lesson: put code near the data it needs, not always near the user.
+- **Richer edge data**: Cloudflare **D1** became generally available in 2024 and later added read replication, and **Durable Objects** gained built-in SQLite storage. **Hyperdrive** pools and caches connections to existing regional Postgres and MySQL.
+- **Containers at the edge**: Cloudflare opened **Containers** in public beta in 2025, controlled from Workers, for workloads that do not fit in an isolate.
+- **AI inference in PoPs**: Workers AI runs open models on GPUs across Cloudflare's network, and Fastly and Akamai have launched AI caching and inference offerings.
+- **Shared runtime standards**: the WinterCG group became **Ecma TC55 (WinterTC)** in late 2024, working on a common minimum API for server-side JavaScript runtimes so edge code is more portable.
+</Callout>
+
+## Comparison with related concepts
+
+| | Edge functions | CDN caching | Serverless in a region | Containers / VMs |
+| --- | --- | --- | --- | --- |
+| Runs | Your code, every PoP | No code, cache rules | Your code, one region | Your code, where you deploy |
+| Startup | Under a ms to a few ms | Not applicable | Tens to hundreds of ms cold | Seconds to minutes |
+| State | Edge KV, Durable Objects | Cached responses | Regional databases | Anything |
+| Best for | Per-request decisions | Static and cacheable content | Business logic near data | Long-running, heavy, custom workloads |
+
+## Analogy
+
+<Callout type="analogy">
+A **chain of local bank branches**. Tellers in every town (edge functions) can check your ID, answer common questions and hand out brochures (cached data) immediately. For a large transfer they still phone **head office** (the region), because only head office holds the authoritative ledger. Opening more branches makes ID checks faster, but not transfers.
+</Callout>
+
+## Interview questions
+
+<QA q="What is edge computing and when would you use it?">
+Running application code in CDN points of presence close to users rather than in central regions. Use it for **latency-sensitive, mostly stateless per-request logic**: authentication checks, redirects, A/B assignment, personalisation of cached pages, image transforms, bot filtering and request routing. Avoid it for logic that must read and write a strongly consistent regional database on every request.
+</QA>
+
+<QA q="Why are V8 isolates faster to start than containers?">
+An isolate is a lightweight sandbox inside an already-running V8 process: creating one means allocating a small heap and loading the script, which takes about a millisecond or less. A container or micro-VM needs a process (or kernel), a language runtime and dependencies to boot, taking hundreds of milliseconds or more. Isolates also use far less memory, so a provider can keep thousands of tenants warm on each machine in every PoP.
+</QA>
+
+<QA q="Lambda@Edge vs CloudFront Functions: which would you choose?">
+**CloudFront Functions** run at every edge location in a lightweight JavaScript runtime with a sub-millisecond budget and no network access. Use them for header manipulation, URL rewrites, redirects, simple token checks and cache-key normalisation. **Lambda@Edge** runs Node.js or Python at regional edge caches with network access, more memory and seconds of runtime, and can hook origin requests and responses. Use it for calling other services, generating responses or heavier logic, accepting higher latency and cost.
+</QA>
+
+<QA q="How do you handle data consistency at the edge?">
+Classify the data. **Read-heavy, change-tolerant** data (config, flags, catalogue, cached responses) goes to an eventually consistent edge KV store with TTLs. **Coordinated state** (counters, rooms, rate limits) goes to a single-location primitive such as a Durable Object. **Transactional data** stays in the regional database; the edge either calls it or the function is placed near it. Never trust an edge cache for money or inventory.
+</QA>
+
+<QA q="When can moving logic to the edge make things slower?">
+When the function needs the origin database on every request. The user saves a few ms reaching the PoP, but the function then makes one or more round trips to a distant region, often more than the original single request did. Chatty database access from the edge is worst. Fixes: cache at the edge, batch calls, use smart placement near the backend, or keep that logic in the region.
+</QA>
+
+<QA q="How would you implement authentication at the edge?">
+Verify the JWT in the edge function using a public key (JWKS) cached in memory or edge KV: check signature, expiry, issuer and audience. Reject invalid tokens with `401` immediately. For valid ones, forward the verified user ID or claims as headers to the origin and strip the original token if the origin should not need it. Lock the origin so it only accepts requests from the edge (mTLS or a secret header), otherwise attackers bypass the check. Token revocation needs a short token lifetime or a denylist in edge KV.
+</QA>
+
+<QA q="How would you run an A/B test at the edge without hurting cache hit ratio?">
+In the edge function, read an experiment cookie or assign a bucket (hash of a user ID) and set the cookie. Rewrite the request to a variant-specific path or add the variant to the **cache key**, so each variant is cached separately but never per user. Keep the number of variants small. This avoids client-side flicker and keeps HTML cacheable.
+</QA>
+
+<Callout type="key">
+Edge = **your code in every CDN location**. In interviews say what belongs there (stateless per-request logic: auth, routing, A/B, personalisation, image transforms), why isolates start fast, how edge data works (eventually consistent KV vs single-location Durable Objects), and the big caveat: if the data lives in one region, the edge only helps for what can be answered without it.
+</Callout>

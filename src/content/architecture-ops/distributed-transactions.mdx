@@ -1,0 +1,273 @@
+export const meta = {
+  title: 'Distributed Transactions: 2PC & Sagas',
+  summary: 'How to keep data consistent when one business action touches several databases or services: two-phase commit, sagas, outbox and durable workflows.',
+  level: 'Advanced',
+  tags: ['2PC', '3PC', 'XA', 'saga', 'compensation', 'outbox', 'CDC', 'TCC', 'Temporal', 'Debezium'],
+  order: 12,
+};
+
+<Callout type="tldr">
+A database transaction only protects data inside **one** database. When an action spans several services, you either use **two-phase commit** (2PC), which gives real atomicity but blocks and couples everyone, or a **saga**, a series of local transactions where each step has a **compensating action** that undoes it if a later step fails. Most microservice systems use sagas, made reliable with the **outbox pattern** and often run on a **durable execution** engine such as Temporal.
+</Callout>
+
+## Definition
+
+A **distributed transaction** is a unit of work that changes data in more than one independent resource (two databases, a database and a message broker, or several services) and should either fully happen or not happen at all.
+
+## Why local transactions do not span services
+
+- Each service owns its own database. `BEGIN ... COMMIT` in the orders database knows nothing about the payments database.
+- Calling another service over HTTP inside your transaction does not make its write part of yours. If you roll back, the other service has already committed.
+- Classic bug, the **dual write**: save the order, then publish `OrderCreated` to Kafka. If the process crashes between the two, the database and the event stream disagree forever.
+
+```mermaid
+%% The dual-write problem: two systems, no shared transaction
+sequenceDiagram
+  autonumber
+  participant S as Order service
+  participant DB as Orders DB
+  participant K as Kafka
+  S->>DB: INSERT order 42, COMMIT
+  DB-->>S: OK
+  Note over S: process crashes here
+  S--xK: publish OrderCreated (never sent)
+  Note over DB,K: order exists, but no event: payment never starts
+```
+
+## Two-phase commit (2PC)
+
+One **coordinator** (transaction manager) and several **participants** (resource managers, usually databases).
+
+1. **Phase 1, prepare (voting)**: the coordinator sends `PREPARE` to every participant. Each one writes everything it needs to a durable log, keeps its locks, and votes `YES` (I can commit no matter what) or `NO`.
+2. **Phase 2, commit**: if all voted yes, the coordinator durably logs `COMMIT` and tells everyone to commit. If anyone voted no or timed out, it logs `ABORT` and tells everyone to roll back.
+
+The moment the coordinator writes the decision to its log is the **commit point**. Before that, it may abort; after that, the transaction must commit.
+
+### The blocking problem
+
+After a participant votes `YES` it has given up the right to decide alone. If the coordinator then crashes, the participant is **in doubt**: it cannot commit (others may have aborted) and cannot abort (others may have committed). It must hold its row locks until the coordinator recovers. That is why 2PC is called a **blocking** protocol.
+
+<Walkthrough
+  title="2PC with a coordinator crash after the commit decision"
+  height={340}
+  nodes={[
+    { id: 'log', label: 'Coordinator log', sub: 'durable disk', x: 12, y: 50, kind: 'db' },
+    { id: 'coord', label: 'Coordinator', sub: 'transaction manager', x: 42, y: 50, kind: 'service' },
+    { id: 'pa', label: 'Orders DB', sub: 'participant A', x: 82, y: 20, kind: 'db' },
+    { id: 'pb', label: 'Payments DB', sub: 'participant B', x: 82, y: 80, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'coord', to: 'pa', label: 'PREPARE T42', detail: 'Phase 1 starts. The coordinator asks the orders database whether it can commit its part of transaction T42.' },
+    { from: 'pa', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', detail: 'Orders DB writes a prepare record to its own log and keeps the row locks. From now on it cannot decide alone.' },
+    { from: 'coord', to: 'pb', label: 'PREPARE T42', detail: 'The same question goes to the payments database.' },
+    { from: 'pb', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', detail: 'Payments DB also prepares and votes yes. All votes are in.' },
+    { from: 'coord', to: 'log', label: 'force-write COMMIT T42', detail: 'The commit point. The decision is on durable disk before anyone is told, so it survives a crash.' },
+    { from: 'coord', to: 'pa', label: 'COMMIT T42', tone: 'ok', detail: 'Phase 2. Orders DB commits, releases its locks and acknowledges.' },
+    { from: 'coord', to: 'coord', label: 'crash before telling B', tone: 'bad', detail: 'The coordinator process dies before sending the commit to payments.' },
+    { from: 'pb', to: 'pb', label: 'in doubt: rows stay locked', tone: 'bad', detail: 'Payments DB voted yes, so it must wait. Other transactions that touch these rows block. This is the 2PC blocking problem.' },
+    { from: 'coord', to: 'log', label: 'recover: read COMMIT T42', tone: 'warn', detail: 'The coordinator restarts and replays its log. It finds T42 was decided as commit but not fully acknowledged.' },
+    { from: 'coord', to: 'pb', label: 'COMMIT T42', tone: 'ok', detail: 'It resends the decision. Payments DB commits and releases its locks. Both sides agree again, but only after the outage.' },
+  ]}
+/>
+
+### Three-phase commit (3PC), briefly
+
+3PC adds a **pre-commit** phase between voting and committing, so participants know the decision is going to be commit before anyone actually commits. With bounded network delays and no partitions, participants can finish without the coordinator. Real networks do partition, so 3PC can still end up inconsistent, and it adds another round trip. It is mostly a textbook topic; real systems instead make the coordinator highly available by replicating its log with Paxos or Raft (as Spanner does).
+
+### XA
+
+**XA** is the X/Open standard interface for 2PC between a transaction manager and resource managers. Java uses it through JTA; databases expose it via commands such as `XA START`, `XA PREPARE` (MySQL) or `PREPARE TRANSACTION` (PostgreSQL). Some message brokers support it too (IBM MQ, ActiveMQ). It works, but it is slow, needs every resource to support XA, and leaves in-doubt transactions that operators must clean up. Kafka, most NoSQL stores and most HTTP APIs do not support it.
+
+## Sagas
+
+A **saga** splits the business transaction into a sequence of **local transactions**, one per service. Each step commits on its own. If a step fails, the saga runs **compensating transactions** for the steps that already succeeded, in reverse order.
+
+- Gives up **isolation**: other requests can see the intermediate state (an order in `PENDING`).
+- Gives **eventual consistency** instead of atomic commit.
+- Never holds locks across services, so it scales and keeps services independent.
+
+### Orchestration vs choreography
+
+<Compare items={[
+  { title: 'Orchestration', tagline: 'A central coordinator tells each service what to do', points: ['Flow lives in one place, easy to read and change', 'Easy to see the state of each saga', 'Orchestrator is extra infrastructure', 'Tools: Temporal, AWS Step Functions, Camunda, Netflix Conductor'] },
+  { title: 'Choreography', tagline: 'Services react to each other’s events', points: ['No central component, loose coupling', 'Good for short flows with 2 or 3 steps', 'Hard to follow and debug as steps grow', 'Risk of cyclic event dependencies'] },
+]} />
+
+### Orchestrated saga with compensation
+
+```mermaid
+%% Inventory fails, so the orchestrator undoes earlier steps in reverse order
+sequenceDiagram
+  autonumber
+  participant O as Saga orchestrator
+  participant OS as Order service
+  participant P as Payment service
+  participant I as Inventory service
+  O->>OS: CreateOrder(42) status PENDING
+  OS-->>O: created
+  O->>P: ChargeCard(42, 59.90 EUR)
+  P-->>O: charged, payment id p-981
+  O->>I: ReserveStock(42, sku-7, qty 2)
+  I-->>O: FAILED out of stock
+  Note over O: start compensation in reverse order
+  O->>P: RefundPayment(p-981)
+  P-->>O: refunded
+  O->>OS: CancelOrder(42) status CANCELLED
+  OS-->>O: cancelled
+```
+
+### Designing compensating actions
+
+- A compensation is a **new business action**, not a database rollback: a refund, a cancellation email, releasing a reservation.
+- Compensations must be **idempotent** and **retryable** forever, because they cannot be allowed to fail permanently.
+- Some actions cannot be undone (an email sent, a parcel shipped). Put them **last** in the saga (pivot step), or make earlier steps reservations.
+- To reduce anomalies from missing isolation, use **semantic locks** (status `PENDING` blocks other changes), commutative updates, or re-read values before acting.
+
+## Outbox pattern and CDC
+
+The outbox solves the dual-write problem: write the business row **and** the event into the **same local database transaction**, then publish the event asynchronously.
+
+```mermaid
+%% One local transaction, then change data capture publishes the event
+flowchart LR
+  S["Order service"] -->|"one txn: INSERT orders + INSERT outbox"| DB[("Orders DB")]
+  DB -->|"WAL / binlog"| CDC["Debezium (Kafka Connect)"]
+  CDC -->|"OrderCreated"| K[["Kafka topic orders"]]
+  K --> P["Payment service"]
+  K --> N["Notification service"]
+```
+
+- **Polling publisher**: a job reads unsent outbox rows and publishes them. Simple, adds load and latency.
+- **Change data capture (CDC)**: Debezium reads the database log (PostgreSQL WAL, MySQL binlog) and publishes rows from the outbox table. Low latency, no polling.
+- Delivery is **at least once**, so consumers must be idempotent (store processed event IDs, or use upserts).
+- The **inbox** pattern is the mirror image on the consumer side: record incoming message IDs in the same transaction as the effect.
+
+## TCC: try, confirm, cancel
+
+TCC is a saga variant where each service offers three operations:
+
+1. **Try**: check and **reserve** resources (hold 2 seats, freeze 50 EUR). Nothing is final yet.
+2. **Confirm**: turn the reservation into the real change. Called if every Try succeeded.
+3. **Cancel**: release the reservation. Called if any Try failed or timed out.
+
+It gives better isolation than a plain saga (others see the reservation, not a half-done change) without database-level locks. The cost is that every service has to implement reservations, timeouts and idempotent confirm and cancel. Alibaba's Seata framework supports TCC alongside saga, XA and its own AT mode.
+
+## Durable execution
+
+Writing an orchestrator by hand means persisting state after every step, retrying, handling timeouts and resuming after crashes. **Durable execution** engines do this for you: you write the saga as normal code, and the engine records each step's result in an event history so the function can resume exactly where it stopped after any crash.
+
+```ts
+// Temporal workflow (TypeScript SDK). Activities are retried automatically.
+export async function placeOrder(order: Order): Promise<void> {
+  const compensations: Array<() => Promise<void>> = [];
+  try {
+    await reserveInventory(order);
+    compensations.unshift(() => releaseInventory(order));
+    await chargePayment(order);
+    compensations.unshift(() => refundPayment(order));
+    await createShipment(order);
+  } catch (err) {
+    for (const undo of compensations) await undo();
+    throw err;
+  }
+}
+```
+
+Options: **Temporal** (and its predecessor Cadence from Uber), **AWS Step Functions**, **Azure Durable Functions**, **Restate**, **DBOS**, **Cloudflare Workflows**.
+
+## Comparison table
+
+| | 2PC / XA | Saga (choreography) | Saga (orchestration) | TCC | Durable execution |
+| --- | --- | --- | --- | --- | --- |
+| Consistency | Atomic, strong | Eventual | Eventual | Eventual, with reservations | Eventual (runs a saga) |
+| Isolation | Yes (locks) | No | No | Partial (reserved resources) | No, unless you add it |
+| Locks across services | Yes, until commit | No | No | Business reservations only | No |
+| Coupling | High, all must support XA | Low | Medium | Medium | Medium |
+| Failure handling | Coordinator recovery, in-doubt txns | Compensating events | Orchestrator runs compensations | Cancel calls | Engine retries and resumes |
+| Latency | Two round trips, blocking | Low per step | Low per step | Two calls per service | Low per step |
+| Typical use | Inside one DB vendor or one cluster | Short, simple flows | Long business flows | Bookings, payments | Any multi-step workflow |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    '2PC: true atomicity, simple mental model for developers',
+    'Sagas: no cross-service locks, services stay independent',
+    'Outbox: reliable events without distributed transactions',
+    'Durable execution: saga logic is plain, testable code',
+  ]}
+  cons={[
+    '2PC: blocking on coordinator failure, slow, needs XA everywhere',
+    'Sagas: no isolation, intermediate states are visible',
+    'Compensations are extra business logic that must be designed and tested',
+    'Everything must be idempotent because retries are everywhere',
+  ]}
+/>
+
+## Best practices
+
+- First ask whether the data **should** be in one service. Redrawing a service boundary often removes the need for a distributed transaction.
+- Use **2PC only inside a trusted boundary**: within one database cluster (Spanner, CockroachDB and Postgres-based distributed databases use it internally), not across teams' services.
+- For microservices default to **orchestrated sagas** with the **outbox** pattern for events.
+- Give every step and compensation an **idempotency key**.
+- Model the saga's states explicitly (`PENDING`, `PAID`, `CANCELLED`) so users and support can see what is happening.
+- Alert on sagas stuck in a state for too long.
+
+## Real-world examples
+
+<Callout type="example">
+- **Uber**: built Cadence, a durable workflow engine, for long-running flows; Temporal was later forked from it by Cadence's creators.
+- **Google Spanner**: uses 2PC across shards, but each participant is a Paxos group, so a coordinator failure does not block the way classic 2PC does.
+- **Travel booking**: flight, hotel and car are reserved with TCC-style holds, then confirmed together or released.
+- **E-commerce checkout**: order, payment and inventory run as an orchestrated saga; a failed stock reservation triggers a refund and a cancelled order.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Durable execution has become its own category**: Temporal is widely used for sagas and long workflows, and newer entrants such as Restate and DBOS (which keeps workflow state in Postgres) launched production releases in 2024. Cloudflare added Workflows to its Workers platform.
+- **Debezium 3.0** (2024) moved to Java 17 and continued to expand connectors, keeping CDC the standard way to drive the outbox pattern.
+- **Distributed SQL handles more cases internally**: Spanner, CockroachDB, YugabyteDB and AWS Aurora DSQL run transactions across shards and regions, which lets some teams keep related data in one logical database instead of building a saga.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+**2PC** is a wedding: the officiant asks each person "do you?", and only when both say yes does the officiant declare them married. If the officiant faints after both said yes, everyone stands there waiting. A **saga** is booking a trip yourself: you book the flight, then the hotel; if the hotel is full, you cancel the flight (compensation) and maybe pay a fee, and for a while you held a flight with no hotel.
+</Callout>
+
+## Interview questions
+
+<QA q="How does two-phase commit work, and what is its main weakness?">
+A coordinator sends `PREPARE` to all participants; each makes its changes durable, keeps its locks and votes yes or no. If all vote yes, the coordinator durably logs `COMMIT` and tells everyone to commit; otherwise it logs and sends `ABORT`.
+
+The main weakness is **blocking**: a participant that voted yes cannot decide alone. If the coordinator crashes after collecting votes, participants stay in doubt and hold locks until it recovers. It also adds latency and couples all participants to one protocol.
+</QA>
+
+<QA q="What is a saga and how is it different from 2PC?">
+A saga is a sequence of local transactions, each committed on its own, with a **compensating transaction** for each step to undo it if a later step fails. Unlike 2PC it holds no locks across services and needs no shared protocol, so it scales and tolerates failures better. The price is **no isolation** (others can see intermediate states) and only eventual consistency, plus the work of writing compensations.
+</QA>
+
+<QA q="Orchestration or choreography for a saga: which would you pick?">
+For anything beyond 2 or 3 steps, **orchestration**: the flow is defined in one place, it is easy to see where each saga is, and compensations are explicit. **Choreography** (services reacting to events) suits short flows and very loosely coupled teams, but as steps grow it becomes hard to trace who reacts to what and easy to create event cycles. A durable execution engine like Temporal makes orchestration cheap to run.
+</QA>
+
+<QA q="What is the outbox pattern and what problem does it solve?">
+It solves the **dual write** problem: writing to a database and publishing to a broker are two separate systems, so a crash between them leaves them inconsistent. With the outbox, the service writes the business row and an event row into an `outbox` table in **one local transaction**. A relay (polling job or CDC such as Debezium) publishes the outbox rows to Kafka. Delivery is at least once, so consumers must be idempotent.
+</QA>
+
+<QA q="How do you design a compensating action, and what if a step cannot be undone?">
+A compensation is a semantic undo, such as a refund or a released reservation, not a rollback. It must be idempotent and retried until it succeeds. For steps that cannot be undone (sending an email, shipping goods), place them **after** the last step that can fail, so they only run once the saga is sure to succeed. Earlier steps can be turned into **reservations** that are cheap to release.
+</QA>
+
+<QA q="What is TCC and when is it better than a plain saga?">
+**Try-Confirm-Cancel**: each service exposes Try (reserve resources), Confirm (make the reservation final) and Cancel (release it). Because resources are reserved rather than changed, other transactions see a hold instead of a half-done change, so isolation is better than a plain saga. It fits bookings, inventory and payments (authorise then capture). It costs more to build because every service needs reservations with timeouts.
+</QA>
+
+<QA q="Your coordinator in 2PC is a single point of failure. How do real systems handle this?">
+They make the coordinator's decision log **replicated**. Spanner, for example, runs each participant and the coordinator as a Paxos group, so if one machine fails another replica already knows the decision and continues. Others use recovery procedures that replay the coordinator log and resend decisions. 3PC was proposed as a fix but is not safe under network partitions, so it is rarely used.
+</QA>
+
+<Callout type="key">
+Local transactions stop at the database boundary. Use **2PC** only inside one trusted system, and use **sagas with compensations** across services, with the **outbox** pattern for reliable events and **idempotency** everywhere. In interviews, draw the compensation path and explain what happens when the coordinator or orchestrator crashes.
+</Callout>

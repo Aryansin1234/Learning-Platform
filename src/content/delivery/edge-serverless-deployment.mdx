@@ -1,0 +1,405 @@
+export const meta = {
+  title: 'Deploying to Edge & Serverless Platforms',
+  summary: 'Preview environments per pull request, atomic immutable deploys and instant rollback, edge vs regional functions, cold starts, static, ISR and SSR hosting, env vars and secrets, versioned aliases and traffic splitting, and database connections from serverless.',
+  level: 'Intermediate',
+  tags: ['serverless', 'edge functions', 'preview environments', 'immutable deploys', 'instant rollback', 'Lambda aliases', 'traffic splitting', 'ISR', 'SSR', 'cold starts', 'connection pooling', 'Vercel', 'Cloudflare', 'Netlify'],
+  order: 10,
+};
+
+<Callout type="tldr">
+On edge and serverless platforms, every deploy creates a **new immutable version** with its own URL, and "going live" is just **moving a pointer** (a domain, route or alias) to that version. That makes **preview environments per pull request**, **atomic cutovers** and **instant rollback** almost free. The hard parts move elsewhere: choosing **edge vs regional** execution, managing **cold starts**, splitting traffic between **function versions**, keeping **secrets** out of client bundles and build logs, and connecting thousands of short-lived functions to a **database** that expects a few long-lived connections.
+</Callout>
+
+## Definition
+
+- **Serverless platform**: a runtime where you upload code (or a container) and the provider runs, scales and bills it per request or per unit of execution time. Examples include AWS Lambda, Google Cloud Run, Azure Functions, and frontend platforms such as Vercel, Netlify and Cloudflare Pages that bundle hosting with functions.
+- **Edge function**: code that runs in many points of presence close to users, usually on a lightweight runtime (V8 isolates or WebAssembly) with tight limits. See [Edge Computing](#/traffic-edge/edge-computing).
+- **Regional function**: code that runs in one or a few cloud regions, usually with a fuller runtime (Node.js, Python, Java, containers), closer to databases.
+- **Immutable deploy**: a deploy that is never modified after creation. A change produces a new deploy.
+- **Atomic deploy**: the switch from old to new happens at once for all files and routes, so no user sees a mix.
+- **Alias**: a stable name (a domain, `prod`, `live`) that points at one immutable version, or splits traffic across two.
+
+How serverless works internally (event sources, concurrency, limits, cost) is covered in [Serverless](#/architecture-ops/serverless). This page is about **shipping** to these platforms.
+
+## Why it matters
+
+- **Deploys become cheap and safe.** If a deploy is a pointer move, rollback is a pointer move too, measured in seconds.
+- **Review gets real.** A preview URL per pull request lets designers, PMs and QA test the actual build, not screenshots.
+- **The runtime is not your server.** Limits on execution time, memory, bundle size and APIs change how you design, and they differ between edge and regional runtimes.
+- **New failure modes**: cold starts after deploys, version skew between browser and server, connection storms on the database, and secrets leaked into client bundles.
+
+## Immutable deploys and pointer-based releases
+
+```mermaid
+flowchart LR
+  subgraph Builds["Immutable deployments"]
+    D1["dpl_a1 · commit 4f2e"]
+    D2["dpl_b7 · commit 9c1d"]
+    D3["dpl_c3 · commit e77a"]
+  end
+  subgraph Pointers["Mutable pointers"]
+    PROD["shop.example.com"]
+    PREV["pr-482.preview URL"]
+    STG["staging.example.com"]
+  end
+  PROD --> D2
+  STG --> D3
+  PREV --> D3
+  PROD -.->|"rollback = repoint"| D1
+```
+
+The model is the same on most platforms:
+
+1. **Build once** per commit. Output: static assets (content-hashed file names), function bundles, routing config and an environment snapshot.
+2. **Upload** everything to storage under a unique deployment ID. Nothing is served from it yet.
+3. **Assign a unique URL** to the deployment for testing.
+4. **Promote** by pointing the production domain or alias at the new deployment ID in the platform's routing layer. This is one metadata write, so the cutover is atomic.
+5. **Rollback** by pointing back at a previous deployment that still exists and is still warm in caches.
+
+Because old deployments are kept, you get history for free: any past version can be reopened at its URL for debugging. Static assets use content hashes in names, so old and new versions can coexist on the CDN without conflict (see [CDN](#/traffic-edge/cdn)).
+
+### Atomic cutover and version skew
+
+Atomic at the edge does not mean atomic in the browser. A user who loaded the old HTML can request a JavaScript chunk or call an API route that only existed in the old deployment, after the pointer has moved. Symptoms: "chunk failed to load" errors, or server actions and API calls failing with mismatched payloads right after a deploy.
+
+Mitigations:
+
+- **Keep old assets available** for a while after a deploy (hashed file names make this safe).
+- **Version-pinned routing**: the client sends its deployment ID (header or cookie) and the platform routes its API calls to the matching deployment. Some platforms offer this as a built-in skew protection feature.
+- **Backward-compatible APIs** for at least one release, the same expand and contract thinking as for databases.
+- **Reload on failure**: catch chunk load errors and reload the page once.
+
+## Preview environments per pull request
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Dev as Developer
+  participant Git as Git host
+  participant P as Platform build
+  participant DB as Preview database branch
+  participant Rev as Reviewer
+  Dev->>Git: push branch, open PR 482
+  Git->>P: webhook with commit sha
+  P->>DB: create branch from staging snapshot
+  P->>P: build with preview env vars
+  P-->>Git: status check and preview URL
+  Rev->>P: open preview URL behind SSO
+  Dev->>Git: merge PR
+  Git->>P: build main, promote to production
+  P->>DB: delete preview branch
+```
+
+What makes previews valuable instead of misleading:
+
+- **Same build as production**: same framework, same runtime, same routing rules, only environment variables differ.
+- **Isolated data**: point previews at a staging database, or better, a **per-branch database** created by copy-on-write branching (several managed Postgres services and PlanetScale-style MySQL platforms offer this). Never at production data with write access.
+- **Separate secrets**: preview environments get their own scoped keys (sandbox payment keys, test email provider), so a malicious PR cannot exfiltrate production secrets.
+- **Access control**: previews are public by default on some platforms. Protect them with SSO or password if they expose unreleased features or internal data.
+- **Automated checks against the URL**: end-to-end tests, accessibility and performance checks (for example Playwright and Lighthouse) run against the preview and gate the merge. See [CI/CD Pipelines](#/delivery/ci-cd-pipelines).
+- **Cleanup**: tear down database branches and backend resources when the PR closes, or costs grow quietly.
+
+For backends, the same idea is often called **ephemeral environments**: a namespace or stack per PR created by infrastructure as code. It is more expensive than a frontend preview, so teams often share heavy dependencies and isolate only the changed services.
+
+## Edge functions vs regional functions
+
+| Aspect | Edge functions | Regional functions |
+| --- | --- | --- |
+| Where | Many PoPs worldwide | One or a few regions |
+| Runtime | V8 isolates or Wasm, Web standard APIs | Full Node.js, Python, Java, Go, containers |
+| Cold start | Typically very small, isolates start fast | From tens of milliseconds to seconds, depending on runtime and package size |
+| Limits | Tight CPU time, memory and bundle size, fewer native modules | Longer timeouts, more memory, any library |
+| Distance to user | Very close | Can be far |
+| Distance to data | Usually far from the primary database | Can sit next to the database |
+| Good for | Redirects, auth checks, A/B assignment, geolocation, header rewrites, personalisation from KV | API logic, database transactions, heavy rendering, long tasks |
+
+The key trade-off is **latency to user vs latency to data**. An edge function that makes three sequential queries to a database in one region is slower than a regional function next to that database, because each query crosses the world. Rules of thumb:
+
+- Run at the edge when the work needs **no data**, or only data that is replicated to the edge (KV stores, config, feature flags, cached responses).
+- Run regionally, **next to the database**, when the work does several queries or a transaction.
+- Some platforms let you pin an edge function to run near a given region or automatically place it near its backend for exactly this reason.
+
+## Cold starts after a deploy
+
+Every deploy creates a new version, and a new version has **no warm instances**. The first wave of traffic after a cutover pays the cold start cost all at once, which can show up as a latency spike on dashboards right after every release.
+
+<KeyNumbers items={[
+  { value: 'few ms', label: 'Typical isolate start time for edge runtimes' },
+  { value: '100 ms to seconds', label: 'Range of regional function cold starts, driven by runtime, package size and VPC setup' },
+  { value: '2 versions', label: 'A Lambda alias can split weighted traffic between at most two versions' },
+  { value: '1 write', label: 'Promotion or rollback is a single pointer update' },
+]} />
+
+Ways to reduce the impact:
+
+- **Smaller bundles**: tree-shake, avoid huge SDKs, lazy-load rarely used modules. Bundle size is the main lever you control.
+- **Pre-warming**: provisioned concurrency (Lambda) or minimum instances (Cloud Run, Azure Functions Premium) keep instances initialised for the version behind an alias. Configure it on the **new** version before shifting traffic.
+- **Snapshotting**: Lambda SnapStart restores from a snapshot of an initialised execution environment instead of running init code each time, which mainly helps slow-starting runtimes like Java.
+- **Gradual shifting**: canary traffic warms the new version before it takes all load.
+- **Do heavy init lazily but once**: create clients outside the handler so warm invocations reuse them.
+
+## Static, ISR and SSR hosting patterns
+
+Modern frameworks (Next.js, Nuxt, SvelteKit, Astro, Remix and others) mix rendering modes per route, and the platform maps each mode to infrastructure:
+
+| Mode | When HTML is produced | Served from | Freshness | Cost profile |
+| --- | --- | --- | --- | --- |
+| Static (SSG) | Build time | CDN | Until next deploy | Cheapest, fastest |
+| ISR / stale-while-revalidate | First request after expiry, in background | CDN, regenerated by a function | Bounded staleness or on-demand purge | Cheap, mostly cache hits |
+| SSR | Every request | Function (edge or regional) | Always fresh | Pays compute per request |
+| Streaming SSR | Every request, sent in chunks | Function | Fresh, faster first byte | Compute per request |
+| Client-side rendering | In the browser | CDN for shell, APIs for data | Fresh data | Light servers, heavier client |
+
+**ISR (incremental static regeneration)** is the important middle ground: pages are cached at the CDN and regenerated in the background after a time limit or when the app calls a revalidation API (for example after a CMS publish). Deploy considerations:
+
+- A **new deploy usually invalidates** ISR and data caches for that deployment, so the first requests regenerate pages. Large sites should expect origin load after deploys.
+- **On-demand revalidation** by tag or path is better than short timers: content updates appear in seconds and the cache stays warm.
+- **Personalised content** should not be cached as shared HTML. Keep the shell static and fetch personalised parts on the client or with edge logic.
+- **Build time** grows with static pages. Pre-render the most visited pages and let ISR generate the long tail on demand.
+
+## Versioned aliases and traffic splitting
+
+Function platforms expose versions and aliases directly. In AWS Lambda:
+
+- Publishing creates an **immutable numbered version** (code plus configuration).
+- An **alias** (for example `live`) points at one version, and can carry a **weighted routing** configuration that sends a percentage to a second version.
+- Callers (API Gateway, event sources) invoke the alias, so shifting traffic never changes caller configuration.
+- **AWS CodeDeploy** automates canary and linear shifting for Lambda aliases (for example 10% for 5 minutes, then 100%), runs pre- and post-traffic hook functions, and rolls back automatically when CloudWatch alarms fire.
+
+```yaml
+# AWS SAM: publish a version on every deploy and shift traffic gradually
+Resources:
+  CheckoutFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Runtime: nodejs20.x
+      Handler: index.handler
+      AutoPublishAlias: live
+      ProvisionedConcurrencyConfig:
+        ProvisionedConcurrentExecutions: 20
+      DeploymentPreference:
+        Type: Canary10Percent5Minutes
+        Alarms:
+          - !Ref CheckoutErrorsAlarm
+          - !Ref CheckoutLatencyAlarm
+        Hooks:
+          PreTraffic: !Ref SmokeTestFn
+```
+
+Similar models elsewhere:
+
+- **Google Cloud Run**: each deploy creates an immutable **revision**. Traffic is split across revisions by percentage, and **tags** give a revision its own URL for testing without serving production traffic.
+- **Azure Functions and App Service**: **deployment slots** (staging, production) can be swapped, with warm-up before the swap, and support percentage routing to a slot.
+- **Frontend platforms**: promote a deployment to the production domain, or use edge middleware or built-in split features to send a share of users to another deployment.
+
+<Walkthrough
+  title="Canary release of a Lambda function through an alias"
+  height={400}
+  nodes={[
+    { id: 'ci', label: 'CI pipeline', sub: 'sam deploy', x: 10, y: 15, kind: 'worker' },
+    { id: 'cd', label: 'CodeDeploy', sub: 'Canary10Percent5Minutes', x: 45, y: 15, kind: 'external' },
+    { id: 'api', label: 'API Gateway', sub: 'invokes alias live', x: 12, y: 60, kind: 'lb' },
+    { id: 'v7', label: 'Version 7', sub: 'current, warm', x: 50, y: 85, kind: 'service' },
+    { id: 'v8', label: 'Version 8', sub: 'new, provisioned', x: 50, y: 45, kind: 'service' },
+    { id: 'cw', label: 'CloudWatch alarms', sub: 'errors, p99', x: 88, y: 60, kind: 'db' },
+    { id: 'db', label: 'RDS Proxy', sub: 'pooled connections', x: 88, y: 88, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'ci', to: 'v8', label: 'publish version 8', detail: 'Code and config become an immutable version. Version 7 is untouched and still serving 100% through alias live.' },
+    { from: 'v8', to: 'v8', label: 'provisioned concurrency ready', detail: 'Twenty execution environments are initialised for version 8 before any traffic, so the canary does not see cold starts.' },
+    { from: 'cd', to: 'v8', label: 'PreTraffic hook: smoke test', tone: 'ok', detail: 'A hook function invokes version 8 directly with test requests. A failure here stops the deployment with zero user impact.' },
+    { from: 'cd', to: 'api', label: 'alias weights 90 / 10', tone: 'warn', detail: 'The alias now routes 10% of invocations to version 8. Callers still invoke live and need no change.' },
+    { from: 'v8', to: 'db', label: 'queries via RDS Proxy', detail: 'New execution environments reuse pooled database connections instead of opening new ones, so the canary does not cause a connection storm.' },
+    { from: 'cw', to: 'cd', label: 'alarms OK after 5 minutes', tone: 'ok', detail: 'Error rate and latency alarms stayed green during the bake period.' },
+    { from: 'cd', to: 'api', label: 'alias 100% to version 8', tone: 'ok', detail: 'Full shift. Version 7 still exists, so rollback is another alias update if a late problem appears.' },
+  ]}
+/>
+
+## Environment variables and secrets
+
+Platforms usually manage environment variables per environment (development, preview, production), encrypted at rest and injected at **build time**, **runtime**, or both. The distinction matters:
+
+- **Build-time variables** are baked into the output. Anything referenced in client-side code ends up in JavaScript that every visitor can download. Frameworks mark browser-exposed variables with a prefix (for example `NEXT_PUBLIC_` or `VITE_`); anything with that prefix is **public**.
+- **Runtime variables** are read by functions when they run and never reach the browser. Secrets belong here.
+- **Changing a variable usually requires a new deploy** to take effect, because deployments are immutable snapshots. This is a feature (reproducibility) and a trap (an emergency key rotation needs a redeploy or a runtime secret fetch).
+
+Practices:
+
+- Keep long-lived secrets in a **secrets manager** and fetch them at runtime with caching, or have the platform sync them; rotate without code changes. See [Secrets Management](#/security/secrets-management).
+- Prefer **workload identity**: OIDC federation between the platform and your cloud provider gives functions short-lived credentials instead of static access keys.
+- **Scope by environment**: previews never get production secrets.
+- **Never print env vars** in build logs, and treat build logs as sensitive.
+- **Validate at startup**: fail the build or function init if a required variable is missing, rather than failing on the first user request.
+
+```typescript
+// env.ts: validate once, at module load
+import { z } from 'zod';
+
+const Env = z.object({
+  DATABASE_URL: z.string().url(),
+  STRIPE_SECRET_KEY: z.string().startsWith('sk_'),
+  NEXT_PUBLIC_API_BASE: z.string().url(), // public by design
+});
+
+export const env = Env.parse(process.env);
+```
+
+## Database connections from serverless
+
+Traditional databases like Postgres and MySQL assume a small number of long-lived connections from a few app servers. Serverless creates **many short-lived execution environments**, each wanting its own connection. A traffic spike or a deploy (all new environments) can open thousands of connections and exhaust `max_connections`, taking the database down.
+
+```mermaid
+flowchart LR
+  subgraph Functions["Serverless functions · scale to hundreds"]
+    F1["fn"]
+    F2["fn"]
+    F3["fn"]
+    F4["fn"]
+  end
+  subgraph Pool["Connection pooler"]
+    PX["RDS Proxy / PgBouncer / Hyperdrive"]
+  end
+  DB[("Postgres · max_connections limited")]
+  F1 --> PX
+  F2 --> PX
+  F3 --> PX
+  F4 --> PX
+  PX -->|"few long-lived connections"| DB
+```
+
+Options:
+
+- **A connection pooler** between functions and the database: AWS RDS Proxy, PgBouncer (often in transaction mode), Supabase's pooler, Cloudflare Hyperdrive for Workers. Many function connections are multiplexed onto a few database connections.
+- **HTTP or WebSocket based drivers** offered by some serverless database vendors, which suit edge runtimes that cannot open raw TCP sockets.
+- **Serverless-native databases** that speak HTTP and scale connections differently (for example DynamoDB, or managed distributed SQL services).
+- **Reuse connections across invocations**: create the client outside the handler, keep the per-environment pool size at 1 or very small.
+- **Cap concurrency**: reserved concurrency on the function limits how many environments can exist, protecting the database.
+- **Transaction mode caveats**: poolers in transaction mode break session features such as session-level prepared statements, advisory locks and `SET` variables; check your ORM settings.
+- **Edge to database latency**: as above, keep data-heavy work in the region of the database, or use read replicas and edge caches for reads.
+
+Schema migrations need extra care because old and new function versions run at the same time during canaries; use expand and contract (see [Zero-Downtime DB Migrations](#/delivery/zero-downtime-db-migrations)).
+
+## Instant rollback in practice
+
+- **Frontend platforms**: choose a previous deployment and promote it. Because it is already built and its assets exist, this takes seconds. Some platforms turn off auto-promotion after a manual rollback so the next merge does not immediately re-deploy the bad code.
+- **Functions**: move the alias back to the previous version, or let CodeDeploy, Cloud Run or slot swaps do it on alarm.
+- **What rollback does not undo**: database migrations, data written by the bad version, messages sent to queues, cache entries, and environment variable changes made outside the deploy. Plan for these separately.
+- **Config and flags**: many incidents are fixed faster by turning off a [feature flag](#/architecture-ops/feature-flags) than by rolling back the deployment.
+
+## Real-world examples
+
+<Callout type="example">
+- **Vercel and Netlify** popularised per-commit immutable deployments with unique URLs, deploy previews on pull requests, and instant rollback by repointing the production domain.
+- **Cloudflare Workers and Pages** run code in V8 isolates across Cloudflare's network, support versioned deployments with gradual percentage rollouts, and offer Hyperdrive for pooled database access.
+- **AWS Lambda** combines immutable versions, weighted aliases, provisioned concurrency and CodeDeploy traffic shifting, and **RDS Proxy** was built largely to address serverless connection pressure.
+- **Google Cloud Run** exposes revisions, percentage traffic splits and tagged revision URLs, and supports minimum instances to avoid cold starts.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Deploys and rollbacks are pointer moves that take seconds',
+    'Preview URLs per pull request make review realistic',
+    'Immutable history: any past version can be inspected or restored',
+    'Built-in traffic splitting for canaries without managing load balancers',
+    'Edge execution cuts latency for logic that does not need central data',
+  ]}
+  cons={[
+    'Cold starts after every deploy unless versions are pre-warmed',
+    'Version skew between loaded clients and new server code',
+    'Database connection storms without a pooler',
+    'Platform-specific limits and APIs, which creates lock-in',
+    'Rollback does not undo data or schema changes',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use** for web frontends, APIs with spiky traffic, webhooks, and teams that want deploy safety without running a platform themselves.
+- **Use edge functions** for routing, auth checks, personalisation from replicated data and A/B assignment.
+- **Prefer regional functions** for database-heavy logic and long-running work.
+- **Think twice** for steady high-throughput workloads (containers or Kubernetes may be cheaper, see [Running Kubernetes in Production](#/delivery/kubernetes-production)), long-lived connections, or workloads needing GPUs and large memory.
+
+## Best practices
+
+- **Build once, promote the same artifact** from preview to production.
+- **Protect previews** with SSO, scoped secrets and isolated data.
+- **Gate production promotion** on tests run against the preview URL.
+- **Pre-warm new versions** before shifting traffic and shift gradually with alarm-based automatic rollback.
+- **Mark public variables explicitly** and audit client bundles for secrets.
+- **Use a connection pooler** and cap function concurrency.
+- **Keep APIs backward compatible** across one release to survive version skew.
+- **Tag telemetry with deployment ID** so errors can be tied to a version.
+
+## Common pitfalls
+
+- **Secrets in client bundles** through a public-prefixed variable or an import into client code.
+- **Previews wired to production databases** with write access.
+- **Edge functions that chat with a far-away database**, ending up slower than a regional function.
+- **Forgetting that env var changes need a redeploy**, leaving the old secret in use after rotation.
+- **Assuming rollback reverted a migration.**
+- **Opening a new database connection per invocation.**
+- **Provisioned concurrency on the wrong version**, so the alias shift lands on cold instances.
+
+## What's new
+
+<Callout type="trend">
+- **Skew protection** and deployment-pinned routing are becoming standard features on frontend platforms.
+- **Gradual deployments at the edge**: edge platforms increasingly support percentage-based rollouts between versions, not just all-or-nothing promotion.
+- **Database branching** for previews (copy-on-write branches per PR) is now common among managed Postgres and MySQL providers.
+- **Snapshot-based cold start reduction** such as Lambda SnapStart has expanded beyond Java to more runtimes.
+- **Hybrid rendering** with partial prerendering and streaming blurs static vs dynamic, letting one page combine a cached shell with dynamic holes.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Edge / frontend platform', tagline: 'Deploy is a new URL, release is a domain pointer', points: ['Preview per PR built in', 'Atomic promote and instant rollback', 'Edge plus regional functions', 'Least operational work'] },
+  { title: 'Function platform (Lambda, Cloud Run)', tagline: 'Versions and aliases or revisions', points: ['Weighted alias or revision splits', 'Pre-warm with provisioned or min instances', 'Alarm-driven automatic rollback', 'More control over runtime and networking'] },
+  { title: 'Kubernetes', tagline: 'You run the platform', points: ['Rolling, blue-green, canary via controllers', 'Full control, long-lived processes, GPUs', 'Previews need namespace automation', 'More operational burden'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An immutable deploy platform is like a **print shop that never reprints over old posters**. Every version of your poster is printed and stored on its own rack with a label (the deployment URL). The billboard downtown (your domain) just shows whichever rack number you tell it. Changing the billboard takes a second, and if the new poster has a typo, you point back to yesterday's rack. Preview environments are giving reviewers a copy from the new rack before it goes on the billboard. The catch: people who already photographed the old poster (loaded clients) still follow its directions for a while.
+</Callout>
+
+## Interview questions
+
+<QA q="How do immutable deployments make instant rollback possible?">
+Each build is stored under a unique deployment ID and never modified. Production traffic reaches a deployment through a mutable pointer: a domain mapping, a route, or a function alias. Promotion updates that pointer in one metadata write, which is atomic for new requests. Since previous deployments still exist with their assets and function bundles, rolling back is pointing the domain or alias back at the old ID, without rebuilding. Limits: it does not revert database migrations, data, queued messages or external config, and clients that already loaded the bad version may need a reload.
+</QA>
+
+<QA q="How would you set up preview environments per pull request safely?">
+Build each PR with the same pipeline and runtime as production, publish to a unique URL, and post it on the PR. Use **preview-scoped environment variables** with sandbox credentials, never production secrets, especially for PRs from forks. Point the preview at a **per-branch database** created from a sanitised snapshot, or at staging. Protect the URL with SSO. Run end-to-end, visual and performance tests against it as merge gates. Delete branch databases and resources when the PR closes, and set TTLs as a backstop.
+</QA>
+
+<QA q="When should code run in an edge function vs a regional function?">
+Edge functions win when the work needs no central data or only data replicated to the edge: redirects, header rewrites, auth token verification, geolocation, bot checks, A/B bucketing, serving personalised content from a KV store. Regional functions win when the work needs the primary database, especially multiple sequential queries or transactions, or needs a full runtime, long execution, or native libraries. The deciding factor is round trips: an edge function far from the database pays the long-distance latency on every query.
+</QA>
+
+<QA q="How do Lambda versions and aliases enable canary deployments?">
+Publishing a Lambda creates an immutable numbered version. An alias such as `live` points at a version, and callers invoke the alias. The alias can be configured with **weighted routing** to send a percentage of invocations to a second version. CodeDeploy automates this: it shifts weights on a canary or linear schedule, runs pre- and post-traffic hook functions, watches CloudWatch alarms, and moves the alias back on failure. Provisioned concurrency should be configured for the new version first so the shifted traffic does not hit cold starts.
+</QA>
+
+<QA q="Your serverless API takes down Postgres during traffic spikes. What is happening and how do you fix it?">
+Each concurrent execution environment opens its own connection, so a spike or a deploy (which replaces all environments) creates hundreds or thousands of connections, exceeding `max_connections` and exhausting database memory. Fixes: put a **connection pooler** in front (RDS Proxy, PgBouncer in transaction mode, Hyperdrive), keep client pool size per environment at one and create it outside the handler, cap function concurrency, and consider HTTP-based drivers or databases designed for serverless access. Check that the ORM works with transaction pooling (no session-level state).
+</QA>
+
+<QA q="What is version skew in web deployments and how do you handle it?">
+After a deploy, browsers that loaded the old HTML still request old JavaScript chunks and call APIs with old payload shapes, while the server now runs the new version. This causes chunk load errors and failed API or server action calls. Handle it by keeping old hashed assets available, routing requests from a client to the deployment that served it (deployment ID in a header or cookie), keeping APIs backward compatible for at least one release, and reloading the page gracefully on chunk errors or when a new version is detected.
+</QA>
+
+<QA q="What is ISR and how does a deploy affect it?">
+Incremental static regeneration serves pages from the CDN cache and regenerates them in the background when they expire or when the app triggers revalidation for a path or tag. Users always get a fast cached page, at the cost of bounded staleness. A deploy typically starts with fresh caches for the new deployment, so the first requests trigger regeneration and the origin sees extra load. Mitigate by pre-rendering the most popular pages at build, using on-demand revalidation instead of short timers, and ensuring the data sources can absorb the regeneration burst.
+</QA>
+
+<QA q="How should secrets and environment variables be managed on these platforms?">
+Separate **public** variables (prefixed for the browser, visible to anyone) from **server-only** runtime secrets. Scope values per environment so previews use sandbox credentials. Keep high-value secrets in a secrets manager, fetched at runtime with caching or synced by integration, and prefer OIDC-based workload identity over static cloud keys. Remember deployments snapshot env vars, so rotation needs a redeploy or runtime fetching. Validate required variables at build or init, and keep them out of logs.
+</QA>
+
+<Callout type="key">
+On edge and serverless platforms, **deploys are immutable and releases are pointer moves**, which makes previews per PR, atomic promotion and instant rollback cheap. Design around what remains hard: **edge vs regional** placement by distance to data, **pre-warming** new versions to hide cold starts, **weighted aliases or revisions** with alarm-driven rollback, **version skew**, keeping **secrets** server-side and scoped, and **pooling database connections**. Rollback reverts code, not data.
+</Callout>

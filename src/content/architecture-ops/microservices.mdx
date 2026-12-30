@@ -1,0 +1,312 @@
+export const meta = {
+  title: 'Microservices',
+  summary: 'Build an application as small, independently deployable services that each own their data, and pay for it with distributed-systems complexity.',
+  level: 'Core',
+  tags: ['monolith', 'saga', 'database per service', 'API gateway', 'service mesh', 'strangler fig', "Conway's law", 'Kubernetes'],
+  order: 1,
+};
+
+<Callout type="tldr">
+Microservices split one application into **small, loosely coupled services**, each with its own code, data and deploy pipeline, talking over lightweight protocols. You gain **independent scaling and delivery**; you pay with **network calls, distributed data and heavy operational tooling**. Many teams are now landing on a **modular monolith** first.
+</Callout>
+
+## Definition
+
+**Microservices** is an architectural style where an application is built as a collection of **small, independent, loosely coupled services**. Each service:
+
+- Owns **one business capability** (orders, payments, catalog).
+- Owns **its own data and logic**.
+- Communicates with others over **lightweight protocols** (HTTP/REST, gRPC, messaging).
+- Can be developed, deployed and scaled **independently**.
+
+```mermaid
+%% Clients go through a gateway; each service owns its own database
+flowchart LR
+  W([Web]) --> GW{{API gateway}}
+  M([Mobile]) --> GW
+  GW --> US[User service]
+  GW --> OS[Order service]
+  GW --> CS[Catalog service]
+  OS -->|gRPC| PS[Payment service]
+  OS -->|"OrderPlaced event"| K[("Kafka")]
+  K --> IS[Inventory service]
+  K --> NS[Notification service]
+  US --> UDB[("Users · PostgreSQL")]
+  OS --> ODB[("Orders · PostgreSQL")]
+  CS --> CDB[("Catalog · MongoDB")]
+  PS --> PDB[("Payments · PostgreSQL")]
+  IS --> IDB[("Stock · Redis")]
+```
+
+## Why it matters
+
+- **Scalability**: scale only the hot service (search on Black Friday) instead of the whole app.
+- **Agility**: small teams ship their service without coordinating a big release.
+- **Resilience**: a crash in recommendations does not take down checkout, if designed well.
+- **Polyglot**: each service picks the language and database that fits.
+- **Faster delivery**: smaller codebases, faster builds and tests, many deploys per day.
+
+## Key characteristics
+
+- **Single responsibility**: one business capability per service, sized around a bounded context.
+- **Independent deployment**: release one service without redeploying others.
+- **Own database**: no other service reads its tables directly.
+- **Decentralised governance**: teams choose tools within platform guardrails.
+- **Fault isolation**: failures are contained with timeouts, circuit breakers and bulkheads.
+- **Automated DevOps**: CI/CD, infrastructure as code, containers and observability are mandatory, not optional.
+
+## Monolith vs microservices
+
+| Aspect | Monolith | Microservices |
+| --- | --- | --- |
+| Codebase | One codebase | Many small codebases (or a monorepo of services) |
+| Deployment | Deploy everything together | Deploy each service independently |
+| Scalability | Scale the whole app | Scale individual services |
+| Tech stack | One stack | Polyglot per service |
+| Failure impact | One bug can crash everything | Failure isolated to one service (with good design) |
+| Complexity | Simple to run, hard to change at large size | Simple services, complex system (network, data, ops) |
+| Data | One shared database, ACID transactions | Database per service, eventual consistency |
+| Debugging | Stack trace in one process | Distributed tracing across services |
+
+<Compare items={[
+  { title: 'Monolith', tagline: 'One deployable unit', points: ['Fast to start, easy to test end to end', 'Local function calls, ACID transactions', 'Becomes a big ball of mud without discipline', 'Best for small teams and new products'] },
+  { title: 'Modular monolith', tagline: 'One deployable, strong internal boundaries', points: ['Modules with enforced interfaces and owned data', 'No network hops or distributed transactions', 'Easy to extract a module into a service later', 'Shopify’s approach at very large scale'] },
+  { title: 'Microservices', tagline: 'Many independently deployed services', points: ['Independent scaling and team autonomy', 'Network latency and partial failures', 'Needs gateway, discovery, tracing, CI/CD platform', 'Best for many teams and uneven scaling needs'] },
+]} />
+
+## Communication
+
+- **Synchronous**: REST over HTTP or **gRPC** (Protobuf over HTTP/2, faster and typed). Simple, but creates temporal coupling: if the callee is down, the caller fails.
+- **Asynchronous**: events and commands over **Kafka, RabbitMQ or SQS**. Decouples services in time and absorbs spikes, at the cost of eventual consistency.
+- **Service discovery**: services find each other by name (Kubernetes DNS, Consul, Eureka).
+
+Rule of thumb: use sync for queries that need an answer now, async for state changes that others react to. Avoid long synchronous chains (A → B → C → D): availability multiplies down, so four services at 99.9% give roughly 99.6%.
+
+## Data management
+
+### Database per service
+
+Each service owns its data store and exposes it only through its API or events. This keeps services independently deployable, but you lose cross-service joins and ACID transactions. Solutions:
+
+- **API composition** or a **BFF** to join data at read time.
+- **CQRS read models**: services publish events, a query service builds a denormalised view.
+- **Sagas** for multi-step business transactions.
+
+### Saga pattern
+
+A **saga** is a sequence of local transactions. Each step publishes an event or reply; if a step fails, earlier steps are undone with **compensating transactions**.
+
+**Choreography**: services react to each other's events, no central coordinator.
+
+```mermaid
+%% Choreography: each service listens and reacts; failure triggers compensation events
+sequenceDiagram
+  participant O as Order
+  participant P as Payment
+  participant I as Inventory
+  participant S as Shipping
+  O->>P: OrderCreated
+  P->>I: PaymentCompleted
+  I->>S: StockReserved
+  S-->>O: OrderShipped
+  Note over I: If stock reservation fails
+  I-->>P: StockFailed
+  P-->>O: PaymentRefunded
+  Note over O: Order marked cancelled
+```
+
+Here is a checkout saga by choreography where inventory fails after the card was charged, so the earlier steps are undone by compensating events.
+
+<Walkthrough
+  title="Checkout saga by choreography, with compensation"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Web shop', sub: 'checkout page', x: 9, y: 50, kind: 'client' },
+    { id: 'order', label: 'Order service', sub: 'orders DB + outbox', x: 32, y: 50, kind: 'service' },
+    { id: 'bus', label: 'Kafka', sub: 'order-events topics', x: 56, y: 50, kind: 'queue' },
+    { id: 'pay', label: 'Payment service', sub: 'payments DB', x: 84, y: 18, kind: 'service' },
+    { id: 'inv', label: 'Inventory service', sub: 'stock DB', x: 84, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'client', to: 'order', label: 'POST /checkout', detail: 'The order service saves order 981 as PENDING and writes an OrderCreated row to its outbox in the same local transaction. It answers 202 Accepted.' },
+    { from: 'order', to: 'bus', label: 'OrderCreated #981', detail: 'An outbox relay (for example Debezium) publishes the event, so the DB write and the event can never disagree.' },
+    { from: 'bus', to: 'pay', label: 'OrderCreated #981', detail: 'The payment service consumes the event and charges the card with an idempotency key of the order ID, so a redelivered event does not charge twice.' },
+    { from: 'pay', to: 'bus', label: 'PaymentCompleted #981', tone: 'ok', detail: 'The local payment transaction commits and the next event is published.' },
+    { from: 'bus', to: 'inv', label: 'PaymentCompleted #981', detail: 'Inventory reacts by trying to reserve the items for this order.' },
+    { from: 'inv', to: 'inv', label: 'reserve SKU-7 x2: 0 in stock', tone: 'bad', detail: 'The local transaction fails. There is no global rollback, so the saga must undo the earlier steps itself.' },
+    { from: 'inv', to: 'bus', label: 'StockReservationFailed #981', tone: 'warn', detail: 'Inventory publishes a failure event instead of throwing an error at anyone.' },
+    { from: 'bus', to: 'pay', label: 'StockReservationFailed #981', detail: 'Payment runs its compensating transaction: refund the charge. Compensation is a new business action, not an undo of the old row.' },
+    { from: 'pay', to: 'bus', label: 'PaymentRefunded #981', tone: 'warn', detail: 'The refund is published so the order service can finish the saga.' },
+    { from: 'bus', to: 'order', label: 'PaymentRefunded #981', tone: 'ok', detail: 'The order moves to CANCELLED and the customer is notified. Every service is consistent again, eventually.' },
+  ]}
+/>
+
+**Orchestration**: a central orchestrator tells each service what to do and handles compensation.
+
+```mermaid
+%% Orchestration: one coordinator drives steps and compensations
+flowchart TB
+  Orc{{"Order saga orchestrator"}}
+  Orc -->|"1. Reserve stock"| I[Inventory]
+  Orc -->|"2. Charge card"| P[Payment]
+  Orc -->|"3. Create shipment"| S[Shipping]
+  P -.->|"charge failed"| Orc
+  Orc -.->|"compensate: release stock"| I
+  Orc -.->|"compensate: cancel order"| O[Order]
+```
+
+| | Choreography | Orchestration |
+| --- | --- | --- |
+| Control | Decentralised, event-driven | Central coordinator |
+| Coupling | Services know events, not each other | Orchestrator knows all steps |
+| Visibility | Flow is spread across services, hard to follow | Flow defined in one place |
+| Best for | Few steps, simple flows | Many steps, complex compensation |
+| Tools | Kafka, SNS/SQS, EventBridge | Temporal, AWS Step Functions, Camunda |
+
+## Supporting infrastructure
+
+- **API gateway**: single entry for clients; auth, rate limiting, routing, aggregation (Kong, AWS API Gateway, Spring Cloud Gateway).
+- **Service discovery**: Kubernetes DNS, Consul, Eureka.
+- **Config management**: centralised config and secrets (Spring Cloud Config, Consul KV, Vault, Kubernetes ConfigMaps/Secrets).
+- **Observability**: logs (ELK / Fluentd), metrics (Prometheus / Grafana), tracing (Jaeger / Zipkin, OpenTelemetry).
+- **Resilience**: circuit breakers, retries, timeouts, bulkheads (Hystrix, now in maintenance, replaced by **Resilience4j**; or the service mesh).
+- **Service mesh**: sidecar or ambient proxies for mTLS, retries and traffic shifting (Istio, Linkerd).
+- **Containers and orchestration**: Docker and Kubernetes for packaging, scheduling and autoscaling.
+
+## Migrating: the Strangler Fig
+
+Do not rewrite a monolith in one go. Put a routing layer in front, carve out one capability at a time, and route its traffic to the new service until the monolith withers.
+
+```mermaid
+%% Strangler fig: the facade shifts routes from the monolith to new services over time
+flowchart LR
+  C([Clients]) --> F{{"Routing facade / API gateway"}}
+  F -->|"/catalog (moved)"| CAT[Catalog service]
+  F -->|"/payments (moved)"| PAY[Payment service]
+  F -->|"everything else"| MONO["Legacy monolith"]
+  MONO -.->|"data sync / CDC"| CAT
+  classDef legacy stroke-dasharray: 4 4
+  class MONO legacy
+```
+
+## Conway's law
+
+'Organisations design systems that mirror their communication structure.' Service boundaries follow team boundaries whether you plan it or not. The **inverse Conway manoeuvre** shapes teams first (one team per business domain, owning its services end to end) to get the architecture you want. Amazon's **two-pizza teams** are the classic example.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Independent scaling of hot services',
+    'Independent deployments and faster delivery',
+    'Fault isolation when designed with timeouts and circuit breakers',
+    'Team autonomy and clear ownership',
+    'Freedom to choose the right tech per service',
+  ]}
+  cons={[
+    'Distributed system problems: latency, partial failure, retries',
+    'No cross-service ACID transactions; sagas and eventual consistency',
+    'Heavy operational overhead: CI/CD, observability, platform team',
+    'Harder testing and debugging across service boundaries',
+    'Risk of a distributed monolith if services are tightly coupled',
+  ]}
+/>
+
+## Best practices
+
+- **Start with a modular monolith** unless you have clear scaling or team-size reasons; extract services when boundaries are proven.
+- Draw boundaries around **business domains** (Domain-Driven Design bounded contexts), not technical layers.
+- **Database per service**; share data through APIs and events, never shared tables.
+- Prefer **async events** for cross-service state changes; use the **outbox pattern** to publish reliably.
+- Every call gets a **timeout**, bounded **retries with backoff**, and a **circuit breaker**.
+- Make APIs **backward compatible** and version contracts; use consumer-driven contract tests.
+- Invest early in **observability**: correlation IDs, distributed tracing, centralised logs, dashboards per service.
+- Automate everything: CI/CD per service, infrastructure as code, canary or blue-green deploys.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix**: moved from a monolithic DVD-era app to hundreds of microservices on AWS after a 2008 database corruption outage; built Eureka, Hystrix and Zuul along the way.
+- **Amazon**: **two-pizza teams**, each owning services end to end, communicating only through APIs.
+- **Uber**: grew to thousands of microservices, then introduced **Domain-Oriented Microservice Architecture (DOMA)** in 2020, grouping services into domains with single gateways, a move toward larger 'macroservices'.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Modular monolith comeback**: in 2023 Amazon **Prime Video** described moving its video-quality monitoring service from a distributed Step Functions and Lambda design to a single process on ECS, cutting infrastructure cost by about 90%. **Shopify** runs one of the largest Rails codebases as a modular monolith with enforced boundaries (Packwerk). The lesson: choose the deployment granularity that fits the problem.
+- **Platform engineering**: internal developer platforms (often built on **Backstage**, a CNCF project from Spotify) provide golden paths for creating, deploying and observing services, taming microservice overhead.
+- **Dapr** (graduated in CNCF in 2024) offers sidecar building blocks for state, pub/sub, service invocation and workflows behind portable APIs.
+- **Durable execution for sagas**: **Temporal** (and newer options like Restate and DBOS) let you write a saga as ordinary code that survives crashes, retries steps and runs compensations, replacing hand-built state machines.
+- **Ambient / sidecarless service mesh** (Istio ambient GA in 2024) lowers the per-pod cost of running a mesh.
+</Callout>
+
+## Comparison with related concepts
+
+| | API gateway | Service mesh |
+| --- | --- | --- |
+| Traffic | North-south (clients to services) | East-west (service to service) |
+| Location | Edge of the system | Sidecar or node proxy next to every service |
+| Concerns | Auth, rate limits, routing, aggregation, API keys | mTLS, retries, timeouts, traffic splitting, telemetry |
+| Examples | Kong, AWS API Gateway, Apigee | Istio, Linkerd, Consul Connect, Cilium |
+
+## Analogy
+
+<Callout type="analogy">
+A **restaurant kitchen**: instead of one cook doing everything (monolith), there are specialist chefs for grill, pastry and salads (services). Each has their own station and ingredients (own database), works independently, and coordinates through order tickets (messages). If the pastry chef is out, mains still go out. But the head chef now needs a good ticket system and communication, or orders get lost (distributed complexity).
+</Callout>
+
+## Interview questions
+
+<QA q="What are microservices and why use them?">
+Microservices is an architectural style where an application is a set of **small, independently deployable services**, each owning one business capability and its own data, communicating over REST, gRPC or messaging. You use them for **independent scaling**, **faster delivery** by autonomous teams, **fault isolation**, and **technology freedom**. They pay off mainly when you have many teams or very uneven scaling needs.
+</QA>
+
+<QA q="What problems do microservices solve, and what challenges do they introduce?">
+**Solve**: monolith deploys that block every team, scaling the whole app for one hot feature, one bug crashing everything, being locked into one tech stack, and slow builds on a huge codebase.
+
+**Introduce**: network latency and partial failures, distributed data and no ACID transactions across services, harder testing and debugging, versioning and contract management, and a large operational burden (CI/CD, discovery, observability, security between services). Without care you get a **distributed monolith**: all the costs, none of the independence.
+</QA>
+
+<QA q="How do microservices communicate?">
+- **Synchronous**: REST/HTTP or **gRPC** for request-response when the caller needs an answer now. Add timeouts, retries and circuit breakers.
+- **Asynchronous**: events or commands via **Kafka, RabbitMQ, SQS** for state changes and workflows, giving loose coupling and buffering.
+- **Service discovery** (Kubernetes DNS, Consul, Eureka) to find instances, and often a **service mesh** to handle mTLS, retries and telemetry.
+
+Prefer async between domains and keep sync call chains short.
+</QA>
+
+<QA q="How do you handle data consistency across microservices?">
+Each service owns its database, so you cannot use one ACID transaction. Use:
+
+- **Saga pattern**: a chain of local transactions with **compensating actions** on failure. **Choreography** uses events (simple, decentralised, hard to trace); **orchestration** uses a coordinator such as Temporal or Step Functions (clear flow, central logic).
+- **Transactional outbox** so a DB change and its event are published atomically.
+- **Idempotent consumers** for at-least-once delivery.
+- Accept **eventual consistency** and design the UX for it (for example 'order pending').
+
+Avoid two-phase commit across services: it blocks and couples availability.
+</QA>
+
+<QA q="How do you scale microservices?">
+Package each service in a **Docker** container and run it on **Kubernetes**. Scale horizontally with the **Horizontal Pod Autoscaler** (CPU, memory or custom metrics such as queue lag via KEDA). Keep services **stateless** so any replica can serve any request, scale databases separately (read replicas, sharding, caching), and use async queues to absorb spikes. Because services are independent, only the hot ones scale.
+</QA>
+
+<QA q="API gateway vs service mesh: what is the difference?">
+An **API gateway** handles **north-south** traffic at the edge: client authentication, rate limiting, routing, request aggregation, API keys and versioning. A **service mesh** handles **east-west** traffic between services via sidecar or node proxies: **mTLS**, retries, timeouts, circuit breaking, traffic splitting and telemetry, without code changes. Most production systems use both: gateway at the edge, mesh inside.
+</QA>
+
+<QA q="How do you monitor microservices?">
+- **Centralised logs** with a correlation or trace ID on every line (ELK, Fluentd, Loki).
+- **Metrics** per service: RED (rate, errors, duration) and resource saturation (Prometheus, Grafana).
+- **Distributed tracing** to follow one request across services (OpenTelemetry, Jaeger, Zipkin).
+- **Health checks** (liveness, readiness), **SLOs** and alerts on user-facing symptoms.
+- Service dependency maps from tracing or the mesh.
+</QA>
+
+<QA q="How would you migrate a monolith to microservices?">
+Use the **Strangler Fig** pattern: put a gateway or routing facade in front of the monolith, pick one well-bounded, high-value capability, build it as a service with its own data, sync data during the transition (CDC or dual reads), route its traffic to the new service, then remove the old code. Repeat. First, modularise the monolith internally so boundaries are clear, and make sure CI/CD and observability are in place before the first extraction.
+</QA>
+
+<Callout type="key">
+Microservices = **independently deployable services that own their data**, traded for distributed-systems complexity. In interviews, compare with monoliths and modular monoliths, explain sync vs async communication, handle consistency with sagas and the outbox, mention gateway, discovery, observability and circuit breakers, and say when you would not use them.
+</Callout>

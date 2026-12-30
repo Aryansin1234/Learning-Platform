@@ -1,0 +1,394 @@
+export const meta = {
+  title: 'Agent Memory & Context Engineering',
+  summary: 'The context window as working memory, short-term compaction, long-term semantic, episodic and procedural memory, vector and graph stores, write and read policies, context engineering, state stores, tenant isolation and forgetting.',
+  level: 'Intermediate',
+  tags: ['agent memory', 'context engineering', 'context window', 'summarization', 'compaction', 'vector memory', 'knowledge graph', 'privacy'],
+  order: 3,
+};
+
+<Callout type="tldr">
+A model is **stateless**: everything an agent "remembers" is text your code puts back into the **context window**, which acts as **working memory**. **Short-term memory** is the current conversation or task transcript, kept in budget by **trimming, summarizing and compacting**. **Long-term memory** lives outside the model in stores: **semantic** (facts about the user or world), **episodic** (what happened in past sessions), and **procedural** (how to do things, learned rules). **Context engineering** is the discipline of choosing, at every step, the smallest set of high-signal tokens that lets the model do the next thing well. Memory must also be **isolated per tenant** and **forgettable** on request.
+</Callout>
+
+## Definition
+
+- **Context window**: the maximum tokens a model can attend to in one call: system prompt, tool definitions, conversation, retrieved data and its own output.
+- **Working memory**: whatever is in the context window right now. It is the only thing the model "sees".
+- **Short-term memory**: state scoped to one session or task, such as the message history, a scratchpad or a todo list.
+- **Long-term memory**: information persisted across sessions in external storage and selectively loaded back.
+- **Context engineering**: designing what goes into the window, in what form and order, and what stays out, at every step of an agent.
+
+Memory in agents is therefore not a model feature but a **data system** you build around the model: a write path (what to store), a store, and a read path (what to retrieve and inject).
+
+## Why it matters
+
+- **Continuity**: users expect the assistant to remember their name, preferences and the project from last week.
+- **Long tasks**: a coding or research agent running for hundreds of steps will exceed any context window without compaction.
+- **Quality**: models tend to use information less reliably as context grows and as relevant facts get buried in the middle of long inputs, so more context is not automatically better.
+- **Cost and latency**: input tokens are billed and slow down every step. In a loop, the same transcript is re-sent each iteration. See [LLM Cost & Latency](#/ai-llm/llm-cost-latency).
+- **Privacy and compliance**: stored memories are personal data with retention, deletion and isolation obligations. See [Privacy & Compliance](#/security/privacy-compliance).
+
+## How it works
+
+### The context window as working memory
+
+Think of the window as a fixed-size desk. Each call, your code lays out:
+
+```mermaid
+%% Typical layout of an agent context window, most stable content first
+flowchart TB
+  subgraph WIN["Context window for one model call"]
+    direction TB
+    S["System prompt: role, rules, output format"]
+    T["Tool definitions"]
+    LT["Retrieved long-term memory: user facts, past episodes"]
+    K["Retrieved knowledge: RAG chunks"]
+    SUM["Summary of older turns"]
+    REC["Recent turns and tool results, verbatim"]
+    TASK["Current goal, todo list, latest user message"]
+  end
+  S --> T --> LT --> K --> SUM --> REC --> TASK
+```
+
+Ordering matters for two reasons. **Stable content first** lets provider **prompt caching** reuse the prefix across steps. **Critical, current content near the end** keeps it close to where the model generates. Tokens and limits are covered in [Tokens, Context & Sampling](#/ai-llm/tokens-context-sampling).
+
+### Short-term memory
+
+The raw transcript grows with every turn and tool result. Strategies to keep it in budget:
+
+| Strategy | How | Good for | Risk |
+| --- | --- | --- | --- |
+| Sliding window | Keep the last N turns | Chat with little long-range dependency | Forgets early constraints |
+| Token budget trim | Drop oldest messages beyond a token limit | Simple bots | Same as above, cuts mid-thought |
+| Tool result clearing | Replace old tool outputs with a short stub once used | Agents with big tool outputs | Model may need to re-fetch |
+| Rolling summary | Periodically summarize older turns into one message | Long conversations | Summaries lose detail and can drift |
+| Compaction | When near the limit, summarize the whole transcript into a structured state and restart from it | Long-running agents | Bad compaction loses the goal or key decisions |
+| Scratchpad / notes file | Agent writes notes or a todo list to a file or state field and re-reads it | Multi-hour tasks | Agent must be prompted to maintain it |
+
+A good compaction prompt asks for **structure**, not prose:
+
+```text
+Summarize this session for your future self. Keep:
+1. The user's original goal and any constraints, verbatim.
+2. Decisions made and why.
+3. Files or records changed, with IDs.
+4. Open questions and the next 3 steps.
+Drop: raw tool outputs, dead ends that taught nothing, pleasantries.
+```
+
+### Long-term memory types
+
+Borrowing from cognitive science, long-term memory is usually split three ways:
+
+| Type | Holds | Example | Typical store | Read pattern |
+| --- | --- | --- | --- | --- |
+| Semantic | Facts and preferences | "User prefers Python, works at Acme, timezone CET" | Key-value or profile document, vector store | Load profile every session, search facts by relevance |
+| Episodic | Past events and interactions | "On Monday we debugged the payments timeout; root cause was pool size" | Vector store of episode summaries with timestamps | Similarity plus recency search |
+| Procedural | How to do things, rules, learned instructions | "Always run the linter before committing in this repo" | Instruction files, system prompt fragments | Loaded into the system prompt |
+
+Procedural memory is often the most valuable and the simplest: many coding agents read a project instructions file (for example an `AGENTS.md` or similar file) at startup, and some let the agent append learned rules to it.
+
+### Vector memory
+
+Store memories as text plus an **embedding**; retrieve by semantic similarity to the current query. See [Embeddings](#/ai-llm/embeddings) and [Vector Databases](#/data-storage/vector-databases).
+
+```python
+from datetime import datetime, timezone
+import math
+
+def score(memory, query_vec, now, w_sim=0.6, w_recency=0.25, w_importance=0.15, half_life_days=30):
+    sim = cosine(memory.vector, query_vec)
+    age_days = (now - memory.created_at).total_seconds() / 86400
+    recency = math.exp(-math.log(2) * age_days / half_life_days)
+    return w_sim * sim + w_recency * recency + w_importance * memory.importance
+
+def recall(store, user_id, query, k=5):
+    q = embed(query)
+    candidates = store.search(vector=q, filter={"user_id": user_id}, top_k=50)   # tenant filter is mandatory
+    now = datetime.now(timezone.utc)
+    ranked = sorted(candidates, key=lambda m: score(m, q, now), reverse=True)
+    return ranked[:k]
+```
+
+The blend of **similarity, recency and importance** comes from the Generative Agents paper (Park et al., 2023) and is widely copied. The weights are tuning knobs, not constants.
+
+Weaknesses: pure similarity cannot answer "what did we decide last", struggles with updates ("moved from London to Berlin" leaves both facts), and retrieves near-duplicates. Mitigations: timestamps, update-in-place for facts, deduplication on write, and hybrid search with keywords.
+
+### Knowledge graph memory
+
+Store memories as **entities and relationships** (user WORKS_AT Acme, Acme USES Postgres). Good for multi-hop questions and for keeping one canonical value per fact. Several memory libraries combine a vector store for recall with a graph for relations, and some add time validity to edges so outdated facts are marked rather than deleted. See [Graph Databases](#/data-storage/graph-databases).
+
+```mermaid
+%% A small memory graph with time-stamped relationships
+erDiagram
+  USER ||--o{ FACT : has
+  USER ||--o{ EPISODE : took_part_in
+  EPISODE ||--o{ FACT : produced
+  ENTITY ||--o{ FACT : about
+  FACT {
+    string id
+    string subject
+    string predicate
+    string object
+    datetime valid_from
+    datetime valid_to
+    float confidence
+  }
+  EPISODE {
+    string id
+    string summary
+    datetime started_at
+    vector embedding
+  }
+```
+
+### Memory write policies
+
+Deciding **what to remember** is harder than storing it. Options:
+
+- **Write everything**: store every turn. Cheap to implement, noisy to retrieve, privacy-heavy.
+- **Extract on the hot path**: the agent has a `remember` tool and decides in-conversation what to save. Immediate, but adds latency and depends on model judgment.
+- **Extract in the background**: after a session (or every N turns), a separate job reads the transcript, extracts candidate facts, deduplicates and reconciles them with existing memory (add, update, delete, ignore). Better quality, no user-facing latency, slight delay.
+- **Explicit only**: store only when the user says "remember this". Most predictable and privacy-friendly.
+
+Reconciliation is the key step: a new fact should **update** a conflicting old one, not sit next to it.
+
+### Memory read policies
+
+- **Always load**: a small profile and procedural rules go into every system prompt.
+- **Retrieve per turn**: search episodic and semantic memory using the latest message (or a rewritten query).
+- **Agentic recall**: expose a `search_memory` tool so the model fetches memories when it decides it needs them. Saves tokens, but the model may not think to look.
+- **Budgeted injection**: cap retrieved memory at a fixed token budget and mark it clearly as background, not instructions.
+
+<Walkthrough
+  title="Memory in one session: read, act, then write in the background"
+  height={320}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'returns next day', x: 8, y: 50, kind: 'user' },
+    { id: 'agent', label: 'Agent host', sub: 'context builder', x: 34, y: 50, kind: 'service' },
+    { id: 'profile', label: 'Profile store', sub: 'semantic KV', x: 60, y: 12, kind: 'db' },
+    { id: 'vec', label: 'Episode index', sub: 'vector store', x: 62, y: 88, kind: 'cache' },
+    { id: 'llm', label: 'LLM', sub: 'model API', x: 90, y: 50, kind: 'external' },
+    { id: 'worker', label: 'Memory worker', sub: 'async extractor', x: 34, y: 92, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'user', to: 'agent', label: 'Continue the migration plan', detail: 'The new session has an empty transcript. The model knows nothing about yesterday.' },
+    { from: 'agent', to: 'profile', label: 'GET profile user=u42', detail: 'Always-load memory: name, preferences, project, coding rules. Small and stable, so it can sit in the cached prefix.' },
+    { from: 'agent', to: 'vec', label: 'search migration plan, user=u42', detail: 'Per-turn retrieval of past episodes, filtered by user ID before similarity ranking.' },
+    { from: 'vec', to: 'agent', label: '2 episode summaries', tone: 'ok', detail: 'Yesterday the user chose a dual-write strategy and listed 3 tables still to migrate.' },
+    { from: 'agent', to: 'llm', label: 'system + profile + episodes + message', detail: 'The context builder assembles a budgeted window, marking memories as background data rather than instructions.' },
+    { from: 'llm', to: 'agent', label: 'Next: migrate orders table', tone: 'ok', detail: 'The model continues exactly where the user left off. Tool calls and results follow in the normal loop.' },
+    { from: 'agent', to: 'worker', label: 'session ended: transcript', detail: 'After the session, the transcript is queued for background extraction so the user sees no extra latency.' },
+    { from: 'worker', to: 'profile', label: 'UPDATE project.status', detail: 'Reconciliation: the fact that 2 tables remain replaces the old fact that 3 remain, rather than adding a conflicting copy.' },
+    { from: 'worker', to: 'vec', label: 'UPSERT episode summary', detail: 'A new episode summary with timestamp and embedding is stored for future recall.' },
+  ]}
+/>
+
+## Context engineering
+
+Prompt engineering asks "how do I phrase this?". Context engineering asks "**what should the model see at this step?**". Principles:
+
+1. **Smallest high-signal set**: every token competes for attention. Remove what does not help the next decision.
+2. **Just-in-time retrieval**: give the agent tools to fetch details (read file, search) instead of pre-loading everything. Keep lightweight references (file paths, IDs, URLs) in context and load content on demand.
+3. **Structured state over transcripts**: a todo list, current plan and key decisions as a compact block beats 50 raw turns.
+4. **Clear tool outputs aggressively**: once a tool result has been used, replace it with a one-line stub.
+5. **Isolate with sub-agents**: a sub-agent can burn 100k tokens exploring and return a 1k-token summary, keeping the parent window clean. See [Multi-Agent Systems](#/agentic-ai/multi-agent-systems).
+6. **Separate data from instructions**: wrap retrieved content in clear delimiters and say it is untrusted. See [Agent Security](#/agentic-ai/agent-security).
+7. **Stable prefix**: keep system prompt and tools byte-identical across steps to benefit from prompt caching; avoid timestamps at the top.
+8. **Measure**: track tokens per step, cache hit rate and task success. Context changes are model changes; run evals.
+
+Common context failure modes, often discussed in practitioner writing:
+
+| Failure | What happens | Fix |
+| --- | --- | --- |
+| Context poisoning | A hallucination or wrong tool result gets into context and is reused as fact | Verify before storing, allow correction, compaction that drops refuted items |
+| Context distraction | Huge history makes the model repeat past actions instead of reasoning | Compaction, tool result clearing |
+| Context confusion | Irrelevant tools or documents steer the model wrong | Fewer tools, better retrieval precision |
+| Context clash | Contradictory information from different steps | Reconcile, keep one canonical state block |
+
+<KeyNumbers items={[
+  { value: '100k-1M+', label: 'Context window sizes of current frontier models, in tokens' },
+  { value: '~0.75', label: 'Rough English words per token' },
+  { value: '5-20%', label: 'Reasonable share of the window to reserve for retrieved memory' },
+  { value: '70-90%', label: 'Window fill level at which many agents trigger compaction' },
+  { value: 'Large', label: 'Discount providers give on cached input tokens compared to uncached' },
+]} />
+
+## State stores
+
+Agent state and memory are different things. **State** is the exact position of a running task (step number, plan, pending tool calls, approvals); **memory** is curated knowledge for future use.
+
+| Need | Store | Notes |
+| --- | --- | --- |
+| Session transcript and agent state | Postgres, DynamoDB, Redis with persistence | Checkpoint after each step so runs can resume. See [Durable Agents](#/agentic-ai/durable-agents) |
+| Hot session cache | Redis | Fast reads of the current window, TTL for idle sessions |
+| Semantic and episodic memory | Vector database or Postgres with pgvector | Metadata filters on tenant and user are required |
+| Relationship memory | Graph database | Multi-hop and temporal facts |
+| Procedural memory | Files in repo, config store | Versioned and reviewable |
+| Large artifacts | Object storage | Store the file, keep a reference in context. See [Object Storage](#/data-storage/object-storage) |
+
+Frameworks such as LangGraph separate these explicitly: a **checkpointer** saves per-thread graph state, and a **store** holds cross-thread long-term memory under namespaces.
+
+## Multi-tenant isolation
+
+A memory leak between users is a data breach, and with embeddings it can be subtle.
+
+- **Partition by tenant and user** at the storage layer: separate namespaces, collections or indexes per tenant, or row-level security in Postgres.
+- **Filter before ranking**: apply `tenant_id` and `user_id` filters inside the vector query, never post-filter results from a shared top-k.
+- **Derive IDs from auth**, not from the model or the prompt. The model should never choose whose memory to read.
+- **Shared caches** (semantic or prompt caches) must include tenant in the key.
+- **Background extractors** must carry tenant context through queues.
+- **Test it**: include cross-tenant retrieval attempts in evals and security tests.
+
+## Forgetting and privacy
+
+```mermaid
+%% Lifecycle of a stored memory
+stateDiagram-v2
+  [*] --> Candidate: extracted from session
+  Candidate --> Stored: passes PII and quality checks
+  Candidate --> Discarded: sensitive or low value
+  Stored --> Updated: newer conflicting fact
+  Updated --> Stored
+  Stored --> Decayed: unused past retention window
+  Stored --> Deleted: user request or account deletion
+  Decayed --> Deleted
+  Deleted --> [*]
+  Discarded --> [*]
+```
+
+- **User visibility**: let users view, edit and delete what the assistant remembers. Major chat assistants offer memory settings for this reason.
+- **Right to erasure**: deletion must reach every copy: primary store, vector index, graph, caches, backups on their schedule, and derived summaries.
+- **Do not store secrets**: redact credentials, payment data and sensitive categories before writing.
+- **Retention and decay**: expire episodic memories after a window; demote unused ones.
+- **Incognito modes**: sessions that neither read nor write long-term memory.
+- **Consent and transparency**: tell users when something was remembered.
+- **Fine-tuning is not memory**: putting user data into model weights makes deletion practically impossible. Keep personal memory in deletable stores.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Continuity across sessions and personalization',
+    'Long tasks become possible beyond one context window',
+    'Smaller, curated context improves quality and cuts cost',
+    'Procedural memory lets agents improve on a project over time',
+    'External stores are inspectable, editable and deletable',
+  ]}
+  cons={[
+    'Bad memories persist and repeat mistakes',
+    'Retrieval misses or surfaces stale facts',
+    'Summaries and compaction lose detail',
+    'Privacy, retention and deletion obligations',
+    'Cross-tenant leakage risk if isolation is sloppy',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use long-term memory** for assistants with returning users, personal preferences, or ongoing projects.
+- **Use compaction and scratchpads** for any agent that can run more than a few dozen steps.
+- **Skip long-term memory** for stateless, one-shot tasks (classify, extract), or where regulations make storage risky. A good RAG index over shared documents may be all you need. See [RAG](#/ai-llm/rag).
+- **Prefer explicit memory** in regulated or sensitive domains.
+
+## Best practices
+
+- Treat memory as a data product: schema, owner, retention, deletion path.
+- Keep an always-loaded profile small and structured.
+- Reconcile on write: update or delete conflicting facts.
+- Timestamp everything and use recency in ranking.
+- Budget the window by section and enforce it in code.
+- Label retrieved memory as data, not instructions.
+- Run extraction asynchronously to protect latency.
+- Log what was retrieved per step so you can debug wrong answers.
+- Evaluate memory: does recall surface the right fact, does the agent use it, does it avoid leaking.
+
+## Common pitfalls
+
+- Assuming a bigger context window removes the need for memory design.
+- Stuffing every past message into a vector store and calling it memory.
+- Post-filtering shared vector results by tenant.
+- Summaries that drop the user's original constraints.
+- Letting the model write procedural rules with no review, which can encode a mistake permanently.
+- Timestamps or random IDs at the top of the prompt, breaking prompt caching every call.
+- No way for users to see or delete memories.
+
+## Real-world examples
+
+<Callout type="example">
+- **Chat assistants** from major providers offer persistent memory of user preferences and past chats, with settings to view, delete or disable it, and temporary chat modes that skip memory.
+- **Coding agents** read project instruction files at startup (procedural memory) and compact long sessions when the window fills.
+- **LangGraph** separates short-term thread state (checkpointers) from long-term memory (stores with namespaces), and its docs use the semantic, episodic and procedural split.
+- **Memory libraries** such as Mem0, Letta (from the MemGPT research project) and Zep provide extraction, storage and retrieval layers; MemGPT popularized treating the context window like an operating system's RAM with paging to external storage.
+- **Generative Agents** (Stanford and Google, 2023) showed memory streams with reflection and retrieval by relevance, recency and importance.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Context engineering** has become the common name for the practice, with emphasis on just-in-time retrieval and compaction rather than ever-larger prompts.
+- **Built-in memory and compaction tools** from model providers and agent SDKs: server-side context editing, automatic clearing of old tool results, and memory tools backed by files.
+- **Very long context windows** of hundreds of thousands to millions of tokens make some memory problems easier, but cost, latency and degraded attention over long inputs keep curation important.
+- **Temporal knowledge graphs** that track when facts became true or stopped being true are gaining use for agent memory.
+- **Memory as a privacy surface**: more attention on user controls, retention policies and memory-specific prompt injection, where malicious content plants false memories.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'RAG', tagline: 'Shared knowledge', points: ['Retrieves from a document corpus', 'Same for all users, curated offline', 'Read-mostly', 'Answers what is true in the docs'] },
+  { title: 'Agent memory', tagline: 'Personal and experiential', points: ['Retrieves what the agent learned', 'Per user or per tenant', 'Written continuously by the agent', 'Answers what happened and what this user wants'] },
+  { title: 'Fine-tuning', tagline: 'Baked into weights', points: ['Changes model behaviour broadly', 'Slow and costly to update', 'Cannot delete a single fact', 'Not suitable for personal memory'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+The context window is a **desk**; long-term memory is a **filing cabinet**; the agent is a consultant who gets a fresh, empty desk at every meeting. Context engineering is the assistant who, before each meeting, pulls only the right folders from the cabinet, puts a one-page summary of last time on top, and clears away papers that are done. A sloppy assistant either brings nothing (the consultant forgets everything) or dumps the whole cabinet on the desk (the consultant cannot find anything). And a client's folder must never end up on another client's desk.
+</Callout>
+
+## Interview questions
+
+<QA q="Why does an agent need memory if the model has a huge context window?">
+Bigger windows cost more per call and slow every step, and the full transcript is re-sent each loop iteration. Models also tend to use facts less reliably as inputs grow and relevant details get buried. Windows still end, and sessions end: nothing persists across sessions without external storage. So you still need compaction for long tasks, long-term stores for continuity, and curation for quality.
+</QA>
+
+<QA q="Explain semantic, episodic and procedural memory with an agent example.">
+- **Semantic**: facts. "The user's main repo uses Postgres 16 and pytest." Stored as profile fields or fact records.
+- **Episodic**: experiences. "Last Tuesday we fixed a flaky test by adding a retry to the fixture." Stored as timestamped episode summaries with embeddings.
+- **Procedural**: how-to. "In this repo always run make lint before committing." Stored as instructions loaded into the system prompt.
+
+Each has different write and read policies: profiles always loaded, episodes retrieved by relevance and recency, procedures loaded at startup.
+</QA>
+
+<QA q="How would you design compaction for a long-running coding agent?">
+Monitor token usage; at a threshold (say 80% of window), call the model with a structured compaction prompt that preserves the original goal and constraints verbatim, decisions with reasons, files changed, open problems and next steps, and drops raw tool output. Replace the transcript with system prompt plus this summary plus the last few turns. Also clear old tool results continuously, maintain a todo list or notes file the agent re-reads, and test compaction with evals that check the agent still completes tasks afterward.
+</QA>
+
+<QA q="What is context engineering and how does it differ from prompt engineering?">
+Prompt engineering focuses on wording instructions. Context engineering decides what information enters the window at every step of a dynamic system: which tools, which retrieved documents, which memories, how much history, in what order and format. Key techniques are just-in-time retrieval, compaction, tool-result clearing, structured state blocks, sub-agent isolation and stable prefixes for caching. It treats the window as a scarce, budgeted resource.
+</QA>
+
+<QA q="How do you decide what an agent should write to long-term memory?">
+Prefer a background extraction job that reads finished sessions, proposes candidate facts and episodes, filters out sensitive data and low-value chatter, and reconciles with existing memory (add, update, delete, ignore). Support explicit "remember this" from users. Use an in-conversation memory tool only where immediacy matters. Score importance, deduplicate, and timestamp everything.
+</QA>
+
+<QA q="How do you prevent one tenant's memories leaking to another?">
+Partition storage by tenant (namespaces, collections or row-level security), apply tenant and user filters inside the vector query rather than after it, derive IDs from authenticated context instead of letting the model choose, include tenant in all cache keys, propagate tenant through async pipelines, and add cross-tenant probes to security tests. Audit retrievals.
+</QA>
+
+<QA q="A user says the assistant remembered something wrong and keeps repeating it. How do you fix the system?">
+Short term: let the user view and delete or edit the memory, and make deletion propagate to the vector index, graph and caches. Systemically: add reconciliation so new facts override old ones, store confidence and source, use recency in ranking, mark facts with validity windows, verify before storing tool-derived facts, and add evals that check memory updates. Log which memories were retrieved per answer to debug.
+</QA>
+
+<QA q="Vector store or knowledge graph for agent memory?">
+A vector store is easy and good for fuzzy recall of episodes and notes. It struggles with updates, contradictions and multi-hop relations. A knowledge graph keeps one canonical value per relationship, supports temporal validity and multi-hop queries, but needs entity extraction and more engineering. Many systems use both: vector for recall, graph for structured facts, plus a simple profile document for always-loaded essentials.
+</QA>
+
+<QA q="How do you handle a user's request to delete everything the assistant knows about them?">
+Delete from all stores: profile, fact tables, vector index entries, graph nodes and edges, session transcripts, caches, and derived summaries that mention them; let backups expire on schedule. Make it a tracked workflow with confirmation and audit. Do not have personal data in fine-tuned weights, since that cannot be selectively deleted. Design the data model with a user ID on every record from day one so deletion is a query, not a search.
+</QA>
+
+<Callout type="key">
+The model forgets everything between calls; memory is a **system you build**: a context window used as a budgeted working memory, compaction for long tasks, and long-term **semantic, episodic and procedural** stores with deliberate **write and read policies**. Put the smallest high-signal context in front of the model, isolate memory per tenant, and make every memory visible and deletable.
+</Callout>

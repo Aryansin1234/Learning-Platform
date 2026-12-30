@@ -1,0 +1,461 @@
+export const meta = {
+  title: 'What AI Agents Are',
+  summary: 'LLM call vs workflow vs agent, the observe-think-act loop, ReAct, planning, tools, memory, stopping conditions, autonomy levels, cost of loops and the classic failure modes.',
+  level: 'Core',
+  tags: ['AI agents', 'agent loop', 'ReAct', 'tool use', 'planning', 'autonomy', 'stopping conditions', 'LLM'],
+  order: 1,
+};
+
+<Callout type="tldr">
+An **AI agent** is a program where a language model **decides what to do next** in a loop: it observes the current state, reasons, picks an action (usually a **tool call**), sees the result, and repeats until it decides the goal is met or a **stopping condition** fires. A plain LLM call answers once. A **workflow** runs LLM calls along a path **you** wrote. An agent chooses its own path at runtime. That flexibility costs latency, tokens and predictability, so the first design question is always: does this task actually need an agent?
+</Callout>
+
+## Definition
+
+- **LLM call**: one request, one response. Text in, text out. No actions in the world.
+- **Workflow**: LLM calls and tools arranged in a fixed, code-defined path (chain, router, fan-out). The control flow lives in your code.
+- **Agent**: an LLM that **dynamically directs its own process and tool use**, choosing the next step based on what it has observed so far. The control flow lives in the model's output.
+
+A useful working definition: an agent is **a model, a set of tools, and a loop**, plus some memory and a way to stop. Everything else (planners, critics, multi-agent teams) is an elaboration on that core.
+
+```mermaid
+%% Three levels of autonomy: who decides the next step
+flowchart LR
+  subgraph L1["LLM call"]
+    A1["Prompt"] --> A2["Model"] --> A3["Answer"]
+  end
+  subgraph L2["Workflow"]
+    B1["Input"] --> B2["Step 1 LLM"] --> B3["Tool"] --> B4["Step 2 LLM"] --> B5["Output"]
+  end
+  subgraph L3["Agent"]
+    C1["Goal"] --> C2["Model decides"]
+    C2 -->|"tool call"| C3["Tool"]
+    C3 -->|"observation"| C2
+    C2 -->|"done"| C4["Answer"]
+  end
+```
+
+## Why it matters
+
+- **Open-ended tasks**: fixing a failing test, researching a question across many sources, or resolving a support ticket cannot be written as a fixed script because the number and order of steps depend on what you find.
+- **Tool leverage**: a model that can search, run code, query a database and call APIs can do far more than one that only writes text.
+- **Product shape**: coding assistants, deep-research features, support bots that take actions, and browser or computer-use agents are all agent loops underneath.
+- **System design interviews**: AI system design rounds increasingly ask candidates to design an agent and defend its loop, tools, memory, guardrails and cost. See [AI System Design Interviews](#/interview-prep/ai-system-design-interviews).
+
+## How it works
+
+### The agent loop: observe, think, act
+
+Every agent, whatever framework it uses, runs some version of this loop:
+
+1. **Observe**: assemble the context: the goal, conversation so far, prior tool results, relevant memory.
+2. **Think**: the model reasons about what to do next. Modern models may do this internally; older prompting styles ask for an explicit "Thought".
+3. **Act**: the model emits either a **tool call** (name plus JSON arguments) or a **final answer**.
+4. **Execute**: your application, not the model, runs the tool and captures the result or error.
+5. **Feed back**: the result is appended to the context as an observation, and the loop repeats.
+
+```mermaid
+%% The core agent loop with its exits
+stateDiagram-v2
+  [*] --> Observe
+  Observe --> Think
+  Think --> Act
+  Act --> ExecuteTool: tool call
+  ExecuteTool --> Observe: result appended
+  Act --> Done: final answer
+  Observe --> Stopped: budget exceeded
+  ExecuteTool --> Stopped: fatal error
+  Done --> [*]
+  Stopped --> [*]
+```
+
+The important design point: **the model only proposes actions**. The host program decides whether to run them, with what permissions, and what to do when they fail. That boundary is where security, cost limits and human approval live.
+
+### ReAct: reasoning and acting interleaved
+
+**ReAct** (from the 2022 paper "ReAct: Synergizing Reasoning and Acting in Language Models") is the pattern that made the loop mainstream. The model alternates:
+
+```text
+Thought: I need the current order status before I can answer.
+Action: get_order(order_id="A-1042")
+Observation: {"status": "shipped", "carrier": "UPS", "eta": "2 days"}
+Thought: The order shipped. I can answer now.
+Final Answer: Your order shipped with UPS and should arrive in about 2 days.
+```
+
+Reasoning helps the model choose good actions; actions ground the reasoning in real data instead of guesses. Today, providers expose **native tool calling** (structured tool-call objects instead of parsing "Action:" text), but the ReAct loop is still what runs underneath. See [Tool Calling & MCP](#/agentic-ai/tool-calling-mcp).
+
+### Planning
+
+Some tasks benefit from thinking ahead before acting:
+
+- **Implicit planning**: the model plans step by step inside the ReAct loop. Simple and adaptive, the default for most agents.
+- **Plan-and-execute**: one call writes a plan (a list of steps), then an executor works through it, re-planning when a step fails or new information appears.
+- **Task decomposition**: break a big goal into sub-goals, sometimes handed to sub-agents. See [Multi-Agent Systems](#/agentic-ai/multi-agent-systems).
+- **Todo lists as state**: many coding agents keep an explicit checklist in context and update it, which keeps long tasks on track.
+
+Explicit plans help with **long horizons** and give humans something to review, but rigid plans go stale quickly. Good agents treat the plan as a living document. Patterns are compared in [Agent Workflow Patterns](#/agentic-ai/agent-workflow-patterns).
+
+### Tools
+
+Tools are how the agent touches the world. Each tool has a **name**, a **description** and an **input schema**. Typical categories:
+
+| Category | Examples | Risk level |
+| --- | --- | --- |
+| Read / retrieve | Web search, vector search, read file, SQL SELECT | Low (but watch data leaks) |
+| Compute | Run Python in a sandbox, calculator, code interpreter | Medium (needs sandboxing) |
+| Write / act | Send email, create ticket, write file, git commit | High (side effects) |
+| Irreversible | Make payment, delete data, deploy to production | Very high (needs human approval) |
+| Delegate | Call a sub-agent, hand off to a human | Depends on the delegate |
+
+Tool quality matters more than prompt cleverness. Clear names, precise descriptions, small focused tools and helpful error messages raise success rates directly.
+
+### Memory
+
+- **Working memory**: the context window itself: goal, recent turns, tool results.
+- **Short-term memory**: the conversation or task transcript, often summarized or compacted when it grows.
+- **Long-term memory**: facts, past episodes and learned procedures stored outside the model (vector store, database) and retrieved when relevant.
+
+The model is stateless between calls. Everything it "remembers" is something your code put back into the prompt. Details in [Agent Memory & Context Engineering](#/agentic-ai/agent-memory).
+
+### Stopping conditions
+
+An agent loop must always have a way out that does not depend on the model behaving. Use several:
+
+- **Natural stop**: the model returns a final answer with no tool calls.
+- **Step budget**: maximum iterations (for example 10 to 50 depending on the task).
+- **Token or cost budget**: stop when cumulative spend passes a limit.
+- **Wall-clock timeout**: protects user-facing latency.
+- **Repetition detection**: the same tool with the same arguments several times in a row means it is stuck.
+- **Explicit finish tool**: a `submit_answer` or `task_complete` tool forces a structured ending.
+- **Human interrupt**: the user or an approval gate can stop it.
+
+## Autonomy levels
+
+Autonomy is a dial, not a switch. A practical scale:
+
+| Level | Who decides | Who acts | Example |
+| --- | --- | --- | --- |
+| 0. Assist | Human | Human | Model drafts a reply, human sends it |
+| 1. Suggest actions | Model proposes | Human approves each | Coding agent asks before every file edit |
+| 2. Act within guardrails | Model | Model, risky actions gated | Agent edits files freely, asks before running shell commands |
+| 3. Supervised autonomy | Model | Model, human reviews outcome | Agent opens a pull request for review |
+| 4. Full autonomy | Model | Model, no review | Background agent auto-resolves low-risk tickets |
+
+Most production systems sit at level 2 or 3. Move up the dial only when evals show the agent is reliable for that task and actions are reversible or cheap to fix.
+
+## A minimal agent loop in Python
+
+This is a complete, framework-free agent. The `call_model` function stands in for any provider SDK that supports tool calling.
+
+```python
+import json
+
+TOOLS = {
+    "get_weather": {
+        "description": "Get current weather for a city. Returns temperature in C and conditions.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "City name, e.g. Paris"}},
+            "required": ["city"],
+        },
+    },
+}
+
+def get_weather(city: str) -> dict:
+    # Real code would call a weather API here.
+    return {"city": city, "temp_c": 18, "conditions": "cloudy"}
+
+IMPLEMENTATIONS = {"get_weather": get_weather}
+
+def run_agent(goal: str, max_steps: int = 8, max_tokens: int = 50_000) -> str:
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant. Use tools when needed."},
+        {"role": "user", "content": goal},
+    ]
+    tokens_used = 0
+    seen_calls = set()
+
+    for step in range(max_steps):
+        response = call_model(messages=messages, tools=TOOLS)   # provider SDK call
+        tokens_used += response.usage.total_tokens
+        messages.append(response.message)                         # keep the assistant turn
+
+        if not response.tool_calls:                               # natural stop
+            return response.message.content
+
+        for call in response.tool_calls:
+            key = (call.name, json.dumps(call.arguments, sort_keys=True))
+            if key in seen_calls:
+                result = {"error": "Duplicate call. You already have this result; use it or try something else."}
+            elif call.name not in IMPLEMENTATIONS:
+                result = {"error": f"Unknown tool {call.name}."}
+            else:
+                seen_calls.add(key)
+                try:
+                    result = IMPLEMENTATIONS[call.name](**call.arguments)
+                except Exception as exc:                          # errors become observations
+                    result = {"error": str(exc)}
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
+
+        if tokens_used > max_tokens:
+            return "Stopped: token budget exceeded."
+
+    return "Stopped: step limit reached without a final answer."
+```
+
+What to notice:
+
+- The loop is about twenty lines. Frameworks add persistence, streaming, tracing and graph structure, not magic.
+- **Errors are returned to the model**, not raised, so it can recover (retry with different arguments, pick another tool).
+- There are **three exits** besides success: step limit, token budget, and the duplicate-call guard nudging the model forward.
+- The **app** executes tools. The model never has direct access to anything.
+
+## Walking through one run
+
+<Walkthrough
+  title="One agent run: answer a question that needs two tools"
+  height={320}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'asks a question', x: 10, y: 50, kind: 'user' },
+    { id: 'host', label: 'Agent host', sub: 'loop + guards', x: 38, y: 50, kind: 'service' },
+    { id: 'llm', label: 'LLM', sub: 'tool calling', x: 70, y: 15, kind: 'external' },
+    { id: 'crm', label: 'Orders API', sub: 'read tool', x: 88, y: 55, kind: 'db' },
+    { id: 'kb', label: 'Policy search', sub: 'retrieval tool', x: 66, y: 88, kind: 'cache' },
+  ]}
+  steps={[
+    { from: 'user', to: 'host', label: 'Can I return order A-1042?', detail: 'The host builds the context: system prompt, tool schemas, and the user message.' },
+    { from: 'host', to: 'llm', label: 'messages + 2 tool schemas', detail: 'Step 1 of the loop. The model sees the goal and the available tools.' },
+    { from: 'llm', to: 'host', label: 'tool_call get_order(A-1042)', detail: 'The model decides it needs facts first. It returns a structured tool call, not an answer.' },
+    { from: 'host', to: 'crm', label: 'GET /orders/A-1042', detail: 'The host validates arguments, checks permissions for this user, and executes the call.' },
+    { from: 'crm', to: 'host', label: 'delivered 12 days ago', tone: 'ok', detail: 'The result is appended to the transcript as a tool message, the observation.' },
+    { from: 'host', to: 'llm', label: 'messages + observation', detail: 'Step 2. The model now knows the delivery date but not the return policy.' },
+    { from: 'llm', to: 'host', label: 'tool_call search_policy(returns)', detail: 'It chooses a second tool. The path was not hard-coded; the model picked it from what it learned.' },
+    { from: 'host', to: 'kb', label: 'search returns window', detail: 'Retrieval returns the relevant policy chunk: returns accepted within 30 days of delivery.' },
+    { from: 'host', to: 'user', label: 'Yes, 18 days left to return', tone: 'ok', detail: 'Step 3. With both facts in context the model returns a final answer with no tool calls, which ends the loop.' },
+  ]}
+/>
+
+## Cost and latency of loops
+
+Loops multiply everything. Each iteration re-sends the growing transcript, so input tokens grow roughly **quadratically** with the number of steps unless you cache or compact.
+
+<KeyNumbers items={[
+  { value: '3-10', label: 'Typical LLM calls for a simple tool-using task' },
+  { value: '20-100+', label: 'Calls for a long coding or research task' },
+  { value: '0.5-5 s', label: 'Rough latency per model call, depending on model and output length' },
+  { value: 'O(n^2)', label: 'Total input tokens over n steps when the full transcript is re-sent each time' },
+  { value: 'p^n', label: 'End-to-end success if each of n steps independently succeeds with probability p' },
+]} />
+
+The last number is the one interviewers like: at 95% per-step reliability, a 10-step task succeeds only about 60% of the time (0.95 to the 10th is roughly 0.60). Reliability per step is the main lever, followed by shortening the path.
+
+Ways to control cost and latency:
+
+- **Prompt caching**: providers cache a stable prefix (system prompt, tool schemas), which is re-sent every step.
+- **Compaction**: summarize old turns and drop raw tool outputs once used.
+- **Model routing**: a small, fast model for easy steps, a strong model for planning. See [LLM Cost & Latency](#/ai-llm/llm-cost-latency).
+- **Parallel tool calls**: one step that fires three independent lookups instead of three sequential steps.
+- **Trim tool outputs**: return the 20 relevant lines, not a 5,000-line log.
+- **Use a workflow** where the path is known. Fixed code is cheaper than a model deciding.
+
+## Variants of agents
+
+| Type | What it does | Typical tools | Example product shape |
+| --- | --- | --- | --- |
+| Conversational tool agent | Answers and acts within a chat | APIs, retrieval | Support assistant that can issue refunds |
+| Coding agent | Reads, edits and tests code | File read/write, shell, search, tests | IDE or terminal coding assistants |
+| Research agent | Gathers and synthesizes information | Web search, fetch, notes | Deep-research report features |
+| Computer / browser use | Operates a GUI through screenshots and clicks | Screenshot, click, type | Agents filling web forms |
+| Background / ambient agent | Runs on triggers without a live user | Queues, APIs, notifications | Triage bot on new tickets or alerts |
+| Multi-agent system | Several agents with roles coordinate | Delegation, shared state | Orchestrator with specialist workers |
+
+## Common failure modes
+
+- **Looping**: calls the same tool repeatedly, or bounces between two states. Fix with duplicate-call detection, step budgets, and error messages that say what to try next.
+- **Tool misuse**: wrong tool, invented arguments, malformed JSON, or calling a write tool when a read was meant. Fix with better descriptions, strict schemas, validation, and fewer overlapping tools.
+- **Hallucinated tools or results**: claims to have done something it did not. Fix by checking actual tool-call logs, not the model's narration.
+- **Goal drift**: wanders off into tangents on long tasks, or forgets the original constraint after many steps. Fix with a todo list in context, restating the goal, and compaction that preserves the goal.
+- **Premature stopping**: declares success without verifying. Fix with a verification step (run the tests, re-read the record).
+- **Context overflow**: huge tool outputs crowd out the instructions. Fix with truncation, summarization and pagination in tools.
+- **Prompt injection**: retrieved web pages or emails contain instructions the model follows. Fix with least-privilege tools and approval gates. See [Agent Security](#/agentic-ai/agent-security).
+- **Error cascades**: one wrong early observation poisons every later step.
+
+```mermaid
+%% Guards wrapped around the loop catch most failure modes
+flowchart TB
+  M["Model proposes action"] --> V{"Valid schema and known tool?"}
+  V -->|no| E1["Return error as observation"]
+  V -->|yes| P{"Allowed for this user and risk level?"}
+  P -->|no| H["Ask human or refuse"]
+  P -->|yes| D{"Duplicate or over budget?"}
+  D -->|yes| S["Stop or nudge"]
+  D -->|no| X["Execute in sandbox"]
+  X --> O["Truncate and append result"]
+  E1 --> M
+  O --> M
+```
+
+## When NOT to use an agent
+
+- **The steps are known**: if you can draw the flowchart, write a workflow. It is cheaper, faster, testable and predictable.
+- **One call is enough**: classification, extraction, summarization and single-shot Q&A with retrieval do not need a loop.
+- **Latency budget is tight**: an interactive autocomplete cannot wait for five model round trips.
+- **Errors are expensive and irreversible**: payments, medical decisions, production deletes. Keep a human in the loop or use deterministic code.
+- **You cannot evaluate it**: without an eval set you will not know whether changes help. See [Agent Evals](#/agentic-ai/agent-evals).
+- **Deterministic logic exists**: do not ask a model to do arithmetic or apply a tax rule when a function can.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Handles open-ended tasks where the number and order of steps are unknown',
+    'Adapts to unexpected results by choosing a different tool or approach',
+    'One general loop can cover many task types with different tools',
+    'Grounds answers in real data through tool calls rather than model memory',
+    'Can verify its own work by running tests or re-reading results',
+  ]}
+  cons={[
+    'Higher latency and cost: many model calls and growing context per task',
+    'Less predictable: the same input can take different paths',
+    'Compounding errors over long horizons',
+    'Harder to test and debug than fixed code paths',
+    'Larger security surface: tools give the model real power, and injected text can steer it',
+  ]}
+/>
+
+## Best practices
+
+- **Start with the simplest thing**: a single call, then a workflow, then an agent only if needed.
+- **Invest in tools**: clear names, precise descriptions with examples, small focused tools, actionable error messages.
+- **Put hard limits in code**: step, token, time and cost budgets that the model cannot override.
+- **Gate risky actions**: human approval for irreversible or high-impact tools, least privilege for everything else.
+- **Trace everything**: log every model call, tool call, argument, result and token count. See [LLMOps & Observability](#/agentic-ai/llmops-observability).
+- **Build an eval set early** from real tasks and failure cases, and run it on every prompt or model change.
+- **Make tools idempotent** where possible so retries are safe. See [Idempotency](#/communication/idempotency).
+- **Keep context lean**: summarize, truncate, and fetch on demand rather than stuffing everything up front.
+- **Persist state** for long tasks so a crash does not lose progress. See [Durable Agents](#/agentic-ai/durable-agents).
+
+## Common pitfalls
+
+- Building a multi-agent system when one agent with good tools would do.
+- Exposing dozens of overlapping tools; the model picks the wrong one.
+- Trusting the model's description of what it did instead of the tool logs.
+- No budget limits, leading to runaway loops and surprise bills.
+- Raising exceptions on tool errors, which kills the run, instead of returning them as observations.
+- Dumping raw HTML or full logs into context.
+- Measuring only final-answer quality and ignoring path quality (steps, cost, unsafe actions attempted).
+
+## Real-world examples
+
+<Callout type="example">
+- **Coding agents** (for example Claude Code, GitHub Copilot's agent mode, Cursor, OpenAI Codex): read the repository, edit files, run tests and iterate until tests pass, with configurable permission levels for shell commands and edits.
+- **Deep research features** in major chat assistants: plan searches, read many sources over minutes, and write a cited report.
+- **Customer support agents**: look up orders, check policy through retrieval, and take bounded actions like issuing refunds under a limit, escalating to humans otherwise.
+- **Computer-use and browser agents**: models that act on screenshots by clicking and typing, offered by several major model providers.
+- **Frameworks**: LangGraph, the OpenAI Agents SDK, Google's Agent Development Kit, CrewAI, AutoGen and LlamaIndex all implement variations of the same loop with tools, memory and tracing.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Native tool calling everywhere**: structured tool calls are now standard across major providers, replacing text parsing of "Action:" lines.
+- **Model Context Protocol (MCP)**: an open protocol, introduced by Anthropic in late 2024 and widely adopted since, that standardizes how agents connect to tools and data sources. See [Tool Calling & MCP](#/agentic-ai/tool-calling-mcp).
+- **Reasoning models**: models that think before answering reduce the need for explicit "Thought:" prompting and improve multi-step planning, at extra latency and token cost.
+- **Context engineering** has become a named discipline: deciding exactly what goes into the window at each step matters more than prompt wording.
+- **Longer-running agents**: background agents that work for many minutes or hours, with checkpoints, durable execution and human review at the end.
+- **Agent-to-agent protocols**, such as Google's A2A, aim to standardize how agents from different vendors delegate to each other.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Workflow', tagline: 'Code decides the path', points: ['Fixed sequence, branches written by you', 'Predictable cost and latency', 'Easy to test step by step', 'Best when the steps are known'] },
+  { title: 'Agent', tagline: 'Model decides the path', points: ['Model picks next action at runtime', 'Variable cost and latency', 'Needs evals, budgets and tracing', 'Best for open-ended tasks'] },
+  { title: 'Chatbot', tagline: 'Model answers, no actions', points: ['One call per turn, maybe with retrieval', 'Cheapest and fastest', 'Cannot change anything in the world', 'Best for Q&A and drafting'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **workflow** is a recipe card: follow steps 1 to 6 in order. An **agent** is a cook who is told "make dinner from what is in the fridge". The cook looks in the fridge (observe), decides what to make (think), chops and tastes (act), and adjusts based on how it tastes (feedback), stopping when dinner is ready or the guests arrive (stopping condition). The kitchen owner still decides which knives the cook may use and asks to be consulted before anything goes in the expensive oven (permissions and approval gates).
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between an LLM call, a workflow and an agent?">
+- **LLM call**: one prompt, one response, no actions.
+- **Workflow**: multiple LLM calls and tools arranged along a path defined in code. The developer controls the flow; the model fills in steps.
+- **Agent**: the model controls the flow, deciding at each step which tool to call or whether to finish, based on observations so far.
+
+The trade-off is control versus flexibility. Workflows are cheaper, faster and testable; agents handle tasks whose steps cannot be known in advance. A strong answer says you start simple and only add autonomy when the task needs it.
+</QA>
+
+<QA q="Walk me through the agent loop and where your code sits in it.">
+1. Build context: system prompt, tool schemas, conversation, relevant memory.
+2. Call the model.
+3. If the response has tool calls, the **host** validates arguments against the schema, checks permissions and budgets, and executes the tools, often in a sandbox.
+4. Append results (or errors) as tool messages.
+5. Repeat until the model returns a final answer or a stopping condition fires.
+
+The model only proposes. The host owns execution, permissions, retries, timeouts, logging and limits. That separation is what makes an agent safe and debuggable.
+</QA>
+
+<QA q="What is ReAct and is it still relevant with native tool calling?">
+ReAct interleaves reasoning ("Thought") with actions and observations, so the model plans its next action based on real results instead of guessing. Native tool calling replaced the text format: the model now emits structured tool-call objects and the API carries results back. The loop structure is identical, so ReAct is still the conceptual core. Reasoning models do much of the "Thought" part internally.
+</QA>
+
+<QA q="How do you stop an agent from looping forever?">
+Layer several guards in code, not in the prompt:
+
+- Maximum steps, tokens, cost and wall-clock time.
+- Duplicate-call detection: same tool and same arguments repeated means stuck; return a nudge or stop.
+- Progress checks: no new information in the last N steps.
+- An explicit finish tool so ending is a clear action.
+- Good error messages that tell the model what to try instead.
+
+When a limit triggers, return a graceful partial result and log the trace for analysis.
+</QA>
+
+<QA q="If each step is 95% reliable, how reliable is a 10-step agent and what do you do about it?">
+Assuming independent failures, 0.95 to the power 10 is about 0.60, so roughly 40% of runs fail somewhere. Levers:
+
+- Raise per-step reliability: better tools, clearer descriptions, strict schemas, stronger model for hard steps.
+- Shorten the path: combine tools, use parallel calls, replace predictable steps with code.
+- Add recovery: errors as observations, retries for transient failures, verification steps.
+- Add checkpoints and human review for long or risky tasks.
+
+This compounding is also why simple workflows often beat agents in production.
+</QA>
+
+<QA q="When would you refuse to use an agent?">
+When the steps are known (write a workflow), when one call suffices, when latency budgets are tight, when actions are irreversible and high stakes without human review, when deterministic logic exists, or when there is no way to evaluate quality. Agents should be justified by task open-endedness, not by trend.
+</QA>
+
+<QA q="How do you control cost and latency in an agent?">
+- Prompt caching of the stable prefix (system prompt and tool schemas).
+- Compaction: summarize old turns, drop raw tool outputs after use.
+- Model routing: small model for routine steps, large model for planning or hard reasoning.
+- Parallel tool calls for independent lookups.
+- Tools that return concise, paginated results.
+- Budgets per task and per tenant, with alerts.
+- Replace predictable sub-paths with fixed code.
+
+Measure cost per successful task, not cost per call.
+</QA>
+
+<QA q="How would you choose the autonomy level for an agent?">
+Based on risk and reversibility of actions and measured reliability. Read-only tools can run freely. Writes that are reversible (draft emails, open a pull request) can run with outcome review. Irreversible or high-impact actions (payments, deletes, deploys) need per-action human approval. Start low, measure with evals and production traces, and raise autonomy per tool as confidence grows.
+</QA>
+
+<QA q="What are the most common agent failure modes in production?">
+Looping, tool misuse (wrong tool or arguments), claiming actions that never happened, goal drift on long tasks, stopping before verifying, context overflow from large tool outputs, prompt injection from retrieved content, and cascading errors from one bad observation. Each has a matching guard: budgets and duplicate detection, schemas and validation, trusting logs over narration, todo lists and compaction, verification steps, truncation, least privilege with approvals, and checkpoints.
+</QA>
+
+<QA q="What does a framework like LangGraph give you over a hand-written loop?">
+The loop itself is small. Frameworks add: explicit graph structure for complex flows, persistence and checkpoints so runs can pause and resume, human-in-the-loop interrupts, streaming of intermediate steps, built-in tracing integration, and multi-agent composition. The cost is abstraction and lock-in. For a simple agent a hand-written loop is often clearer; for long-running, stateful, multi-step systems a framework saves real work.
+</QA>
+
+<Callout type="key">
+Agent = **model + tools + loop + memory + stopping conditions**. The model proposes; your code executes, limits and logs. Use the simplest design that works, put budgets and permissions in code, treat tool design as the main quality lever, and remember that per-step errors compound over long loops.
+</Callout>

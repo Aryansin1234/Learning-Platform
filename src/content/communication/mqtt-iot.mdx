@@ -1,0 +1,471 @@
+export const meta = {
+  title: 'MQTT & IoT Messaging',
+  summary: 'A tiny publish/subscribe protocol built for unreliable networks and small devices: topics, QoS levels, retained messages, last will and persistent sessions.',
+  level: 'Intermediate',
+  tags: ['MQTT', 'IoT', 'pub/sub', 'QoS', 'broker', 'Mosquitto', 'EMQX', 'HiveMQ', 'AWS IoT Core', 'Sparkplug'],
+  order: 12,
+};
+
+<Callout type="tldr">
+**MQTT** is a lightweight publish/subscribe protocol where devices connect over a long-lived TCP connection to a **broker**, **publish** messages to hierarchical **topics** and **subscribe** with wildcards. It was designed for flaky, low-bandwidth links and tiny devices: a 2-byte minimum header, three **QoS** levels (at most once, at least once, exactly once), **retained** messages for "last known value", a **last will** that announces unexpected disconnects, and **persistent sessions** that queue messages while a device is offline. It is the default protocol for IoT telemetry and device control.
+</Callout>
+
+## Definition
+
+**MQTT** (originally MQ Telemetry Transport) is an OASIS standard messaging protocol for the Internet of Things. Clients never talk to each other directly. Every client keeps one connection to a **broker**, and the broker routes each published message to every client whose subscription matches the message's topic.
+
+- **Publisher**: sends a message to a topic, such as `factory/line1/press4/temperature`.
+- **Subscriber**: registers interest in a topic filter, such as `factory/+/+/temperature`.
+- **Broker**: authenticates clients, matches topics, delivers messages, stores sessions and retained messages.
+
+Versions in use today are **MQTT 3.1.1** (OASIS 2014, also ISO/IEC 20922) and **MQTT 5.0** (OASIS 2019). Version 5 adds reason codes, user properties, shared subscriptions, message expiry and more.
+
+## Why it matters
+
+IoT devices are not like web servers:
+
+- They sit on **cellular, satellite, LoRa gateways or weak Wi-Fi**, with high latency and frequent drops.
+- They have **kilobytes of RAM** and run on **batteries**, so every byte and every radio wake-up costs energy.
+- They are usually **behind NAT** or carrier firewalls, so the cloud cannot open a connection to them.
+- There can be **millions** of them, each sending a small message every few seconds.
+
+HTTP request/response is a poor fit: large text headers, a new request per reading, and no way for the server to push a command to a device that is not listening. MQTT inverts this. The device dials out once, keeps the connection open with tiny keep-alive pings, and the broker can push commands down the same connection.
+
+<KeyNumbers items={[
+  { value: '2 bytes', label: 'Minimum MQTT fixed header (PINGREQ is 2 bytes in total)' },
+  { value: '1883 / 8883', label: 'Standard ports: plain TCP and MQTT over TLS' },
+  { value: '1.5x', label: 'Broker drops a client silent for 1.5 times its keep-alive interval' },
+  { value: '256 MB', label: 'Maximum payload size allowed by the protocol' },
+  { value: '3', label: 'QoS levels: 0, 1 and 2' },
+  { value: 'millions', label: 'Concurrent connections a clustered broker can hold' },
+]} />
+
+## How it works
+
+### Architecture
+
+```mermaid
+%% Devices publish telemetry up and receive commands down through one broker
+flowchart LR
+  S1["Sensor: temperature"] -->|"PUBLISH plant/a/temp"| B{{"MQTT broker"}}
+  S2["Sensor: vibration"] -->|"PUBLISH plant/a/vib"| B
+  G["Edge gateway"] -->|"PUBLISH plant/b/#"| B
+  B -->|"SUB plant/+/temp"| D["Dashboard"]
+  B -->|"SUB plant/#"| R["Rules engine"]
+  R -->|"PUBLISH plant/a/cmd"| B
+  B -->|"SUB plant/a/cmd"| S1
+  R --> K[("Kafka / time-series DB")]
+```
+
+The broker decouples publishers and subscribers in three ways:
+
+- **Space**: they do not know each other's addresses.
+- **Time**: with persistent sessions and retained messages, they need not be online at the same moment.
+- **Synchronization**: publishing does not block on subscribers.
+
+### Connection lifecycle
+
+```mermaid
+%% Connect, subscribe, publish, keep alive, disconnect
+sequenceDiagram
+  autonumber
+  participant D as Device
+  participant B as Broker
+  participant A as App
+  D->>B: CONNECT clientId=press4, keepAlive=60, will=plant/a/press4/status offline
+  B-->>D: CONNACK sessionPresent=0
+  A->>B: SUBSCRIBE plant/a/+/temp QoS 1
+  B-->>A: SUBACK granted QoS 1
+  D->>B: PUBLISH plant/a/press4/temp 71.5 QoS 1, packetId 7
+  B-->>D: PUBACK 7
+  B->>A: PUBLISH plant/a/press4/temp 71.5
+  A-->>B: PUBACK
+  D->>B: PINGREQ
+  B-->>D: PINGRESP
+  Note over D,B: connection drops without DISCONNECT
+  B->>A: PUBLISH plant/a/press4/status offline (last will)
+```
+
+Key packets: `CONNECT`, `CONNACK`, `PUBLISH`, `PUBACK`, `PUBREC`, `PUBREL`, `PUBCOMP`, `SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, `PINGREQ`, `PINGRESP`, `DISCONNECT`, and in MQTT 5 `AUTH`.
+
+### Topics and wildcards
+
+Topics are UTF-8 strings split by `/`. They are not created in advance; a topic exists the moment someone publishes to it.
+
+| Filter | Matches | Does not match |
+| --- | --- | --- |
+| `plant/a/press4/temp` | Exactly that topic | `plant/a/press4/temp/raw` |
+| `plant/+/press4/temp` | `plant/a/press4/temp`, `plant/b/press4/temp` | `plant/a/b/press4/temp` |
+| `plant/a/#` | `plant/a`, `plant/a/press4/temp`, anything below | `plant/b/press4` |
+| `#` | Every topic except those starting with `$` | `$SYS/broker/uptime` |
+
+- `+` matches exactly **one level**. `#` matches **any number of levels** and must be last.
+- Topics starting with `$` are reserved. `$SYS/...` exposes broker statistics on many brokers.
+- Wildcards are only for **subscribing**, never for publishing.
+
+Good topic design:
+
+- Go from general to specific: `org/site/area/device/metric`.
+- Put the **device ID** in the topic so ACLs can be written per device: `devices/press4/telemetry`, `devices/press4/commands`.
+- Avoid a leading `/`, spaces and very deep hierarchies. Keep topics short, since they are sent with every message unless MQTT 5 topic aliases are used.
+
+### Quality of Service
+
+QoS is agreed **per hop**: publisher to broker, and broker to each subscriber. The subscriber's granted QoS caps what it receives, so a QoS 2 publish to a QoS 0 subscription is delivered at QoS 0.
+
+```mermaid
+%% Packet exchanges for each QoS level between sender and receiver
+sequenceDiagram
+  participant S as Sender
+  participant R as Receiver
+  rect rgba(120,120,120,0.08)
+  Note over S,R: QoS 0 - at most once
+  S->>R: PUBLISH
+  end
+  rect rgba(120,120,120,0.08)
+  Note over S,R: QoS 1 - at least once
+  S->>R: PUBLISH packetId 7
+  R-->>S: PUBACK 7
+  Note over S: no PUBACK? resend with DUP flag
+  end
+  rect rgba(120,120,120,0.08)
+  Note over S,R: QoS 2 - exactly once
+  S->>R: PUBLISH packetId 8
+  R-->>S: PUBREC 8
+  S->>R: PUBREL 8
+  R-->>S: PUBCOMP 8
+  end
+```
+
+| QoS | Guarantee | Packets | Cost | Typical use |
+| --- | --- | --- | --- | --- |
+| 0 | At most once, may be lost | 1 | Lowest | Frequent sensor readings where the next one replaces a lost one |
+| 1 | At least once, may duplicate | 2 | Low | Most telemetry and commands, with idempotent handlers |
+| 2 | Exactly once between two hops | 4 | Highest, extra round trip and state | Billing counters, commands that must not repeat and cannot be made idempotent |
+
+QoS 2 gives exactly-once **between client and broker**, not end to end into your database. The moment a bridge or app writes the message elsewhere, you are back to needing idempotency. In practice most systems use **QoS 1 plus idempotent consumers**.
+
+### Retained messages
+
+A publish with the **retain flag** is stored by the broker as the last known value for that topic. Any new subscriber immediately receives it. This is how a dashboard that opens at 3 a.m. instantly shows the current state of every device instead of waiting for the next reading.
+
+- Only **one** retained message per topic; a new one replaces it.
+- Publishing an **empty retained payload** deletes it.
+- Use for **state** (`devices/press4/status online`, current config), not for event streams.
+
+### Last will and testament
+
+At `CONNECT` the client may register a **will message**: a topic, payload, QoS and retain flag. If the connection ends **without a clean `DISCONNECT`** (power loss, network drop, keep-alive timeout), the broker publishes the will.
+
+A standard presence pattern:
+
+1. `CONNECT` with will `devices/press4/status` = `offline`, retained.
+2. Right after connecting, publish `devices/press4/status` = `online`, retained.
+3. Before a planned shutdown, publish `offline` and send `DISCONNECT`.
+
+Anyone subscribing to `devices/+/status` always sees an accurate online map. MQTT 5 adds a **will delay interval**, so a quick reconnect cancels the will and avoids flapping.
+
+### Keep-alive
+
+The client declares a keep-alive interval in seconds. If it has nothing to send for that long, it sends `PINGREQ`; the broker answers `PINGRESP`. If the broker hears nothing for 1.5 times the interval, it closes the connection and fires the will. Choosing the interval is a battery versus detection-speed trade-off, and it must be shorter than the idle timeout of any NAT or carrier middlebox on the path.
+
+### Sessions and offline queuing
+
+A **session** is the state the broker keeps per client ID: its subscriptions, QoS 1 and 2 messages not yet acknowledged, and messages that arrived while it was offline.
+
+| Setting | MQTT 3.1.1 | MQTT 5.0 |
+| --- | --- | --- |
+| Start fresh | `cleanSession = true` | `cleanStart = true` |
+| Keep state after disconnect | `cleanSession = false` (kept until the broker discards it) | `sessionExpiryInterval` in seconds |
+| Broker tells client state exists | `sessionPresent` in `CONNACK` | Same |
+
+Persistent sessions let a vehicle drive through a tunnel and still receive the commands sent while it was offline, as long as they were QoS 1 or 2. They also cost broker memory, so set expiry limits and queue caps.
+
+<Walkthrough
+  title="Device presence and a command with QoS 1"
+  height={320}
+  nodes={[
+    { id: 'dev', label: 'Press 4', sub: 'device, cellular', x: 10, y: 50, kind: 'client' },
+    { id: 'brk', label: 'MQTT broker', sub: 'EMQX cluster', x: 45, y: 50, kind: 'queue' },
+    { id: 'dash', label: 'Dashboard', sub: 'SUB devices/+/status', x: 82, y: 18, kind: 'service' },
+    { id: 'ctl', label: 'Control service', sub: 'sends commands', x: 82, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'dev', to: 'brk', label: 'CONNECT will=offline (retained)', detail: 'The device dials out over TLS on port 8883, authenticates with its X.509 certificate, sets keep-alive to 60 s and registers a last will: publish offline to devices/press4/status, retained, if it vanishes.' },
+    { from: 'dev', to: 'brk', label: 'PUBLISH status online (retain)', detail: 'Immediately after CONNACK the device overwrites the retained status with online.' },
+    { from: 'brk', to: 'dash', label: 'status online', tone: 'ok', detail: 'The dashboard, subscribed to devices/+/status, receives the update. A dashboard that connects later would get the retained value at once.' },
+    { from: 'ctl', to: 'brk', label: 'PUBLISH cmd/set-speed QoS 1', detail: 'An operator lowers the press speed. The control service publishes to devices/press4/cmd with QoS 1 and a command ID in the payload.' },
+    { from: 'brk', to: 'dev', label: 'PUBLISH set-speed packetId 12', detail: 'The broker pushes the command down the existing connection. No inbound port on the device is needed, which is why this works behind carrier NAT.' },
+    { from: 'dev', to: 'brk', label: 'PUBACK 12', tone: 'ok', detail: 'The device acknowledges. Had the ack been lost, the broker would resend with the DUP flag, so the device deduplicates by command ID.' },
+    { from: 'dev', to: 'dev', label: 'signal lost, no PINGREQ', tone: 'warn', detail: 'The truck carrying a sensor or the factory network drops. The device sends nothing, not even a ping.' },
+    { from: 'brk', to: 'dash', label: 'will: status offline', tone: 'warn', detail: 'After 90 s (1.5 times keep-alive) the broker gives up on the connection and publishes the will. The retained status flips to offline for everyone.' },
+  ]}
+/>
+
+### Client state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> Disconnected
+  Disconnected --> Connecting: dial TLS + CONNECT
+  Connecting --> Connected: CONNACK success
+  Connecting --> Backoff: refused or timeout
+  Connected --> Connected: PUBLISH / PINGREQ
+  Connected --> Backoff: socket error or missed PINGRESP
+  Connected --> Disconnected: clean DISCONNECT
+  Backoff --> Connecting: wait with jitter
+```
+
+Reconnect with **exponential backoff and jitter**. After a broker restart, a million devices reconnecting at once is a self-inflicted DDoS.
+
+## MQTT 5.0 features
+
+| Feature | What it does | Why it helps |
+| --- | --- | --- |
+| Reason codes | Every ack carries a specific success or error code | Debugging: know why a publish or connect failed |
+| User properties | Key-value metadata on messages, like HTTP headers | Tracing IDs, content types, schema versions |
+| Shared subscriptions | `$share/group/topic`: messages are spread across group members | Load-balance consumers like a work queue |
+| Message expiry | Message is dropped if not delivered in time | Stale commands do not execute hours later |
+| Session expiry | Session lifetime in seconds | Bounded broker memory for offline clients |
+| Topic aliases | Replace a long topic with a small integer per connection | Saves bandwidth on chatty links |
+| Request/response | Response topic and correlation data properties | RPC-like commands without custom conventions |
+| Flow control | `Receive Maximum` limits in-flight QoS 1 and 2 messages | Protects slow devices and brokers |
+| Enhanced auth | `AUTH` packet for challenge-response methods | SCRAM, Kerberos, token refresh |
+| Server disconnect | Broker can send `DISCONNECT` with a reason | Graceful redirects and maintenance |
+
+## Security
+
+- **Always use TLS** (port 8883, or WebSockets over 443 for browsers and restrictive networks).
+- **Authenticate each device** individually: X.509 client certificates (mutual TLS) are standard in cloud IoT; username plus token or password is common elsewhere. Never share one credential across a fleet.
+- **Authorize per topic** with ACLs: a device may only publish to `devices/ID/telemetry` and subscribe to `devices/ID/cmd`, where ID is its own identity. Without this, one compromised device can command every other device.
+- **Disable anonymous access**. Internet scans regularly find open brokers leaking data and accepting commands.
+- **Provision and rotate** credentials at scale with a device registry and just-in-time provisioning.
+- **Validate payloads** in consumers; a device is an untrusted input source.
+
+See [Encryption, TLS and mTLS](#/security/encryption-tls-mtls) and [Zero Trust](#/security/zero-trust).
+
+## Scaling brokers
+
+A single Mosquitto process handles tens of thousands of connections comfortably. Large fleets need clustered brokers:
+
+- **Connection layer**: TLS termination and long-lived connections spread across nodes behind an L4 [load balancer](#/traffic-edge/load-balancers). Sticky routing by client ID helps session locality.
+- **Routing**: the cluster replicates the subscription table so any node knows which node holds each subscriber.
+- **Sessions and retained messages**: stored in memory with replication or in a backing store for durability.
+- **Bridging out**: brokers forward topics to [Kafka](#/communication/kafka-deep-dive), a [time-series database](#/data-storage/time-series-databases) or a stream processor. MQTT handles the device edge; Kafka handles durable, replayable backend streams.
+- **Edge brokers**: a small broker on a factory gateway buffers data during WAN outages and bridges upstream, an example of [edge computing](#/traffic-edge/edge-computing).
+
+Common bottlenecks: fan-out to huge wildcard subscriptions, many persistent sessions with deep offline queues, TLS handshake storms on reconnect, and slow subscribers. Use MQTT 5 flow control, shared subscriptions and queue limits, and protect the backend with [backpressure](#/communication/backpressure).
+
+## Code example
+
+Python with the Eclipse Paho client (2.x API):
+
+```python
+import json, ssl, time
+import paho.mqtt.client as mqtt
+
+DEVICE = "press4"
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    client.publish(f"devices/{DEVICE}/status", "online", qos=1, retain=True)
+    client.subscribe(f"devices/{DEVICE}/cmd", qos=1)
+
+seen = set()
+
+def on_message(client, userdata, msg):
+    cmd = json.loads(msg.payload)
+    if cmd["id"] in seen:          # QoS 1 may redeliver
+        return
+    seen.add(cmd["id"])
+    apply_command(cmd)
+
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=DEVICE, protocol=mqtt.MQTTv5)
+client.tls_set(ca_certs="ca.pem", certfile="press4.crt", keyfile="press4.key", tls_version=ssl.PROTOCOL_TLS_CLIENT)
+client.will_set(f"devices/{DEVICE}/status", "offline", qos=1, retain=True)
+client.on_connect = on_connect
+client.on_message = on_message
+client.reconnect_delay_set(min_delay=1, max_delay=120)
+client.connect("mqtt.example.com", 8883, keepalive=60)
+client.loop_start()
+
+while True:
+    reading = {"ts": time.time(), "temp_c": read_sensor()}
+    client.publish(f"devices/{DEVICE}/telemetry", json.dumps(reading), qos=0)
+    time.sleep(5)
+```
+
+Testing from a terminal with Mosquitto's command-line tools:
+
+```bash
+mosquitto_sub -h localhost -t 'devices/+/status' -v
+mosquitto_pub -h localhost -t 'devices/press4/cmd' -q 1 -m '{"id":"c-91","speed":40}'
+```
+
+## Related IoT protocols
+
+| Protocol | Transport | Model | Best for |
+| --- | --- | --- | --- |
+| MQTT | TCP (TLS, WebSockets) | Pub/sub via broker | Telemetry and commands from many devices |
+| MQTT-SN | UDP, Zigbee and similar | Pub/sub via gateway | Very constrained sensors that cannot run TCP |
+| CoAP | UDP (DTLS) | REST-like request/response, observe | Constrained devices that want REST semantics |
+| AMQP 0-9-1 / 1.0 | TCP | Queues, exchanges, routing | Enterprise messaging, richer routing and transactions |
+| HTTP | TCP | Request/response | Infrequent uploads, firmware download, simple devices |
+| LwM2M | CoAP | Device management model | Remote config and firmware updates for cellular IoT |
+| OPC UA | TCP, also pub/sub over MQTT | Industrial information model | Factory equipment interoperability |
+
+## Real-world examples
+
+<Callout type="example">
+- **Facebook Messenger** used MQTT for its mobile app to keep a persistent, battery-friendly connection for message delivery, a well-known early large-scale use outside classic IoT.
+- **AWS IoT Core** and **Azure IoT Hub** expose MQTT endpoints with X.509 device authentication, per-device policies, device shadows or twins (retained desired and reported state) and rules that route messages to cloud services.
+- **Automotive**: connected-car platforms use MQTT to stream vehicle telemetry and push remote commands such as unlocking doors, relying on persistent sessions to cope with tunnels and parking garages.
+- **Industrial IoT**: factories use **Sparkplug B** on top of MQTT to standardize topic names, payload encoding and birth and death certificates so SCADA systems can discover devices automatically.
+- **Smart home**: Home Assistant and Zigbee2MQTT use a local Mosquitto broker as the hub between sensors, switches and automations.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Tiny overhead: small headers, one long-lived connection, cheap keep-alive',
+    'Works behind NAT: devices dial out, the broker pushes down',
+    'Built-in delivery levels, retained state, last will and offline queuing',
+    'Decouples producers and consumers in space and time',
+    'Huge ecosystem of clients, brokers and managed cloud services',
+  ]}
+  cons={[
+    'Broker is a central dependency that must be clustered and scaled',
+    'No message replay or long retention like Kafka; it is a router, not a log',
+    'Topic ACL design and per-device credentials are easy to get wrong',
+    'Payload format is not defined, so schemas must be agreed separately',
+    'QoS 2 is expensive and still not end-to-end exactly once',
+    'Ordering is only guaranteed per topic per QoS on one connection',
+  ]}
+/>
+
+## When to use and when not to
+
+**Use MQTT when**:
+
+- Many devices send small, frequent messages over unreliable or metered networks.
+- You need to push commands to devices that cannot accept inbound connections.
+- You need presence detection, last known values and offline delivery.
+- Mobile or browser clients need a lightweight push channel (MQTT over WebSockets).
+
+**Prefer something else when**:
+
+- Backend services need durable, replayable streams: use [Kafka](#/communication/kafka-deep-dive) behind the broker.
+- You need complex routing, priorities or transactional work queues between services: use a [message queue](#/communication/message-queues) such as RabbitMQ.
+- Devices upload rarely and need nothing pushed: plain HTTPS is simpler.
+- Very constrained UDP-only sensors: CoAP or MQTT-SN.
+
+## Best practices
+
+- Use **QoS 0** for high-rate readings, **QoS 1** with idempotent handlers for anything that matters, and QoS 2 rarely.
+- Put **device identity in the topic** and enforce ACLs so each device can only touch its own topics.
+- Use **retained messages for state** and the **last will for presence**.
+- Use **unique, stable client IDs**. Two clients with the same ID kick each other off in a loop.
+- Set **session expiry** and **message expiry** (MQTT 5) so offline queues and stale commands do not grow forever.
+- **Reconnect with exponential backoff and jitter**.
+- Pick a compact, versioned **payload format** (JSON for simplicity, Protobuf or CBOR for constrained links) and include a timestamp and message ID.
+- **Bridge to Kafka or a stream processor** for storage and analytics rather than making the broker hold history.
+- Monitor connection counts, message rates, dropped messages, session queue depth and `$SYS` metrics.
+
+### Common pitfalls
+
+- Subscribing a backend to `#` and drowning it in every message on the broker.
+- Retaining event messages, so every new subscriber replays a stale event as if it just happened.
+- Using `cleanSession = false` with random client IDs, leaking thousands of orphan sessions.
+- Keep-alive longer than the NAT timeout, causing silent half-open connections.
+- Assuming QoS 2 makes database writes exactly once.
+
+## What's new
+
+<Callout type="trend">
+- **MQTT 5 is now widely supported** by major brokers (Mosquitto, EMQX, HiveMQ, VerneMQ) and by AWS IoT Core, which added MQTT 5 support in 2022. New projects should default to version 5 for reason codes, expiry and shared subscriptions.
+- **Google Cloud IoT Core was retired in August 2023**, pushing many fleets to self-managed or third-party brokers such as EMQX or HiveMQ, or to other clouds. Azure added an MQTT broker capability to **Azure Event Grid**.
+- **MQTT over QUIC** is offered experimentally by EMQX and NanoMQ, aiming at faster reconnects and better behavior on lossy mobile networks.
+- **Sparkplug** for industrial MQTT has been published as an international standard, ISO/IEC 20237, strengthening MQTT's role in factory systems alongside OPC UA.
+- **Unified Namespace**: an industrial architecture pattern in which a central MQTT broker holds the live, hierarchical state of the whole enterprise, replacing point-to-point integrations.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'MQTT', tagline: 'Device edge pub/sub', points: ['Millions of small, intermittent clients', 'Broker routes and forgets, except retained and session state', 'QoS per hop, last will, keep-alive', 'Topics are dynamic and hierarchical'] },
+  { title: 'Kafka', tagline: 'Durable event log', points: ['Hundreds of backend producers and consumers', 'Messages retained for days, replayable by offset', 'Ordering per partition, consumer groups', 'Heavy clients, not designed for constrained devices'] },
+  { title: 'AMQP / RabbitMQ', tagline: 'Enterprise message broker', points: ['Exchanges and queues with rich routing', 'Per-message acks, dead letters, priorities', 'Heavier protocol than MQTT', 'RabbitMQ also offers an MQTT plugin'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+MQTT is a **radio dispatch room**. Each truck has one open radio channel to dispatch (the broker). Trucks announce on named channels like "north/truck7/location", and anyone tuned to "north/+" hears it. The board on the wall shows each truck's last reported position (retained messages). Every driver has told dispatch in advance "if you lose me, tell everyone I am off the air" (last will). Important orders are repeated until the driver says "copy" (QoS 1).
+</Callout>
+
+## Interview questions
+
+<QA q="Explain the three MQTT QoS levels and when you would use each.">
+- **QoS 0, at most once**: a single `PUBLISH`, no ack. Lost messages are not resent. Use for frequent sensor readings where the next value supersedes a lost one.
+- **QoS 1, at least once**: `PUBLISH` then `PUBACK`. The sender resends until acked, so duplicates are possible. Use for most telemetry and commands, with idempotent handlers (dedupe by message ID).
+- **QoS 2, exactly once**: four-step `PUBLISH`, `PUBREC`, `PUBREL`, `PUBCOMP`. Highest overhead. Use rarely, when duplicates are harmful and the handler cannot be made idempotent.
+
+QoS applies per hop, and a subscriber's granted QoS caps delivery. QoS 2 is exactly once only between client and broker, not into downstream databases.
+</QA>
+
+<QA q="What are retained messages and the last will, and how do they work together?">
+A **retained message** is the last message on a topic published with the retain flag; the broker stores it and sends it immediately to new subscribers. It represents current state.
+
+The **last will** is a message registered at connect time that the broker publishes if the client disconnects ungracefully (network loss, keep-alive timeout).
+
+Together they implement presence: connect with a retained will of `offline` on `devices/ID/status`, publish retained `online` after connecting. Any subscriber, even one joining later, sees the correct status, and it flips to `offline` automatically when the device drops.
+</QA>
+
+<QA q="How does MQTT handle devices that go offline and come back?">
+With **persistent sessions**. The client connects with `cleanSession = false` (3.1.1) or a non-zero `sessionExpiryInterval` (5.0) and a stable client ID. The broker keeps its subscriptions and queues QoS 1 and 2 messages that arrive while it is away. On reconnect, `CONNACK` reports `sessionPresent`, and the broker delivers the queued messages and resumes in-flight acknowledgments.
+
+Limits to set: session expiry, maximum queue length per client, and MQTT 5 message expiry so stale commands are dropped rather than executed late. QoS 0 messages are generally not queued.
+</QA>
+
+<QA q="How do MQTT topic wildcards work, and how should you design topics?">
+`+` matches exactly one level (`site/+/temp` matches `site/a/temp`). `#` matches zero or more levels and must be last (`site/#` matches everything under `site`). Wildcards are only valid in subscriptions. Topics beginning with `$` such as `$SYS` are excluded from `#`.
+
+Design topics from general to specific, include the device ID so ACLs can restrict each device to its own subtree, separate directions (`telemetry` vs `cmd`), avoid leading slashes and keep names short. Version the payload schema rather than encoding versions into every topic.
+</QA>
+
+<QA q="MQTT vs Kafka: why not just connect devices directly to Kafka?">
+Kafka clients are heavy, assume reliable data-centre networks, and Kafka is designed for a modest number of long-lived producers, not millions of intermittently connected devices behind NAT, each needing per-device auth and command push. It also lacks MQTT features like last will, retained state, per-message QoS on flaky links and tiny keep-alives.
+
+The common architecture uses both: devices speak MQTT to a clustered broker at the edge, and the broker (or a connector) bridges topics into Kafka, where messages are retained, replayed and processed by backend services.
+</QA>
+
+<QA q="How do you secure an MQTT deployment with a million devices?">
+- **TLS everywhere**, port 8883 or WebSockets over 443.
+- **Per-device identity**: X.509 certificates issued at manufacturing or via just-in-time provisioning, with a registry to revoke them. No shared credentials.
+- **Topic ACLs** bound to identity: a device publishes only to `devices/ID/telemetry` and subscribes only to `devices/ID/cmd`.
+- **No anonymous access**, and separate credentials for backend services with broader permissions.
+- **Payload validation** and rate limits per client to contain a compromised device.
+- **Rotation** and monitoring: certificate expiry tracking, anomaly detection on connection patterns, audit logs.
+</QA>
+
+<QA q="What happens when a broker restarts and a million devices reconnect at once?">
+A reconnect storm: TLS handshakes saturate CPU, authentication backends get overwhelmed, and sessions are restored simultaneously. Devices that fail retry immediately, making it worse.
+
+Mitigations: clients reconnect with **exponential backoff and jitter**; brokers are **clustered** so one node restart moves only its share of clients; **rolling restarts**; TLS session resumption; connection rate limits at the load balancer and broker; caching auth decisions; and capacity headroom sized for reconnect peaks rather than steady state.
+</QA>
+
+<QA q="What do MQTT 5 shared subscriptions solve?">
+In plain MQTT every subscriber to a topic gets every message, which is fan-out, not load balancing. If you run three instances of a backend consumer, each processes every message.
+
+Shared subscriptions (`$share/groupName/topic/filter`) put subscribers in a group, and the broker delivers each message to **one** member of the group. That turns a topic into a work queue, letting you scale consumers horizontally and survive one instance failing. Ordering across the group is not guaranteed.
+</QA>
+
+<QA q="How does keep-alive work and how do you choose its value?">
+The client declares an interval in `CONNECT`. If it sends nothing for that long, it sends `PINGREQ` and expects `PINGRESP`. The broker closes the connection after 1.5 times the interval of silence and publishes the last will.
+
+Shorter intervals detect dead devices faster but wake the radio more often, costing battery and data. The interval must also be below the idle timeout of NATs and carrier gateways, or connections silently die. Typical values range from 30 seconds to a few minutes; battery devices may prefer longer intervals or connect, publish and disconnect.
+</QA>
+
+<Callout type="key">
+MQTT = **broker-based pub/sub for constrained, unreliable devices**. In interviews cover topics and wildcards, **QoS 0/1/2** (and that QoS 1 plus idempotency is the usual choice), **retained messages** for state, **last will** for presence, **persistent sessions** for offline devices, per-device **TLS identity and topic ACLs**, clustered brokers with backoff on reconnect, and bridging to **Kafka** for durable backend processing.
+</Callout>

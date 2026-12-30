@@ -1,0 +1,373 @@
+export const meta = {
+  title: 'HLD: Design a URL Shortener',
+  summary: 'A full system design walkthrough for a TinyURL or Bitly style service: estimates, APIs, ID generation, caching, storage, analytics and failure modes.',
+  level: 'Intermediate',
+  tags: ['HLD', 'URL shortener', 'base62', 'key generation', 'caching', 'DynamoDB', 'Cassandra', 'Kafka', 'redirects'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A URL shortener maps a long URL to a short code and redirects anyone who visits the code. It is **extremely read-heavy** (about 100 reads per write), so the design centres on **unique short-code generation**, a **key-value store** sharded by code, an aggressive **cache and CDN** for redirects, and an **asynchronous analytics pipeline** so counting clicks never slows the redirect.
+</Callout>
+
+## Definition
+
+A **URL shortener** (TinyURL, Bitly, t.co) takes a long URL such as `https://shop.example.com/products/12345?ref=newsletter&utm_source=email` and returns a short one such as `https://sho.rt/aZ3kP9q`. Visiting the short URL returns an HTTP redirect to the original.
+
+## Step 1: Requirements
+
+### Functional
+
+- Create a short URL for a long URL; optionally with a **custom alias** and an **expiry date**.
+- Redirect a short URL to its long URL.
+- Basic **analytics**: click counts, referrers, countries, devices.
+- Users can list and delete their links (authenticated).
+
+### Non-functional
+
+- **Low redirect latency**: p99 under 50 ms at the edge.
+- **High availability** for redirects (99.99%); a broken redirect breaks every place the link was shared.
+- Short codes must be **unique** and **not guessable in sequence** (to avoid scraping).
+- **Durable**: once created, a link must not be lost.
+- Eventual consistency is fine for analytics; redirects should see a new link within seconds.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 100M new URLs per day, read:write = 100:1, keep links 5 years, about 500 bytes per record (long URL, code, owner, timestamps).
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Write QPS | 100M / 86,400 s | about 1,200 per second (peak 3x: about 3,500) |
+| Read QPS | 1,200 x 100 | about 120K per second (peak about 350K) |
+| URLs in 5 years | 100M x 365 x 5 | about 183 billion |
+| Storage | 183B x 500 B | about 90 TB (plus replication, x3: about 270 TB) |
+| Code length | 62^6 is about 57B (too few); 62^7 is about 3.5 trillion | **7 base62 characters** |
+| Cache | If 1B distinct links are read per day and we cache the hottest 20% | 200M x 500 B, about 100 GB: fits in a Redis cluster |
+
+<KeyNumbers items={[
+  { value: '~1.2K/s', label: 'average writes (100M per day)' },
+  { value: '~120K/s', label: 'average redirects at 100:1' },
+  { value: '~90 TB', label: 'raw storage over 5 years' },
+  { value: '7 chars', label: 'base62 code, 3.5 trillion combinations' },
+  { value: '~100 GB', label: 'cache for the hottest links' },
+]} />
+
+## Step 3: API design
+
+```http
+POST /api/v1/urls
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "longUrl": "https://shop.example.com/products/12345?ref=newsletter",
+  "customAlias": "spring-sale",          // optional
+  "expiresAt": "2027-06-30T00:00:00Z" }  // optional
+
+201 Created
+{ "code": "spring-sale", "shortUrl": "https://sho.rt/spring-sale", "expiresAt": "2027-06-30T00:00:00Z" }
+
+GET /{code}
+302 Found
+Location: https://shop.example.com/products/12345?ref=newsletter
+
+GET /api/v1/urls/{code}/stats?from=2026-12-01&to=2026-12-30
+DELETE /api/v1/urls/{code}
+```
+
+### 301 vs 302
+
+| | 301 Moved Permanently | 302 Found (or 307) |
+| --- | --- | --- |
+| Browser caching | Cached by the browser, often indefinitely | Not cached by default |
+| Load on our servers | Lower: repeat visits skip us | Every click hits us (or the CDN) |
+| Analytics | Repeat clicks are invisible | Every click is counted |
+| Changing the target / expiry | Hard: browsers keep the old redirect | Easy |
+
+Most commercial shorteners use **302** (or 301 with short `Cache-Control`) because analytics and the ability to edit or expire links matter more than the saved requests. `308` and `307` are the method-preserving variants of 301 and 302.
+
+## Step 4: Data model
+
+```text
+Table: urls            (partition key: code)
+  code         string   PK, 7 chars or custom alias
+  long_url     string   up to 2 KB
+  owner_id     string   nullable for anonymous links
+  created_at   timestamp
+  expires_at   timestamp nullable  (TTL attribute)
+
+Table: users_links     (partition key: owner_id, sort key: created_at)
+  owner_id, created_at, code      -- lets a user list their links
+
+Analytics: click events in Kafka, aggregated into a columnar store
+```
+
+The access pattern is a pure **key lookup by code**, with no joins, so a distributed key-value store fits well.
+
+## Step 5: Short-code generation
+
+<Compare items={[
+  { title: 'Hash the long URL', tagline: 'MD5 or SHA-256, take the first 7 base62 chars', points: ['Same URL can map to the same code (dedupe)', 'Collisions possible: must check the DB and re-hash with a salt', 'Extra read on every write', 'Same URL from two users shares a code, which breaks per-user analytics'] },
+  { title: 'Counter + base62', tagline: 'Unique number from a counter, encoded in base62', points: ['No collisions by construction', 'Needs a distributed counter: ranges per server (e.g. ZooKeeper or DB sequence hands out blocks of 1M)', 'Sequential codes are guessable; shuffle bits or use a bijective scramble', 'Very fast'] },
+  { title: 'Pre-generated key service', tagline: 'Offline service fills a pool of unused random codes', points: ['Random, non-guessable codes, no collision check at request time', 'App servers fetch batches into memory', 'Codes in a crashed server batch are lost (acceptable at 3.5T space)', 'Extra component to run and keep highly available'] },
+]} />
+
+A fourth option is a **Snowflake-style ID** (timestamp + machine id + sequence, 64 bits) encoded in base62. It is coordination-free and unique, but produces about 11 characters, longer than needed.
+
+**Recommended**: counter ranges or a key generation service, both giving uniqueness without a per-write collision check. Custom aliases are inserted with a **conditional put** (`attribute_not_exists(code)` in DynamoDB, `IF NOT EXISTS` in Cassandra) and rejected with 409 if taken.
+
+```java
+public final class Base62 {
+    private static final char[] ALPHABET =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray();
+
+    public static String encode(long n) {
+        if (n == 0) return "0";
+        StringBuilder sb = new StringBuilder();
+        while (n > 0) {
+            sb.append(ALPHABET[(int) (n % 62)]);
+            n /= 62;
+        }
+        return sb.reverse().toString();
+    }
+}
+
+/** Each app server leases a block of IDs, so it can mint codes with no coordination per request. */
+public final class RangeIdAllocator {
+    private final RangeStore store;          // e.g. DB row updated with optimistic locking
+    private long next, end;
+
+    public RangeIdAllocator(RangeStore store) { this.store = store; }
+
+    public synchronized long nextId() {
+        if (next >= end) {
+            Range r = store.leaseNextRange(1_000_000);
+            next = r.start(); end = r.end();
+        }
+        return next++;
+    }
+}
+```
+
+## Step 6: High-level architecture
+
+```mermaid
+%% Write path on the left, hot redirect path through CDN and cache, analytics off the critical path
+flowchart LR
+  U([Users]) --> CDN["CDN / edge"]
+  CDN --> LB{{Load balancer}}
+  LB --> API["URL service · stateless"]
+  API --> RC[("Redis cache")]
+  API --> DB[("KV store · DynamoDB or Cassandra · sharded by code")]
+  API --> KGS["Key generation service"]
+  KGS --> KDB[("Unused key pool")]
+  API -- "click events" --> K[["Kafka"]]
+  K --> SP["Stream processor · Flink"]
+  SP --> OLAP[("Analytics store · ClickHouse")]
+  API --> RL["Rate limiter"]
+  SAFE["URL safety scanner"] -.-> API
+```
+
+- **CDN / edge** can cache 302 responses for popular codes for a short time (seconds to minutes) and absorb traffic spikes.
+- **URL service** is stateless and horizontally scaled behind the load balancer.
+- **Redis** holds hot mappings; the **KV store** is the source of truth.
+- **Kafka** decouples click logging from redirects.
+
+## Step 7: Redirect flow
+
+```mermaid
+%% Redirect path: cache-aside with async click logging
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant E as CDN edge
+  participant A as URL service
+  participant C as Redis
+  participant D as KV store
+  participant K as Kafka
+  B->>E: GET /aZ3kP9q
+  alt edge cache hit
+    E-->>B: 302 Location: long URL
+  else miss
+    E->>A: forward
+    A->>C: GET aZ3kP9q
+    alt cache hit
+      C-->>A: long URL
+    else cache miss
+      A->>D: get(code)
+      D-->>A: long URL, expires_at
+      A->>C: SET with TTL
+    end
+    A--)K: click event (async, fire and forget)
+    A-->>E: 302 Location: long URL
+    E-->>B: 302
+  end
+```
+
+Step through the slow path below: a code that is not yet cached at the edge or in Redis, so the request travels all the way to the database once, and every later click is served from cache.
+
+<Walkthrough
+  title="Redirect on a cold code: edge miss, Redis miss, database hit"
+  height={380}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'clicked sho.rt link', x: 9, y: 50, kind: 'client' },
+    { id: 'cdn', label: 'CDN edge', sub: 'nearest PoP', x: 30, y: 20, kind: 'edge' },
+    { id: 'lb', label: 'Load balancer', sub: 'L7', x: 30, y: 80, kind: 'lb' },
+    { id: 'svc', label: 'Redirect service', sub: 'stateless pods', x: 55, y: 50, kind: 'service' },
+    { id: 'redis', label: 'Redis', sub: 'hot mappings', x: 82, y: 15, kind: 'cache' },
+    { id: 'db', label: 'KV store', sub: 'DynamoDB / Cassandra', x: 82, y: 50, kind: 'db' },
+    { id: 'kafka', label: 'Kafka', sub: 'topic: clicks', x: 82, y: 85, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'browser', to: 'cdn', label: 'GET /abc123', detail: 'DNS sends the browser to the nearest edge location. The edge checks its cache for a stored 302 for this code and finds nothing.' },
+    { from: 'cdn', to: 'lb', label: 'GET /abc123 (edge MISS)', tone: 'warn', detail: 'On a miss the edge forwards the request to the origin load balancer.' },
+    { from: 'lb', to: 'svc', label: 'GET /abc123', detail: 'The load balancer picks a healthy redirect pod. Any pod can answer because none of them keep state.' },
+    { from: 'svc', to: 'redis', label: 'GET url:abc123', detail: 'Cache-aside: the service checks Redis before touching the database.' },
+    { from: 'redis', to: 'svc', label: 'nil (miss)', tone: 'warn', detail: 'This code has not been read recently, so it is not in Redis.' },
+    { from: 'svc', to: 'db', label: 'GetItem code=abc123', detail: 'A single key lookup on the partition that owns this code.' },
+    { from: 'db', to: 'svc', label: 'long_url, expires_at', tone: 'ok', detail: 'The service checks that the link has not expired, then writes it to Redis with a TTL so the next click is a cache hit.' },
+    { from: 'svc', to: 'kafka', label: 'produce click (async)', detail: 'A click event with code, time, referrer and country goes to Kafka without waiting for an acknowledgement. Analytics never slow the redirect.' },
+    { from: 'svc', to: 'cdn', label: '302 Location: long URL', tone: 'ok', detail: 'The 302 travels back through the load balancer. The edge may cache it for a few seconds to absorb a viral spike.' },
+    { from: 'cdn', to: 'browser', label: '302 Found', tone: 'ok', detail: 'The browser follows the Location header to the original site. Total time on a cold path is a few tens of milliseconds.' },
+  ]}
+/>
+
+## Step 8: Caching strategy
+
+- **Cache-aside** (lazy loading): read from Redis, on miss read the DB and populate. Links are immutable once created, so invalidation is simple: delete the key on edit, delete or expiry.
+- **Eviction**: LRU (or LFU) with a memory cap; click traffic is heavily skewed, so a small cache gets a high hit ratio.
+- **Hot links**: a viral link can send hundreds of thousands of requests per second to one key. Mitigate with CDN caching, a small **in-process cache** (Caffeine) on each API server, and replicas for hot Redis keys.
+- **Negative caching**: cache "not found" for a short TTL so scanners hammering random codes do not reach the DB.
+- **TTL on cache entries** should never exceed the link's own `expires_at`.
+
+## Step 9: Database choice and sharding
+
+| | NoSQL KV (DynamoDB, Cassandra) | SQL (PostgreSQL, MySQL) |
+| --- | --- | --- |
+| Access pattern fit | Perfect for get-by-key | Fine, but joins and transactions unused |
+| Scale to 90+ TB, 100K+ QPS | Built-in partitioning and replication | Needs manual sharding (Vitess, Citus) |
+| Conditional insert for aliases | Yes (`attribute_not_exists`, `IF NOT EXISTS`) | Yes (unique constraint) |
+| TTL expiry | Native TTL | Needs a cleanup job |
+| Operations | Managed (DynamoDB) or well known (Cassandra) | Familiar, strong tooling |
+
+**Choice**: a KV store. **Shard by `code`** with consistent hashing (built into both). Random codes spread evenly, so there are no hot partitions from writes; hot reads are handled by the cache. Replicate across 3 availability zones and, for global users, replicate to several regions (DynamoDB global tables or multi-DC Cassandra) so redirects are served locally.
+
+## Step 10: Analytics pipeline
+
+- Each redirect emits an event: code, timestamp, referrer, user agent, IP-derived country.
+- Events go to **Kafka** asynchronously (batching producer), never blocking the redirect. If Kafka is unavailable, buffer locally or drop: losing a few clicks is better than failing redirects.
+- **Flink** or Spark Streaming aggregates counts per code per minute; results land in **ClickHouse**, Druid or BigQuery for dashboards.
+- Raw events are kept in object storage (S3) for reprocessing.
+
+## Step 11: Abuse, custom aliases and expiry
+
+- **Rate limiting** per API key and IP on creation (token bucket at the gateway) stops spam floods.
+- **Link safety**: check long URLs against Google Safe Browsing or Web Risk at creation and periodically re-scan; show an interstitial or block flagged links.
+- **Custom aliases**: validate characters and length, reserve words (`api`, `admin`, `login`), and insert with a conditional write.
+- **Expiry**: store `expires_at`; the redirect path checks it and returns **404 or 410 Gone**. Use the database's native TTL to delete old rows lazily, and optionally recycle codes only after a long quarantine (reusing codes can send old links to new, unrelated targets).
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Redis node down | Higher DB load and latency | Redis replicas, in-process cache, DB sized for some miss traffic |
+| KV partition unavailable | Some codes fail to resolve | Multi-AZ replication, quorum reads, CDN serves stale |
+| Key generation service down | New links cannot be created | App servers hold pre-fetched key batches; run KGS redundantly |
+| Kafka down | Analytics gap | Local buffer, drop gracefully; redirects unaffected |
+| Viral hot key | One cache shard overloaded | CDN caching, local cache, key replication |
+| Region outage | Redirects fail in that region | Multi-region replication, DNS or anycast failover |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Redirect code | 302 | 301 saves load but loses analytics and editability |
+| ID generation | Counter ranges or key service | Hashing needs collision checks; Snowflake codes are longer |
+| Storage | KV store sharded by code | SQL needs manual sharding at this size |
+| Cache | Redis cache-aside plus CDN | Write-through adds little since links are read-mostly and immutable |
+| Analytics | Async via Kafka | Synchronous counters add latency and a failure dependency |
+| Consistency | Eventual for analytics, read-your-writes for creator | Strong global consistency costs latency for little benefit |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Redirect path is a single cached key lookup, so it is fast and cheap',
+    'Stateless services and a partitioned KV store scale horizontally',
+    'Analytics are fully decoupled from the critical path',
+    'Pre-allocated IDs avoid collision checks on every write',
+  ]}
+  cons={[
+    'Several moving parts (cache, KGS, Kafka, stream processing) to operate',
+    '302 means every click reaches the CDN or origin',
+    'Eventual consistency: a new link might briefly miss in another region',
+    'Open shorteners attract abuse and need ongoing safety work',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Bitly** serves billions of redirects a month and sells click analytics, which is why it relies on non-permanent redirects.
+- **Twitter / X t.co** wraps every link for analytics and malware checks.
+- **Google's goo.gl** stopped accepting new links in 2019, and in 2025 Google stopped redirecting goo.gl links that had shown no recent activity, a reminder that long-term durability of short links is a product promise.
+- **Cloudflare** customers build shorteners entirely at the edge with Workers and Workers KV.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Edge redirects**: the mapping lives in an edge key-value store (Cloudflare Workers KV, Fastly KV Store, Vercel Edge Config) and redirects are served from the nearest point of presence, with the origin only handling creation and analytics.
+- **Link safety scanning** is standard: Google Safe Browsing and Web Risk APIs, plus ML-based phishing detection, because shortened links are a common phishing vector.
+- **Privacy-aware analytics**: aggregating by country and device rather than storing raw IPs, driven by GDPR and similar laws.
+- **Branded short domains** and QR-code links are now the main commercial use, which raises the bar for long-term availability.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **coat check**. You hand over a bulky coat (the long URL) and get a small numbered tag (the short code). Anyone with the tag gets the coat back instantly. The attendant keeps the most requested coats near the counter (cache), hands out tags from a pre-printed roll so two people never get the same number (key generation service), and a clipboard by the door counts how often each tag is used (analytics) without slowing anyone down.
+</Callout>
+
+## Interview questions
+
+<QA q="Should the redirect use 301 or 302, and why?">
+A **301** is permanent: browsers and proxies cache it, so repeat visits skip your servers. That reduces load but you lose click analytics for repeat visits, and you cannot change or expire the link for users who have it cached. A **302** (or 307) is temporary and not cached by default, so every click reaches you (or your CDN), giving accurate analytics and full control over editing and expiry. Most shorteners choose **302**, using a CDN to absorb the extra traffic. Choose 301 only if you never need analytics or edits.
+</QA>
+
+<QA q="How do you avoid collisions when generating short codes?">
+Avoid them by construction rather than detecting them:
+
+- **Counter + base62**: each server leases a range of IDs from a coordinator (DB sequence, ZooKeeper, etcd), so numbers are unique; scramble them with a bijective function so codes are not sequential.
+- **Key generation service**: pre-generate random unique codes offline and hand them out in batches.
+
+If you hash the URL instead, take the first 7 base62 characters and insert with a **conditional put**; on conflict, append a salt or counter and retry. For custom aliases, a conditional write that fails with 409 if the alias exists.
+</QA>
+
+<QA q="How do you scale reads to hundreds of thousands of redirects per second?">
+- **CDN / edge caching** of 302 responses for short TTLs, so the most popular links never reach the origin.
+- **Redis** cache-aside in front of the DB; the working set (about 100 GB) fits in memory and skewed traffic gives high hit ratios.
+- **In-process caches** (Caffeine) on API servers for the hottest keys.
+- **Stateless API servers** behind a load balancer, auto-scaled.
+- **KV store sharded by code** with replicas; multi-region replication so users read locally.
+- **Negative caching** for unknown codes to block scanners.
+</QA>
+
+<QA q="How do you generate unique IDs across many servers without a bottleneck?">
+Options: **range allocation** (each server leases a block of, say, 1M IDs from a central store and uses it locally, so the coordinator is hit once per million IDs), a **key generation service** that pre-computes codes, or **Snowflake-style IDs** (timestamp, machine id, sequence) generated locally with no coordination. Snowflake is the most decentralised but produces about 64-bit numbers, roughly 11 base62 characters. Range allocation gives short codes with minimal coordination; lost ranges after a crash simply leave gaps, which is fine in a 3.5 trillion space.
+</QA>
+
+<QA q="How do you handle expired links?">
+Store `expires_at` with each mapping. On redirect, check it and return **404 or 410 Gone** (or a branded page) if expired; make sure cache TTLs never outlive the link. Use the database's native TTL (DynamoDB TTL, Cassandra TTL) to delete expired rows lazily in the background, or a periodic cleanup job for SQL. Be careful about **reusing** expired codes: old printed or shared links would suddenly point to unrelated content, so either never reuse or quarantine codes for a long time.
+</QA>
+
+<QA q="How would you add click analytics without slowing down redirects?">
+Emit a click event (code, timestamp, referrer, user agent, country) **asynchronously** to Kafka from the URL service or from CDN logs, using a batching, non-blocking producer. A stream processor (Flink) aggregates per code per time bucket and writes to an OLAP store (ClickHouse, Druid) that serves dashboards. Keep raw events in S3 for reprocessing. The redirect must not depend on the pipeline: if Kafka is down, buffer or drop events. Use 302 redirects so repeat clicks are counted.
+</QA>
+
+<QA q="How do you prevent abuse of the service?">
+Rate-limit link creation per user, API key and IP; require authentication for high volumes; scan target URLs against Safe Browsing or Web Risk on creation and periodically after; block or interstitial flagged links; use non-sequential codes so links cannot be enumerated; apply negative caching and rate limits on redirects to slow scanners; and provide an abuse-report flow that can disable a code instantly (invalidate cache and CDN).
+</QA>
+
+<Callout type="key">
+URL shortener = **unique code generation plus a cached key-value lookup**. In interviews, do the estimates (about 120K reads per second, 7 base62 characters, about 90 TB), pick 302 with reasons, choose counter ranges or a key service for IDs, put a CDN and Redis in front of a sharded KV store, and keep analytics asynchronous via Kafka.
+</Callout>

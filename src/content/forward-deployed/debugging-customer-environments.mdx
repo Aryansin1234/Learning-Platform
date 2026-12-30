@@ -1,0 +1,550 @@
+export const meta = {
+  title: 'Debugging in Customer Environments',
+  summary: 'How forward deployed engineers debug software running inside a customer\'s network without direct access: support bundles, diagnostic CLIs, log collection and screen-share sessions, structured incident triage, proxies and TLS interception, DNS and firewalls, SSO failures, data and scale problems, local reproduction, LLM trace replay and prompt diffs, customer-facing RCAs and a runbook template.',
+  level: 'Intermediate',
+  tags: ['forward deployed', 'debugging', 'support bundle', 'incident triage', 'proxy', 'TLS interception', 'DNS', 'SSO', 'SAML', 'OIDC', 'RCA', 'runbook', 'LLM tracing'],
+  order: 9,
+};
+
+<Callout type="tldr">
+In a customer's environment you usually **cannot SSH in, cannot see their dashboards and cannot change their network**. Debugging becomes a remote, collaborative investigation: ship software that can **diagnose itself** (health checks, a diagnostic CLI, a one-command **support bundle** with redaction), run **structured triage** (impact, timeline, what changed, hypotheses ranked by likelihood and cost to test), and know the usual suspects in enterprise networks: **proxies, TLS interception, DNS, firewalls, idle timeouts**, **SSO misconfiguration**, **data shapes you never saw** and **scale** ten times bigger than your tests. For LLM systems, add **trace replay** and **prompt diffs**. Finish with a clear, blameless, customer-facing **RCA**.
+</Callout>
+
+## Definition
+
+**Debugging in customer environments** is finding and fixing faults in software that runs on infrastructure you do not control: the customer's cloud account, data centre, Kubernetes cluster or laptops, behind their proxies and identity provider, on their data. Access is indirect (through the customer's engineers, screen shares, exported logs), changes need their approval, and every action is visible to the customer.
+
+It is closely related to [Incident Response](#/architecture-ops/incident-response) and [Observability](#/architecture-ops/monitoring), but constrained by access, trust and change control. Deployment models are covered in [Deploying into Customer Environments](#/forward-deployed/customer-environment-deployments).
+
+## Why it matters
+
+- **Most failures in customer deployments are environmental**, not logic bugs: a proxy strips a header, a corporate CA is missing, a firewall closes idle connections, DNS resolves differently inside the VPC.
+- **Time to resolution is trust.** A customer who sees a calm, methodical engineer forgives the bug. One who sees guesswork and "works on my machine" escalates.
+- **Every round trip is expensive.** If each question takes a day for the customer's admin to answer, a ten-question investigation takes two weeks. Tooling that collects everything at once is the biggest lever.
+- **Security constraints are real.** You may not be allowed to see production data, so debugging must work with redacted logs and metadata.
+- **Lessons become product.** Every recurring customer issue is a missing diagnostic, a better error message or a preflight check.
+
+## Debugging without direct access
+
+### Design the product to debug itself
+
+```mermaid
+%% Diagnostic surface built into a customer-hosted product
+flowchart LR
+  subgraph Customer["Customer environment"]
+    ADMIN(["Customer admin"])
+    CLI["diag CLI"]
+    APP["Product services"]
+    HC["/healthz and /readyz"]
+    PRE["Preflight checks"]
+    LOGS[("Local logs and traces")]
+    BUNDLE["Support bundle · redacted tarball"]
+  end
+  subgraph Vendor["Vendor"]
+    UPLOAD["Secure upload portal"]
+    ANALYZE["Bundle analyzers"]
+    FDE(["FDE"])
+  end
+  ADMIN --> CLI
+  CLI --> PRE
+  CLI --> HC
+  CLI --> LOGS
+  APP --> LOGS
+  CLI --> BUNDLE
+  BUNDLE -- "admin uploads" --> UPLOAD
+  UPLOAD --> ANALYZE
+  ANALYZE --> FDE
+```
+
+What to build in from day one:
+
+- **Health and readiness endpoints** that check each dependency (database, object store, identity provider, model endpoint, vector store) and say which one failed and why.
+- **Preflight checks** run before install and on demand: DNS resolution of required hosts, outbound connectivity through the proxy, TLS handshake and certificate chain, clock skew, permissions on cloud resources, Kubernetes version and resources.
+- **A diagnostic CLI** that runs checks and prints human-readable results, so the customer admin can run it and paste the output.
+- **A support bundle command**: one command that collects versions, config (secrets removed), recent logs, events, resource usage, check results and recent traces into a tarball, with **redaction** applied before it leaves the machine, and a manifest the customer can inspect.
+- **Structured logs with correlation IDs**, surfaced in the UI ("Error reference 7f3a..."), so a user can report a specific request.
+- **Verbose mode toggles** at runtime, scoped and time-limited, rather than restarting with debug logging.
+
+For Kubernetes deployments, open-source tooling exists for this pattern, for example the Troubleshoot project from Replicated, which defines preflight checks and support bundle collectors and analyzers in YAML. Standard commands such as `kubectl cluster-info dump`, `kubectl get events` and `kubectl logs --previous` cover the basics.
+
+```bash
+#!/usr/bin/env bash
+# support-bundle.sh: collect diagnostics for vendor support, redacted before export
+set -euo pipefail
+NS="${1:-acme-ai}"
+OUT="bundle-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$OUT"
+
+kubectl -n "$NS" get all,cm,ing,pvc -o wide  > "$OUT/resources.txt"
+kubectl -n "$NS" get events --sort-by=.lastTimestamp > "$OUT/events.txt"
+kubectl -n "$NS" describe pods               > "$OUT/pods-describe.txt"
+
+for p in $(kubectl -n "$NS" get pods -o name); do
+  n="${p#pod/}"
+  kubectl -n "$NS" logs "$p" --all-containers --since=6h      > "$OUT/logs-$n.txt" 2>&1 || true
+  kubectl -n "$NS" logs "$p" --all-containers --previous      > "$OUT/logs-$n-prev.txt" 2>&1 || true
+done
+
+kubectl -n "$NS" exec deploy/api -- /app/diag check --json   > "$OUT/diag.json" || true
+kubectl -n "$NS" exec deploy/api -- /app/diag config --redact > "$OUT/config.txt" || true
+
+# Redact emails, bearer tokens and long keys before anything leaves the cluster
+find "$OUT" -type f -exec sed -E -i.bak \
+  -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<email>/g' \
+  -e 's/(Bearer )[A-Za-z0-9._-]+/\1<token>/g' \
+  -e 's/(sk|key|token)[-_][A-Za-z0-9]{16,}/<secret>/g' {} \;
+find "$OUT" -name '*.bak' -delete
+tar czf "$OUT.tgz" "$OUT"
+echo "Review $OUT/ then upload $OUT.tgz via the support portal"
+```
+
+### Log collection when there is no bundle
+
+- Ask for **exact commands** to run, copy-pasteable, with expected output described. "Can you send logs?" produces a screenshot of the wrong file.
+- Ask for a **time window** and **timezone**, and for logs from both sides of a connection (client and server, app and proxy).
+- Ask for **one failing and one working example** (request ID, user, timestamp). Comparing them is faster than reading everything.
+- Respect their policies: some customers must review logs before sharing, or can only share through their ticketing system.
+
+### Screen-share debugging
+
+Screen shares are high bandwidth but expensive, since the customer's engineer is typing for you.
+
+- **Prepare a plan** before the call: hypotheses and the commands to test each, ordered by information gained per minute.
+- **Narrate and explain** why you ask for each command; you are also teaching their team.
+- **Ask them to type**; never take remote control unless policy allows and they offer, and never ask for their credentials.
+- **Capture everything** and send a written summary after the call with next steps and owners. Propose production changes through their change process rather than applying them on the fly.
+
+## Structured incident triage
+
+When something breaks in a customer environment, start with structure, not with logs.
+
+```text
+TRIAGE CHECKLIST (first 15 minutes)
+1. Impact        Who is affected? All users, one team, one feature? Since when?
+                 Severity using the agreed scale (Sev1 down / Sev2 degraded / Sev3 minor)
+2. Timeline      First report, first error in logs, any deploys or config changes
+3. What changed  Our release? Their change: proxy, IdP, certificates, firewall,
+                 OS patching, data volume, new users, model provider change?
+4. Scope         Reproducible for everyone or specific users, browsers, networks, data?
+5. Mitigate      Is there a safe rollback, feature flag or workaround now?
+6. Hypotheses    List, rank by likelihood x ease of testing, test cheapest first
+7. Comms         Incident channel, single owner, next update time promised
+```
+
+```mermaid
+%% Triage flow: mitigate first, then diagnose
+stateDiagram-v2
+  [*] --> Reported
+  Reported --> Assessed: impact and severity set
+  Assessed --> Mitigating: workaround or rollback exists
+  Assessed --> Investigating: no safe mitigation
+  Mitigating --> Investigating: impact contained
+  Investigating --> Hypothesis: collect bundle and examples
+  Hypothesis --> Investigating: disproved
+  Hypothesis --> Fixing: confirmed
+  Fixing --> Verifying: fix applied with customer approval
+  Verifying --> Investigating: still failing
+  Verifying --> Resolved: customer confirms
+  Resolved --> RCA: within agreed days
+  RCA --> [*]
+```
+
+Habits that matter:
+
+- **Mitigate before you understand**, if a safe option exists: roll back, disable the feature with a flag, route to a fallback model.
+- **"What changed?"** is the most productive question. Customers often do not know their own changes: ask specifically about proxy rules, certificate renewals, IdP policy changes, OS updates and security agents.
+- **Keep a hypothesis log**: hypothesis, evidence for and against, test, result. It avoids going in circles and becomes the RCA timeline.
+- **Change one thing at a time** and record it.
+
+## Network issues
+
+Enterprise networks are the top source of "works in our cloud, fails at the customer" problems.
+
+| Symptom | Likely cause | How to confirm | Typical fix |
+| --- | --- | --- | --- |
+| `certificate verify failed`, `unable to get local issuer certificate` | TLS interception proxy re-signing traffic with a corporate CA | `openssl s_client -showcerts` shows issuer is the corporate CA | Add the corporate CA to the app trust store |
+| Timeouts to external APIs only | Outbound blocked or proxy not configured | `curl -v` with and without `HTTPS_PROXY` | Set proxy env vars, request firewall allow-list |
+| Internal calls broken after proxy set | `NO_PROXY` missing internal hosts or cluster CIDRs | Request goes to proxy in `curl -v` output | Add service domains and CIDRs to `NO_PROXY` |
+| Streaming responses arrive all at once | Proxy or load balancer buffering SSE | Response arrives only at completion | Disable buffering, use heartbeats, or fall back to polling |
+| Long requests fail at a round number of seconds | Idle or request timeout on proxy, LB or firewall | Failures cluster at exactly 60 or 300 s | Raise timeout, send keepalives, make work asynchronous |
+| WebSockets fail to connect | Proxy does not allow Upgrade | 400 or 403 on upgrade request | Proxy rule change or fallback transport |
+| Works by IP, fails by name | DNS: split horizon, private zone, stale cache | `dig` from inside the pod vs from a laptop | Fix private DNS zone or resolver forwarding |
+
+### TLS interception in practice
+
+Many enterprises route outbound HTTPS through a security gateway that decrypts and re-encrypts traffic using a **corporate root CA** installed on managed machines. Your containers do not have that CA, so every TLS call fails. Each runtime reads trust stores differently:
+
+```bash
+# See who actually signed the certificate you receive
+openssl s_client -connect api.model-provider.example:443 \
+  -servername api.model-provider.example -showcerts </dev/null 2>/dev/null \
+  | openssl x509 -noout -issuer -subject -dates
+
+# Check the proxy path and TLS handshake verbosely
+curl -v --proxy "$HTTPS_PROXY" https://api.model-provider.example/health
+
+# Common ways to trust a corporate CA bundle
+export SSL_CERT_FILE=/etc/ssl/certs/corp-ca-bundle.pem        # OpenSSL-based tools, Go on Linux
+export REQUESTS_CA_BUNDLE=/etc/ssl/certs/corp-ca-bundle.pem   # Python requests
+export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corp-ca.pem          # Node.js
+keytool -importcert -alias corp-ca -file corp-ca.pem \
+  -keystore "$JAVA_HOME/lib/security/cacerts" -storepass changeit -noprompt   # Java
+```
+
+Make this a **supported configuration** (a Helm value or config option for an extra CA bundle) rather than a per-customer hack, and never "fix" it by disabling certificate verification.
+
+### DNS and firewalls
+
+- Run DNS checks **from where the software runs** (inside the pod or VM), not from the admin's laptop. Private endpoints often resolve differently inside the VPC.
+- In Kubernetes, check `ndots` and search domains: short names can cause many extra lookups and slow, flaky resolution.
+- Ask for the firewall rule set as **source, destination, port, protocol** and test each with a TCP connect (`nc -vz host 443`) before blaming the app.
+- Keep a published **egress allow-list** (hostnames and ports) in your install docs; it prevents many incidents.
+
+## Auth and SSO issues
+
+| Symptom | Likely cause | Check |
+| --- | --- | --- |
+| SAML "invalid audience" or "recipient mismatch" | Entity ID or ACS URL in the IdP differs from app config | Decode the assertion and compare values exactly, including trailing slash |
+| SAML "assertion not yet valid" or expired | Clock skew between IdP and app hosts | Compare host time with NTP; allow small skew |
+| Signature validation failed after months of working | IdP signing certificate rotated | Compare certificate fingerprint in IdP metadata and app config |
+| User logs in but has no permissions | Group or role attribute missing or renamed | Inspect assertion attributes or ID token claims |
+| Some users have no groups in the token | Group claim limit exceeded; for example Microsoft Entra ID replaces groups with an overage indicator above a limit | Look for overage claims; fetch groups via Graph API or filter groups |
+| OIDC "issuer mismatch" | Tenant-specific vs common issuer URL, or proxy rewriting the host | Compare `iss` in token with configured issuer |
+| Redirect loop after login | Cookie dropped: SameSite, domain, or HTTPS terminated at proxy without forwarded headers | Browser dev tools, check `X-Forwarded-Proto` handling |
+| New employees cannot access | SCIM provisioning failing or not assigned to app | IdP provisioning logs |
+
+```mermaid
+%% SP-initiated SAML login and where it typically breaks
+sequenceDiagram
+  participant B as Browser
+  participant P as Corporate proxy
+  participant A as App · SP
+  participant I as Customer IdP
+  B->>A: GET /app
+  A-->>B: redirect with AuthnRequest
+  B->>I: AuthnRequest, user signs in with MFA
+  I-->>B: signed assertion, audience, groups
+  B->>P: POST assertion to ACS URL
+  P->>A: forwarded, TLS terminated
+  A->>A: check signature, audience, time window
+  Note over A: breaks here on cert rotation, skew, wrong entity ID
+  A-->>B: session cookie
+  Note over B,A: breaks here on SameSite or missing X-Forwarded-Proto
+```
+
+Tools: browser developer tools, a SAML tracer extension to capture assertions, `jwt` decoding (never paste production tokens into public websites), and the IdP's sign-in logs, which the customer's identity team can read for you. Background in [Authentication and Authorization](#/security/authn-authz).
+
+## Data issues
+
+Customer data is always stranger than test data.
+
+- **Encoding and format**: Windows-1252 files labelled UTF-8, BOMs, mixed date formats, decimal commas, scanned PDFs without a text layer.
+- **Shape and size**: a field that is "always" present is null for 3% of records; one customer has a document with 4,000 pages.
+- **Schema drift**: a source system upgrade renames a column; a CDC feed starts sending a new type.
+- **Permissions**: users cannot see results because ACL sync failed, not because search is broken.
+
+Approach: get **one failing record** (or its metadata and a redacted version), reproduce against it, then write a **data profile** job that runs on their side and reports distributions, null rates and outliers without exporting raw data. Add the case to tests and, for AI systems, to the golden set. See [Enterprise Data Integration](#/forward-deployed/enterprise-data-integration).
+
+## Performance at the customer's scale
+
+- **Ask for numbers early**: rows, documents, users, request rates, peak hours. Your test with 10,000 documents says little about their 40 million.
+- **Their hardware and quotas are not yours**: smaller nodes, shared databases, storage with low IOPS, GPU quotas, model provider rate limits on their account.
+- **Find the bottleneck with their metrics**: CPU, memory, disk, network, connection pools, queue depth, and for LLM systems, tokens per minute limits and time to first token.
+- **Classic surprises**: N+1 queries on big tenants, missing indexes on columns only they filter by, full re-indexes triggered by a small change, a single hot partition, a noisy neighbour on shared infrastructure, a virus scanner inspecting every file write.
+- **Reproduce at scale** with synthetic data matching their profile rather than guessing (see [Scalability](#/foundations/scalability)).
+
+## Reproducing locally
+
+The goal is to move the problem from their environment to yours.
+
+1. **Match versions** exactly: product version, config, model and prompt versions, OS and runtime, dependency versions from the bundle.
+2. **Recreate the environment feature that matters**: run a TLS-intercepting proxy locally (for example mitmproxy) to reproduce CA problems, a SAML IdP in a container to reproduce SSO issues, or `tc` to add latency and packet loss.
+3. **Use their data shape**, synthesised from a profile or a redacted sample.
+4. **Write a failing test** before fixing. It proves the fix and prevents regressions.
+5. **When you cannot reproduce**, add targeted instrumentation in a patch release, agree with the customer to deploy it, and collect again.
+
+```yaml
+# docker-compose for reproducing a customer network: corporate proxy with TLS interception
+services:
+  proxy:
+    image: mitmproxy/mitmproxy
+    command: mitmdump --listen-port 8080
+    volumes: ["./mitm-ca:/home/mitmproxy/.mitmproxy"]
+  app:
+    image: acme/ai-app:4.12.3          # exact version from the support bundle
+    environment:
+      HTTPS_PROXY: http://proxy:8080
+      NO_PROXY: localhost,db,vector
+      EXTRA_CA_BUNDLE: /certs/mitmproxy-ca-cert.pem   # remove to reproduce the failure
+    volumes: ["./mitm-ca:/certs:ro"]
+    depends_on: [proxy]
+```
+
+## LLM-specific debugging
+
+LLM systems add non-determinism and many moving parts: prompt templates, retrieved context, tools, model versions and sampling settings. Debugging needs **traces** that capture all of them (see [LLMOps Observability](#/agentic-ai/llmops-observability)).
+
+### Trace replay
+
+Record, for every request: prompt template ID and version, fully rendered messages, retrieved chunk IDs and scores, tool calls with inputs and outputs, model name and version, parameters (temperature, max tokens), and the response. Then you can **replay** the exact call.
+
+```python
+# Replay a production trace locally and diff against a candidate change
+import json, difflib
+
+def load_trace(path):
+    return json.load(open(path))     # exported from the tracing store, PII redacted
+
+def replay(trace, model=None, prompt_override=None, temperature=0.0):
+    msgs = trace["messages"] if prompt_override is None else prompt_override(trace)
+    return llm.chat(model=model or trace["model"], messages=msgs,
+                    temperature=temperature, tools=trace.get("tools"))
+
+def prompt_diff(old_msgs, new_msgs):
+    a = "\n".join(m["content"] for m in old_msgs if isinstance(m.get("content"), str))
+    b = "\n".join(m["content"] for m in new_msgs if isinstance(m.get("content"), str))
+    return "\n".join(difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm=""))
+
+t = load_trace("traces/req_7f3a.json")
+print("model", t["model"], "prompt", t["prompt_version"], "chunks", t["retrieved_ids"])
+same = [replay(t)["content"] for _ in range(5)]
+print("stable across 5 runs:", len(set(same)) == 1)
+```
+
+### A debugging checklist for bad LLM outputs
+
+1. **Was the right context there?** Check retrieved chunks. Most RAG "hallucinations" are retrieval misses, stale index entries or permission filters removing the right document.
+2. **Was the context truncated?** Count tokens; long histories or big documents silently push instructions or key passages out (see [Tokens, Context and Sampling](#/ai-llm/tokens-context-sampling)).
+3. **What changed?** Diff prompt template versions, model versions, retrieval config, and tool schemas between a good and a bad period. A **prompt diff** often explains a regression immediately.
+4. **Is it reproducible?** Replay at temperature 0 several times. If outputs vary, the issue may be borderline instructions; if stable, it is deterministic and easier to fix.
+5. **Did a tool return something odd?** Inspect tool outputs; agents faithfully act on bad data, and injected instructions in documents or emails show up here.
+6. **Is it the provider?** Check provider status, error rates, rate limit responses and latency. Some issues are capacity or regional.
+7. **Add the case to the eval set** before fixing, then confirm the fix does not regress others (see [LLM Evals](#/ai-llm/llm-evals)).
+
+<Walkthrough
+  title="Debugging a broken AI assistant at a bank with no direct access"
+  height={410}
+  nodes={[
+    { id: 'user', label: 'Bank analyst', sub: 'reports blank answers', x: 8, y: 20, kind: 'user' },
+    { id: 'admin', label: 'Bank platform admin', sub: 'runs commands', x: 8, y: 80, kind: 'user' },
+    { id: 'app', label: 'Assistant API', sub: 'customer VPC', x: 40, y: 50, kind: 'service' },
+    { id: 'proxy', label: 'Egress proxy', sub: 'TLS inspection', x: 68, y: 20, kind: 'edge' },
+    { id: 'llm', label: 'Model endpoint', sub: 'cloud region', x: 92, y: 20, kind: 'external' },
+    { id: 'fde', label: 'FDE', sub: 'vendor side', x: 68, y: 85, kind: 'user' },
+  ]}
+  steps={[
+    { from: 'user', to: 'app', label: 'answers stop mid-sentence', tone: 'bad', detail: 'Since Monday, answers render a few words and then stop. Short answers work. Sev2: degraded for all users. The FDE opens an incident channel and promises updates every two hours.' },
+    { from: 'fde', to: 'admin', label: 'what changed since Friday?', detail: 'The admin reports no vendor release. After specific questions about proxies and certificates, they find the network team rolled out a new egress proxy policy over the weekend.' },
+    { from: 'admin', to: 'app', label: 'run support bundle', detail: 'One command collects versions, config without secrets, diag checks and six hours of logs, redacted. Upload through the portal takes minutes instead of a week of back-and-forth.' },
+    { from: 'app', to: 'proxy', label: 'stream cut at 30 s idle', tone: 'warn', detail: 'Logs show the streaming connection to the model endpoint closing with a reset after exactly 30 seconds whenever the model pauses during long tool calls. Failures cluster at the same duration.' },
+    { from: 'fde', to: 'fde', label: 'reproduce locally', detail: 'With a local proxy configured with a 30 second idle timeout and the same product version, the failure reproduces exactly. A failing integration test is written.' },
+    { from: 'fde', to: 'admin', label: 'mitigation: non-streaming mode', tone: 'ok', detail: 'A feature flag switches the assistant to non-streaming responses for this tenant. Users wait longer for the first token but get complete answers. Impact contained in an afternoon.' },
+    { from: 'proxy', to: 'llm', label: 'fix: keepalive + proxy rule', tone: 'ok', detail: 'The product now sends SSE heartbeat comments every 10 seconds and has a configurable stream idle setting. The network team adds an exception for the model endpoint idle timeout.' },
+    { from: 'fde', to: 'user', label: 'RCA shared in 3 days', detail: 'A blameless RCA explains impact, timeline, root cause (proxy idle timeout combined with no heartbeats), mitigation, fix and preventive actions including a new preflight check for stream idle timeouts.' },
+  ]}
+/>
+
+## Writing customer-facing RCAs
+
+A root cause analysis for a customer is part of the product. It should be **factual, blameless, specific and short**.
+
+```text
+INCIDENT REPORT: Incomplete assistant answers
+Customer: <name>     Incident ID: INC-2291     Severity: Sev2
+Status: Resolved     Author: <FDE name>        Date: <date>
+
+Summary
+  Between <start> and <end> UTC, about 40% of assistant answers longer than
+  30 seconds were cut off. No data was lost or exposed.
+
+Impact
+  Users affected: all analysts (about 600). Requests affected: about 2,300.
+  Short answers and document search were unaffected.
+
+Timeline (UTC)
+  <time>  Egress proxy policy updated by network team (scheduled change)
+  <time>  Users report truncated answers, incident opened
+  <time>  Support bundle received, pattern identified (30 s idle resets)
+  <time>  Mitigation: non-streaming mode enabled for tenant
+  <time>  Fix deployed (v4.12.4), proxy exception applied, streaming re-enabled
+
+Root cause
+  The new proxy policy closes connections idle for 30 seconds. During long tool
+  calls the assistant stream sent no bytes for longer than that. Our product did
+  not send keepalive heartbeats on streaming responses.
+
+Contributing factors
+  No preflight check for stream idle timeouts. Truncated streams were logged as
+  successful completions, so alerts did not fire.
+
+What we are doing
+  Done      Heartbeats every 10 s on streaming responses (v4.12.4)
+  Done      Truncated streams now logged as errors and alerted on
+  <date>    Preflight check for proxy idle timeout added to diag CLI
+  <date>    Install guide updated with proxy timeout requirements
+
+What we ask of you
+  Include the vendor team in change notices for egress proxy policies.
+```
+
+Rules: lead with **impact in the customer's terms**, use **UTC** and exact numbers, separate **root cause** from **contributing factors**, own your part plainly without blaming their team even when their change triggered it, list actions with **owners and dates**, and send it within the agreed time (commonly a few business days). Have it reviewed by your account and security leads if it touches data exposure.
+
+## Runbook template
+
+Write a runbook per deployment, kept in the repo, and share the customer-facing parts with their operations team.
+
+```text
+RUNBOOK: <product> at <customer>
+Owner: <team>   Last reviewed: <date>   Escalation: <on-call rota, customer contacts>
+
+1. Environment
+   Deployment model, cloud account / cluster, namespaces, regions
+   Versions: product, Helm chart, model endpoints, prompt bundle
+   Dependencies: database, object store, vector store, IdP, model provider, proxy
+   Contacts: customer platform admin, network team, identity team, security
+
+2. Access
+   How the vendor gets access (screen share, JIT role, bastion), approval path
+   What the vendor is NOT allowed to do
+
+3. Health
+   Dashboards and where they live, key SLIs and normal ranges
+   diag check --all       expected output
+   Known benign warnings
+
+4. Common issues
+   Symptom -> checks -> fix, for:
+   a. TLS errors to external hosts (corporate CA)
+   b. SSO failures (audience, clock skew, cert rotation, group claims)
+   c. Slow or truncated streaming (proxy buffering, idle timeouts)
+   d. Ingestion backlog or ACL sync lag
+   e. Model rate limits or provider outage (fallback model, flags)
+   f. Bad answer quality (trace replay, prompt diff, eval run)
+
+5. Mitigation levers
+   Feature flags, fallback model route, rollback procedure, rate limiting,
+   read-only mode, with who may trigger each
+
+6. Collecting diagnostics
+   support-bundle.sh usage, redaction, upload path, trace export
+
+7. Change and incident process
+   Change windows, approvals, rollback plan; severity definitions,
+   response targets, comms channel, update cadence, RCA SLA
+```
+
+## Advantages and disadvantages of investing in self-diagnosing software
+
+<ProsCons
+  pros={[
+    'One support bundle replaces days of back-and-forth questions',
+    'Preflight checks catch proxy, DNS, CA and permission problems before go-live',
+    'Customer admins can fix common issues themselves from clear diagnostics',
+    'Redaction built into tooling satisfies security teams and speeds sharing',
+    'Recurring issues become product improvements instead of tribal knowledge',
+  ]}
+  cons={[
+    'Diagnostic tooling is engineering work that does not ship features',
+    'Bundles can still leak sensitive data if redaction is incomplete',
+    'Checks must be maintained as dependencies and environments change',
+    'Some environments forbid any data export, limiting even redacted bundles',
+    'Verbose tracing of LLM calls adds storage cost and privacy risk',
+  ]}
+/>
+
+## When to use which approach
+
+- **Support bundle first** for anything not obvious: it is cheap for the customer and gives you broad context.
+- **Screen share** when the issue is interactive (SSO flows, UI behaviour) or the bundle cannot be exported.
+- **Local reproduction** whenever a fix is non-trivial, so you test the fix before asking for a change window.
+- **Instrumented patch release** when you cannot reproduce and existing logs do not explain the failure.
+- **Do not** debug directly in production by trial and error; every change in a customer environment should be intentional, approved and reversible.
+
+## Best practices
+
+- Build **health checks, preflight checks, a diag CLI and a support bundle** into the product before the first customer-hosted deployment.
+- **Publish network requirements**: egress hosts, ports, proxy support, timeout requirements, CA bundle configuration.
+- **Treat their changes as part of your system**: ask to be included in change notices for proxies, IdP and certificates.
+- **Keep a hypothesis log** in every incident, and **mitigate first**.
+- **Trace LLM calls** with versions of everything, redacted, with short retention.
+- **Write the RCA** promptly and blamelessly, with dated actions.
+
+## Common pitfalls
+
+- **Asking vague questions** ("send logs") and losing days.
+- **Disabling TLS verification** to "fix" interception, creating a security finding.
+- **Logging LLM prompts with PII** into long-retention stores while debugging.
+- **Fixing the instance, not the class**: the same proxy issue hits the next customer.
+
+## Real-world examples
+
+<Callout type="example">
+- **Self-hosted enterprise products** commonly ship support bundle tooling: for example, GitLab provides scripts to gather diagnostics from self-managed instances, and Red Hat systems use **sos report** to collect configuration and logs for support cases.
+- The **Troubleshoot** project (used by Replicated for Kubernetes applications) defines preflight checks and support bundles as YAML specs with collectors, redactors and analyzers.
+- **TLS interception** by corporate secure web gateways is a widely known cause of certificate errors for developer tools, which is why tools such as Node.js, Python requests, Git and package managers document how to add a custom CA bundle.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **OpenTelemetry for LLM calls**: GenAI semantic conventions are emerging so traces from model calls, retrieval and tools look the same across vendors and can be exported to the customer's own observability stack.
+- **Customer-owned telemetry**: more customers require logs and traces to stay in their environment, so products export via OpenTelemetry to the customer's backend instead of to the vendor.
+- **AI-assisted bundle analysis**: vendors use LLMs to summarise support bundles and match them to known issues, with humans confirming.
+- **Trace replay and eval tooling** (for example Langfuse, LangSmith, Arize Phoenix and similar) make replaying production LLM calls against new prompts or models a routine debugging step.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Debugging your own SaaS', tagline: 'Full access, your tools', points: ['Direct logs, metrics, shells', 'Change and redeploy at will', 'Known network and data', 'Speed limited by you'] },
+  { title: 'Debugging in a customer environment', tagline: 'Indirect access, their rules', points: ['Bundles, screen shares, exported logs', 'Changes need their approval', 'Proxies, IdPs, data you never saw', 'Speed limited by round trips'] },
+  { title: 'Classic incident response', tagline: 'Process around the fix', points: ['Severity, roles, comms cadence', 'Mitigate then diagnose', 'Postmortem and actions', 'Applies to both settings'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Debugging in a customer environment is like being a **doctor on a video call**. You cannot touch the patient, so you rely on good questions ("what changed?"), standard tests the patient can run at home (diagnostic CLI), a lab kit they mail in (support bundle), and a calm, structured approach. You stabilise first (mitigation), you avoid prescribing several drugs at once (one change at a time), and afterwards you write a clear letter explaining what happened and what to do next time (RCA).
+</Callout>
+
+## Interview questions
+
+<QA q="Your product works in your cloud but every outbound HTTPS call fails at a new customer. How do you debug it?">
+Start with the exact error. "certificate verify failed" or "unable to get local issuer certificate" strongly suggests TLS interception. Ask the admin to run `openssl s_client -showcerts` against the target from inside the pod or VM; if the issuer is a corporate CA, that confirms it. Also run `curl -v` with the configured proxy to see whether traffic goes through it at all. Fix by adding the corporate CA bundle through the product's supported configuration for each runtime trust store, never by disabling verification. If it is timeouts instead, check proxy env vars, `NO_PROXY` and firewall allow-lists. Afterwards, add a preflight check for TLS chain and proxy connectivity.
+</QA>
+
+<QA q="You have no access to the customer environment. How do you get the information you need quickly?">
+Rely on tooling built into the product: health endpoints that name the failing dependency, a diagnostic CLI with checks the admin can run, and a one-command support bundle that collects versions, redacted config, logs, events and check results. If there is no bundle, send precise copy-paste commands with a time window, and ask for one failing and one working example with request IDs. Use a screen share for interactive issues, with a prepared plan of hypotheses ordered by information per minute. Follow every session with a written summary and next steps.
+</QA>
+
+<QA q="Walk me through how you triage a Sev1 at a customer site.">
+Establish impact and severity, open a single incident channel with one owner, and promise an update cadence. Build a timeline and ask specifically what changed on both sides: our releases, and their proxies, IdP, certificates, firewall, patches, data volume. Look for a safe mitigation first: rollback, feature flag, fallback model, read-only mode. Then collect diagnostics, list hypotheses ranked by likelihood and cost to test, and test cheapest first, changing one thing at a time and logging results. Apply fixes through their change process with a rollback plan, verify with them, and write a blameless RCA with dated actions.
+</QA>
+
+<QA q="SSO worked for months and suddenly every login fails with a signature error. What happened?">
+Most likely the identity provider's signing certificate was rotated and our application still trusts the old one. Compare the certificate fingerprint in the current IdP metadata with our configuration. Other candidates: the IdP changed signing algorithm or started signing only the response instead of the assertion, or clock skew on our hosts if the error is about validity windows. Fix by updating the certificate, and prevent it by consuming the IdP metadata URL automatically or supporting two certificates during rotation, and alerting before certificate expiry.
+</QA>
+
+<QA q="Some users at a large customer log in but see no data, while others are fine. What would you check?">
+Check the group or role claims for an affected and an unaffected user. Common causes are a group attribute not mapped for some users, users not assigned to the app in the IdP, SCIM provisioning failures, or the group claim limit: Microsoft Entra ID, for example, replaces the groups claim with an overage indicator when a user is in too many groups, and the application must then query membership via the Graph API or the admin must filter groups sent to the app. Also check our side: ACL sync lag for permissioned content can make results empty for users whose groups changed recently.
+</QA>
+
+<QA q="Streaming responses from your AI assistant arrive all at once or get cut off at the customer. Why?">
+Enterprise proxies and load balancers often buffer responses, which turns SSE into one delayed blob, or apply idle timeouts that cut streams when the model or a tool call pauses. Confirm by looking at timing: does the response arrive only at completion, or do failures cluster at a fixed duration like 30 or 60 seconds? Fixes include sending heartbeat comments on SSE, disabling buffering via headers or proxy config, raising idle timeouts for the endpoint, or falling back to non-streaming or polling. Mitigate with a feature flag while the network team changes rules, and add a preflight check.
+</QA>
+
+<QA q="A customer says the AI gave a wrong answer yesterday. How do you debug it?">
+Find the trace using the error reference or user and time. Check the retrieved context first: was the right document retrieved, was it filtered by permissions, was the index stale? Check token counts for truncation. Diff prompt template, model version and retrieval config against a period when similar questions were right. Replay the trace at temperature 0 several times to see if it is deterministic. Inspect tool outputs for bad data or injected instructions. Then add the case to the eval set, fix the cause (retrieval, prompt, data), and run the full regression suite before releasing.
+</QA>
+
+<QA q="The product is slow at one customer only. How do you approach it?">
+Get their scale numbers (documents, rows, users, request rates) and compare with your tested envelope. Collect resource metrics from their side: CPU, memory, disk IOPS, connection pools, queue depth, and for LLM features, rate limit responses, tokens per minute and time to first token on their provider account. Look for scale-specific patterns: N+1 queries on large tenants, missing indexes on columns only they filter by, a hot partition, a virus scanner on file writes, under-sized nodes. Reproduce with synthetic data shaped like theirs, fix, and verify with their metrics after deployment.
+</QA>
+
+<QA q="What makes a good customer-facing RCA?">
+It leads with impact in the customer's terms (who, what, how long, any data exposure), has an exact UTC timeline, separates the root cause from contributing factors, states plainly what our product did wrong even if their change triggered it, lists preventive actions with owners and dates, and says what we ask of them, all without blame. It is short, factual and delivered within the agreed time. It is reviewed internally before sending, especially if security or data is involved, and its actions are actually tracked to completion.
+</QA>
+
+<Callout type="key">
+In customer environments you debug **through other people and through your tooling**. Build **health checks, preflight checks, a diag CLI and a redacted support bundle** into the product. Triage with structure: **impact, timeline, what changed, mitigate first, ranked hypotheses, one change at a time**. Know the usual suspects: **TLS interception, proxies, NO_PROXY, DNS from the right place, idle timeouts, SSO audience, clock skew, certificate rotation, group claims, strange data and real scale**. For LLM systems, **trace everything and replay with prompt diffs**. Close with a **blameless, specific RCA** and turn every incident into a check, a test or a runbook entry.
+</Callout>

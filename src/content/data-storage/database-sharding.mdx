@@ -1,0 +1,317 @@
+export const meta = {
+  title: 'Database Sharding',
+  summary: 'Spread rows across many independent databases by a shard key, so writes and storage scale past one machine.',
+  level: 'Intermediate',
+  tags: ['shard key', 'hash', 'range', 'directory', 'resharding', 'Vitess', 'Citus', 'MongoDB', 'Snowflake ID'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Sharding is **horizontal partitioning across multiple databases**. Each shard holds a slice of the rows, chosen by a **shard key**. It is how you scale writes and storage once one server (even a very big one) is not enough. The price: cross-shard queries, resharding and hotspots become your problem.
+</Callout>
+
+## Definition
+
+**Sharding** splits a dataset by rows and stores each part (a **shard**) on a different database server. Every shard has the same schema but different data. A **router** (in the application, a proxy or the database itself) uses the **shard key** to send each query to the right shard.
+
+```mermaid
+%% One logical database, many physical shards
+flowchart LR
+  C([Client]) --> R{{"Router / proxy"}}
+  R -->|"user_id 1 to 1M"| S1[("Shard 1")]
+  R -->|"user_id 1M to 2M"| S2[("Shard 2")]
+  R -->|"user_id 2M to 3M"| S3[("Shard 3")]
+```
+
+## Why sharding matters
+
+- **Single server bottleneck**: one primary can only take so many writes per second, connections and IOPS.
+- **Vertical scaling limits**: bigger machines get expensive fast, and there is always a biggest one.
+- **High throughput**: N shards give roughly N times the write capacity and storage, as long as load is even.
+- **Smaller blast radius**: one shard failing affects only its slice of users.
+
+Shard only when you need to. Indexes, caching, read replicas and partitioning on one node are far cheaper to run.
+
+## Types of sharding
+
+### By shard key strategy
+
+<Compare items={[
+  { title: 'Hash-based', tagline: '`shard = hash(user_id) % N`', points: ['Even distribution of keys and load', 'Range queries hit every shard', 'Changing N moves most rows unless you use consistent hashing or many virtual shards', 'Used by Cassandra, DynamoDB, MongoDB hashed sharding'] },
+  { title: 'Range-based', tagline: 'Contiguous key ranges per shard', points: ['Efficient range queries and ordered scans', 'Easy to split a range that grows', 'Hot shards when keys are sequential (timestamps, auto-increment)', 'Used by HBase, Bigtable, Spanner, CockroachDB, TiDB'] },
+  { title: 'Directory-based', tagline: 'Lookup table: key to shard', points: ['Fully flexible placement, move any tenant anywhere', 'Extra lookup hop (usually cached)', 'Directory must be highly available and consistent', 'Common for multi-tenant SaaS'] },
+]} />
+
+### By data type
+
+- **Entity-based**: keep everything belonging to one entity on one shard (a user and their posts, a tenant and its tables). Joins inside the entity stay local.
+- **Geographic**: shard by region (EU users in an EU shard). Lower latency and helps with data residency rules such as GDPR.
+
+## How it works
+
+1. The **client** sends a query that includes the shard key, e.g. `user_id = 42`.
+2. The **router** computes or looks up which shard holds that key.
+3. The query runs on **that shard only**.
+4. If the query has no shard key, the router **fans out** to all shards and **aggregates** the results (scatter-gather).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant R as Router
+  participant M as Shard map
+  participant S2 as Shard 2
+  C->>R: SELECT * FROM orders WHERE user_id = 42
+  R->>M: Which shard owns user_id 42?
+  M-->>R: Shard 2 (cached)
+  R->>S2: Run query
+  S2-->>R: Rows
+  R-->>C: Rows
+```
+
+### Routers and proxies
+
+| Tool | Database | How it routes |
+| --- | --- | --- |
+| Vitess (VTGate) | MySQL | Proxy with a keyspace / vindex map, used by YouTube, Slack, GitHub |
+| mongos | MongoDB | Router that reads chunk ranges from the config servers |
+| Citus coordinator | PostgreSQL | Extension, distributes tables by a distribution column |
+| ProxySQL | MySQL | Query rules route by schema, user or pattern |
+| App-level library | Any | Application computes the shard itself (simple, but logic is spread everywhere) |
+
+Each shard is normally a **replica set** itself (one primary plus replicas), so sharding gives scale and replication gives availability inside each shard.
+
+### Scatter-gather queries
+
+Queries without the shard key must ask every shard. Latency becomes the **slowest** shard, and the cost grows with N.
+
+```mermaid
+%% No shard key in the filter: fan out, then merge
+flowchart LR
+  Q["Top 10 products by sales"] --> R{{Router}}
+  R --> S1[("Shard 1")]
+  R --> S2[("Shard 2")]
+  R --> S3[("Shard 3")]
+  R --> S4[("Shard 4")]
+  S1 -->|local top 10| AG["Merge and re-sort"]
+  S2 -->|local top 10| AG
+  S3 -->|local top 10| AG
+  S4 -->|local top 10| AG
+  AG --> OUT([Final top 10])
+```
+
+The walkthrough below shows both kinds of query through a Vitess router: a single-shard lookup by shard key, then a scatter-gather query that has to visit every shard.
+
+<Walkthrough
+  title="Vitess router: single-shard query, then scatter-gather"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Order service', sub: 'MySQL driver', x: 9, y: 50, kind: 'service' },
+    { id: 'gate', label: 'VTGate', sub: 'router', x: 36, y: 50, kind: 'lb' },
+    { id: 's1', label: 'Shard -55', sub: 'MySQL primary', x: 80, y: 16, kind: 'db' },
+    { id: 's2', label: 'Shard 55-aa', sub: 'MySQL primary', x: 80, y: 50, kind: 'db' },
+    { id: 's3', label: 'Shard aa-', sub: 'MySQL primary', x: 80, y: 84, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'gate', label: 'SELECT * FROM orders WHERE user_id=42', detail: 'The app talks to VTGate as if it were one MySQL server. It does not know how many shards exist.' },
+    { from: 'gate', to: 'gate', label: 'hash vindex(42) → keyspace id 0x6f..', detail: 'VTGate uses the VSchema: user_id is the sharding column with a hash vindex. The keyspace ID 0x6f.. falls in the range 55-aa.' },
+    { from: 'gate', to: 's2', label: 'same query → shard 55-aa', detail: 'Only one shard is contacted. This is the fast, cheap path that a good shard key makes common.' },
+    { from: 's2', to: 'gate', label: '3 rows', tone: 'ok', detail: 'The shard answers from its own local indexes.' },
+    { from: 'gate', to: 'app', label: '3 rows', tone: 'ok', detail: 'Latency is one shard plus one proxy hop.' },
+    { from: 'app', to: 'gate', label: 'ORDER BY total DESC LIMIT 10', detail: 'A global report: the top 10 orders by total. The filter has no user_id, so the router cannot pick a shard.' },
+    { from: 'gate', to: 's1', label: 'scatter: LIMIT 10 to all shards', tone: 'warn', detail: 'VTGate sends the query to every shard in parallel (shown for one), each asked for its own top 10.' },
+    { from: 's3', to: 'gate', label: 'local top 10 (slowest shard)', tone: 'warn', detail: 'Every shard answers. Total latency is set by the slowest shard, and load grows with the shard count.' },
+    { from: 'gate', to: 'gate', label: 'merge-sort 30 rows, keep 10', detail: 'The router merges the partial results and re-applies ORDER BY and LIMIT.' },
+    { from: 'gate', to: 'app', label: 'final top 10', tone: 'ok', detail: 'Correct result, but costlier than the single-shard path. Frequent queries like this belong in a precomputed table or analytics store.' },
+  ]}
+/>
+
+## Try it
+
+The simulator places keys on shards using hash or range strategies. Skew the keys, add a shard, and compare how many keys move and how uneven the load gets.
+
+<ShardingSim />
+
+## Hard problems
+
+### Hot keys (the celebrity problem)
+
+Even a perfect hash cannot split **one key**. A celebrity account with 100M followers, or a viral product, sends all its traffic to one shard.
+
+Fixes:
+
+- **Cache** hot reads in front of the shard (Redis, CDN).
+- **Key salting**: write to `celebrity_id#0` to `celebrity_id#9` across shards, read all ten and merge.
+- **Special-case** known hot entities: dedicated shard, or a different write path (Twitter-style fan-out on read for celebrities, fan-out on write for everyone else).
+- **Split by a second key**: for time-series, add a time bucket to the key.
+
+### Global secondary indexes
+
+If orders are sharded by `user_id`, how do you find an order by `order_id` or all orders for a seller? Options:
+
+- **Local secondary indexes**: each shard indexes its own data. Lookups by that column become scatter-gather.
+- **Global secondary index**: a separate table, itself sharded by the indexed column (`seller_id`), that maps to the primary key. Fast lookups, but every write updates two shards, so the index is usually **eventually consistent** (DynamoDB GSIs) unless the system runs distributed transactions (Spanner, CockroachDB).
+- **Embed the shard in the ID** so any ID tells you where it lives (next section).
+
+### ID generation across shards
+
+Auto-increment per shard collides. Common solutions:
+
+| Scheme | Layout | Notes |
+| --- | --- | --- |
+| UUID v4 | 122 random bits | No coordination, but random inserts fragment B-tree indexes |
+| UUID v7 | Timestamp first, then random | Time-ordered, index friendly, standardised in RFC 9562 (2024) |
+| Twitter Snowflake | 41-bit ms timestamp, 10-bit machine id, 12-bit sequence | 64-bit, sortable by time, about 4,096 ids per ms per machine |
+| Instagram style | 41-bit ms timestamp, 13-bit logical shard id, 10-bit sequence | The shard id is inside the ID, so routing by ID needs no lookup |
+
+Instagram generated these in PostgreSQL with a function per logical shard, and mapped thousands of **logical shards** onto a few physical servers. Moving a logical shard to a new server is then a copy, not a rehash.
+
+## Resharding
+
+Adding shards means moving data while serving traffic. A typical online migration:
+
+```mermaid
+%% Online resharding: copy, catch up, verify, cut over
+flowchart LR
+  A["1. Add new shards"] --> B["2. Bulk copy existing rows"]
+  B --> C["3. Catch up via CDC or dual writes"]
+  C --> D["4. Verify counts and checksums"]
+  D --> E["5. Shift reads, then writes, in the routing map"]
+  E --> F["6. Clean up old copies"]
+```
+
+Tips: use **many virtual or logical shards** from day one (e.g. 4,096 logical on 8 physical) so you move whole logical shards instead of rehashing rows. **Consistent hashing** limits movement to about `1/N` of keys. Vitess (`Reshard` / `MoveTables`), MongoDB (balancer and `reshardCollection`) and Citus (shard rebalancer) automate most of this.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Scales writes and storage horizontally past one machine',
+    'Smaller datasets per shard: faster queries, faster backups',
+    'Fault isolation: one shard down affects only its users',
+    'Geographic shards put data near users and help with residency rules',
+  ]}
+  cons={[
+    'Cross-shard joins and transactions are slow or need distributed transactions',
+    'Rebalancing and resharding are hard operational projects',
+    'Application or middleware complexity: routing, ID generation, global indexes',
+    'Hot shards and hot keys when the key or traffic is skewed',
+    'Harder backups, schema changes and consistent snapshots across shards',
+  ]}
+/>
+
+## Best practices
+
+- **Pick a good shard key**: high cardinality, even distribution, and present in almost every query.
+- **Avoid cross-shard joins**: co-locate related data (entity-based), denormalise, or keep small reference tables copied on every shard.
+- Use **middleware** (Vitess, Citus, mongos) instead of hand-rolled routing where possible.
+- **Replicate every shard** for availability and read scaling.
+- **Monitor hot shards**: per-shard QPS, latency, storage and top keys.
+- **Automate resharding** and start with many logical shards.
+- Generate **globally unique IDs** that do not depend on one shard.
+
+## Real-world examples
+
+<Callout type="example">
+- **Facebook**: MySQL sharded by user ID, with thousands of logical shards mapped onto servers.
+- **Twitter**: tweets and timelines sharded by user ID, with Snowflake for IDs.
+- **Amazon**: order history sharded by customer ID, so one customer's orders are on one shard.
+- **Instagram**: PostgreSQL with thousands of logical shards and shard id embedded in every photo ID.
+- **YouTube, Slack, GitHub**: Vitess in front of sharded MySQL.
+- **MongoDB**: built-in sharding with `mongos` routers, config servers and hashed or ranged shard keys.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Distributed SQL does sharding for you.** CockroachDB, YugabyteDB, TiDB and Google Spanner split tables into ranges automatically, move them for balance and keep ACID transactions across them. Range splitting by load means hotspots are handled without app changes (except single hot rows).
+- **Amazon Aurora PostgreSQL Limitless Database** went GA in late 2024: a managed sharded Postgres with routers, sharded and reference tables, and distributed transactions.
+- **Vitess for Postgres** became a 2025 theme: Supabase started Multigres, led by a Vitess co-creator, and PlanetScale, which runs Vitess for MySQL, announced its own sharded Postgres work alongside its managed Postgres offering.
+- **Citus** (open source, also Azure Cosmos DB for PostgreSQL) added schema-based sharding, where each tenant schema becomes a shard, which suits multi-tenant SaaS.
+- **MongoDB 8.0** (2024) made resharding much faster and added commands to move or unshard collections, lowering the cost of a bad shard key.
+- **UUID v7** (RFC 9562, 2024) gives time-ordered IDs without a central service, now supported by most languages and databases (PostgreSQL 18 added `uuidv7()`).
+</Callout>
+
+## Comparison with related concepts
+
+| | Sharding | Partitioning | Replication |
+| --- | --- | --- | --- |
+| What is split | Rows across servers | Rows or columns, often on one server | Nothing: full copies |
+| Scales | Writes and storage | Query speed, manageability | Reads and availability |
+| Each node holds | A subset of data | One server holds all partitions | All data |
+| Main pain | Cross-shard queries, resharding | Pruning, hot partitions | Lag, failover, conflicts |
+
+Real systems combine them: shard for scale, replicate each shard for availability.
+
+## Analogy
+
+<Callout type="analogy">
+A **library with three librarians**: one handles authors A to F, one G to M, one N to Z. Each only searches their own shelves, so three people serve readers in parallel. But when every reader wants **Harry Potter** (Rowling, under R), the N to Z librarian is swamped while the other two sit idle. That is a hot shard. Splitting N to Z into smaller ranges, or keeping extra copies of the popular book at the front desk (a cache), fixes it.
+</Callout>
+
+## Interview questions
+
+<QA q="What is sharding and why is it used?">
+Sharding is splitting a database horizontally across multiple servers, where each shard holds a subset of rows chosen by a shard key. It is used when one server cannot handle the **write throughput, storage or connection count**, and vertical scaling is too expensive or maxed out. It also limits the blast radius of failures and can place data near users.
+</QA>
+
+<QA q="How do you choose a good shard key?">
+A good shard key:
+
+- Has **high cardinality** (many distinct values) so data can spread.
+- Gives an **even distribution** of both data and traffic, with no dominant values.
+- **Appears in most queries**, so they hit one shard instead of all.
+- **Co-locates data** that is used together (a user and their orders).
+- Is **stable**: it rarely changes, because changing it means moving the row.
+
+`user_id` or `tenant_id` is often good. `country`, `status` or a raw timestamp is usually bad (low cardinality or hot newest range).
+</QA>
+
+<QA q="What is the difference between sharding and replication?">
+- **Sharding** splits data: each shard holds **different** rows. It scales **writes and storage**.
+- **Replication** copies data: each replica holds the **same** rows. It improves **availability and read scaling**.
+
+They are complementary. Production systems shard for scale and replicate each shard for fault tolerance.
+</QA>
+
+<QA q="What are the main challenges of sharding?">
+- **Cross-shard joins and transactions**: need scatter-gather, denormalisation or two-phase commit.
+- **Rebalancing / resharding**: moving data online without downtime.
+- **Hotspots**: skewed keys or celebrity keys overload one shard.
+- **Application complexity**: routing, global unique IDs, secondary indexes.
+- **Operations**: schema changes, backups and consistent snapshots across many databases.
+</QA>
+
+<QA q="How would you reshard a live system?">
+1. **Add new shards** (or new physical hosts for logical shards).
+2. **Update the routing logic** to know about the new layout, but keep reads on the old one.
+3. **Migrate data gradually**: bulk copy, then catch up with CDC or **dual writes** to old and new.
+4. **Verify** row counts and checksums.
+5. **Cut over**: switch reads, then writes, in the shard map. Keep the old data briefly for rollback, then delete it.
+
+Make it easier by starting with many logical shards and using consistent hashing, so only a fraction of data moves.
+</QA>
+
+<QA q="Range-based vs hash-based sharding: which would you choose?">
+- **Range**: keys in order, so range queries and scans are efficient and splitting a busy range is simple. Risk: sequential keys (timestamps, auto-increment IDs) send all new writes to the last shard.
+- **Hash**: even spread of writes and data. Risk: range queries hit every shard, and `hash % N` moves most data when N changes (use consistent hashing).
+
+Choose **range** for time-series reads or ordered scans, **hash** for high-volume point reads and writes by ID. Composite keys (hash prefix plus range suffix) give both.
+</QA>
+
+<QA q="How do you handle a celebrity or hot-key problem in a sharded database?">
+One key cannot be split by hashing, so:
+
+- Put a **cache** in front for reads.
+- **Salt the key** (`id#0` to `id#N`) to spread writes over several shards and merge on read.
+- Give known hot entities a **dedicated shard** or a different code path (fan-out on read for celebrities).
+- Use **rate limiting** or write batching for counters (e.g. aggregate likes in memory and flush).
+</QA>
+
+<QA q="How do you generate unique IDs across shards?">
+Avoid per-shard auto-increment. Use **Snowflake-style** 64-bit IDs (timestamp + machine id + sequence), **UUID v7** for time-ordered IDs with no coordination, or **Instagram-style** IDs that embed the shard id so you can route by ID alone. Plain UUID v4 works but random inserts fragment indexes.
+</QA>
+
+<Callout type="key">
+Sharding = **horizontal partitioning across servers to scale writes**. In interviews, justify the shard key, say how queries without it are handled (scatter-gather or a global index), plan for hot keys and resharding, and replicate each shard.
+</Callout>

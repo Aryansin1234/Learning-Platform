@@ -1,0 +1,389 @@
+export const meta = {
+  title: 'HLD: Design a News Feed',
+  summary: 'A full system design walkthrough for a Facebook, Instagram or X style home feed: fan-out on write vs read, the celebrity problem, Redis feed caches, ranking, cursors and media delivery.',
+  level: 'Advanced',
+  tags: ['HLD', 'news feed', 'timeline', 'fan-out', 'Redis sorted sets', 'Kafka', 'ranking', 'cursor pagination', 'CDN'],
+  order: 2,
+};
+
+<Callout type="tldr">
+A news feed shows each user a ranked list of recent posts from the people they follow. Reads outnumber writes by roughly 50 to 1, so the core decision is **when to do the work**: copy each new post into followers' feeds at write time (**fan-out on write**), assemble the feed at read time (**fan-out on read**), or the **hybrid** used in practice, where normal users are pushed and celebrities are pulled. Feeds live as lists of post IDs in **Redis sorted sets**, posts are **hydrated** from caches at read time, a **ranker** orders candidates, and **opaque cursors** handle pagination.
+</Callout>
+
+## Definition
+
+A **news feed** (also called a home timeline) is the personalised, scrollable list a user sees when they open Facebook, Instagram, LinkedIn or X. It merges posts from many authors, orders them by time or by a relevance model, and updates as new posts arrive.
+
+## Step 1: Requirements
+
+### Functional
+
+- Users can **create posts** with text, images or short videos.
+- Users can **follow** other users (one-way, like X or Instagram).
+- Users can **read their home feed**: posts from people they follow, newest or most relevant first, with infinite scroll.
+- Feed shows **likes and comment counts** and the author's name and avatar.
+- Out of scope for this walkthrough: comments threads, ads insertion, search, stories.
+
+### Non-functional
+
+- **Fast feed reads**: p99 under 300 ms for the first page, since this is the app's landing screen.
+- **High availability** over strict consistency: a post appearing in a follower's feed a few seconds late is fine.
+- **Scale**: hundreds of millions of daily users and accounts with tens of millions of followers.
+- **Durability** of posts; feed caches can be rebuilt.
+- Pagination must be **stable**: scrolling should not show duplicates or skip posts as new ones arrive.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 500M daily active users, each opens the feed 10 times a day, 100M new posts a day, average 200 followers per author, 20% of posts carry an image of about 500 KB after compression.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Feed reads | 500M x 10 / 86,400 s | about 58K per second (peak 3x: about 175K) |
+| Post writes | 100M / 86,400 s | about 1.2K per second (peak about 3.5K) |
+| Fan-out inserts | 100M x 200 followers / 86,400 s | about 230K feed inserts per second |
+| Feed cache | 500M users x 300 IDs x about 20 B | about 3 TB of Redis (about 60 nodes of 64 GB, plus replicas) |
+| Post storage | 100M x 1 KB text and metadata | about 100 GB per day, 36 TB per year |
+| Media | 20M images x 500 KB | about 10 TB per day, served through a CDN |
+
+<KeyNumbers items={[
+  { value: '~58K/s', label: 'average feed reads' },
+  { value: '~1.2K/s', label: 'average new posts' },
+  { value: '~230K/s', label: 'feed inserts from fan-out' },
+  { value: '~3 TB', label: 'Redis for 300 post IDs per user' },
+  { value: '~10 TB/day', label: 'new media, served by CDN' },
+]} />
+
+The fan-out number is the one to point out: a single post becomes about 200 writes, and a celebrity post becomes tens of millions. That single fact drives the whole design.
+
+## Step 3: API design
+
+```http
+POST /v1/media/uploads
+Authorization: Bearer <token>
+{ "contentType": "image/jpeg", "sizeBytes": 482113 }
+
+200 OK
+{ "mediaId": "m_8812", "uploadUrl": "https://media-upload.example.com/m_8812?X-Amz-Signature=..." }
+
+POST /v1/posts
+Authorization: Bearer <token>
+Idempotency-Key: 6f1c2a90-...
+{ "text": "Sunset at the beach", "mediaIds": ["m_8812"], "visibility": "followers" }
+
+201 Created
+{ "postId": "1873450012345678848", "createdAt": "2026-12-30T18:02:11Z" }
+
+GET /v1/feed?limit=20&cursor=eyJzIjoxNzY3MTE3MzMxLCJpZCI6IjE4NzM0In0
+200 OK
+{ "items": [ { "postId": "...", "author": { "id": "42", "name": "Asha", "avatarUrl": "https://cdn.example.com/a/42_96.jpg" },
+               "text": "...", "media": [ { "url": "https://cdn.example.com/img/m_8812_1080.jpg", "w": 1080, "h": 1350 } ],
+               "likeCount": 1204, "commentCount": 87, "likedByMe": false } ],
+  "nextCursor": "eyJzIjoxNzY3MTE2OTAwLCJpZCI6IjE4NzMzIn0" }
+
+POST   /v1/users/{userId}/follow
+DELETE /v1/users/{userId}/follow
+```
+
+- Media is uploaded **directly to object storage** with a pre-signed URL, so large files never pass through the API servers.
+- `Idempotency-Key` makes post creation safe to retry on a flaky mobile network.
+- The cursor is **opaque** to the client (base64 of the last score and post ID), so the server can change its format freely.
+
+## Step 4: Data model
+
+| Store | Key / schema | Why this store |
+| --- | --- | --- |
+| Posts (Cassandra or sharded MySQL) | `post_id` (Snowflake, time-sortable) PK; `author_id`, `text`, `media_ids`, `created_at` | Write-heavy, key lookups, easy horizontal scale |
+| Posts by author | partition `author_id`, clustering `post_id DESC` | Pull path: latest posts of a celebrity in one partition read |
+| Social graph | `followers(user_id, follower_id)` and `following(user_id, followee_id)` | Both directions needed: fan-out needs followers, pull needs followees |
+| Feed cache (Redis) | sorted set `feed:<userId>`, member = post ID, score = timestamp or rank score | Ordered, trimmable, range reads in O(log N) |
+| Post and user object cache (Memcached or Redis) | `post:<id>`, `user:<id>` | Hydration: turn IDs into full objects in one multi-get |
+| Counters | `likes:<postId>` in Redis, flushed to the DB | Hot, frequently changing numbers kept off the post row |
+| Media | S3 objects, several resized variants | Cheap, durable, fronted by a CDN |
+
+Snowflake-style IDs (timestamp, machine, sequence) are **sortable by time**, so ordering by `post_id` is ordering by creation time without an extra index.
+
+## Step 5: High-level architecture
+
+```mermaid
+%% Write path pushes post IDs into feeds via Kafka; read path assembles, ranks and hydrates
+flowchart LR
+  C([Mobile / web client]) --> CDN["CDN · images, video, avatars"]
+  C --> LB{{"Load balancer / API gateway"}}
+  C -.->|"pre-signed PUT"| S3[("S3 · media")]
+  S3 --> CDN
+  LB --> PS["Post service"]
+  LB --> FS["Feed service"]
+  LB --> GS["Graph service"]
+  PS --> PDB[("Cassandra · posts")]
+  PS -- "post.created" --> K[["Kafka"]]
+  K --> FW["Fan-out workers"]
+  FW --> GS
+  GS --> GDB[("Graph store · followers")]
+  FW --> FC[("Redis · feed sorted sets")]
+  FS --> FC
+  FS --> PS
+  FS --> RK["Ranking service"]
+  FS --> OC[("Memcached · post and user objects")]
+  K --> MP["Media processor · resize"]
+  MP --> S3
+  K --> NS["Notification service"]
+```
+
+- **Post service** owns post storage and publishes `post.created` (and `post.deleted`) events to Kafka, keyed by author ID.
+- **Fan-out workers** consume those events, read the author's followers from the graph service and write post IDs into followers' Redis feeds.
+- **Feed service** reads a user's precomputed feed, merges in posts from celebrities they follow, asks the ranker for an order and hydrates the result.
+- **Media** goes straight to S3, a processor creates resized variants, and clients load them from the CDN.
+
+## Step 6: Fan-out on write, on read, or hybrid
+
+<Compare items={[
+  { title: 'Fan-out on write (push)', tagline: 'Copy the post ID into every follower feed at post time', points: ['Feed read is one Redis range read: very fast', 'Write cost grows with follower count', 'A celebrity with 50M followers means 50M inserts per post', 'Wasted work for inactive followers'] },
+  { title: 'Fan-out on read (pull)', tagline: 'At read time, fetch recent posts of everyone you follow and merge', points: ['Writes are cheap: one insert', 'Read cost grows with following count (hundreds of queries)', 'Hard to hit 300 ms p99 for users who follow thousands', 'Always fresh, no cache to repair'] },
+  { title: 'Hybrid', tagline: 'Push for normal authors, pull for celebrities', points: ['Bounded write cost: skip fan-out above a follower threshold', 'Read merges the cached feed with a few celebrity timelines', 'Used in some form by X (Twitter) and Instagram', 'Two code paths to keep consistent'] },
+]} />
+
+```mermaid
+%% Hybrid: a follower threshold decides push or pull
+flowchart TB
+  P["New post from author A"] --> T{"A has more than 10K followers?"}
+  T -- "no" --> PUSH["Fan-out workers: ZADD into each follower feed"]
+  T -- "yes" --> SKIP["Store only in posts-by-author"]
+  R["Feed read for user U"] --> F1["ZREVRANGE feed:U"]
+  R --> F2["Latest posts of celebrities U follows"]
+  F1 --> M["Merge, rank, hydrate"]
+  F2 --> M
+```
+
+Practical refinements:
+
+- **Only push to active users.** Users who have not opened the app for, say, 30 days get no fan-out; their feed is rebuilt by a pull when they return.
+- **The threshold is not just follower count.** It can account for how often the author posts and how many followers are active.
+- **Prioritise fan-out.** Split work into batches of a few thousand followers; process online followers first so they see the post sooner.
+
+Watch the push path for one post from an author with a few thousand followers:
+
+<Walkthrough
+  title="Post creation and fan-out on write"
+  height={380}
+  nodes={[
+    { id: 'client', label: 'Author app', sub: 'user 42', x: 9, y: 50, kind: 'client' },
+    { id: 'post', label: 'Post service', sub: 'stateless', x: 30, y: 50, kind: 'service' },
+    { id: 'cass', label: 'Cassandra', sub: 'posts table', x: 30, y: 86, kind: 'db' },
+    { id: 'kafka', label: 'Kafka', sub: 'post.created', x: 50, y: 50, kind: 'queue' },
+    { id: 'fanout', label: 'Fan-out worker', sub: 'consumer group', x: 70, y: 50, kind: 'worker' },
+    { id: 'graph', label: 'Graph service', sub: 'followers', x: 70, y: 14, kind: 'service' },
+    { id: 'redis', label: 'Redis cluster', sub: 'feed sorted sets', x: 91, y: 82, kind: 'cache' },
+  ]}
+  steps={[
+    { from: 'client', to: 'post', label: 'POST /v1/posts', detail: 'The photo was already uploaded to S3 with a pre-signed URL, so the request carries only text and the media ID, plus an idempotency key.' },
+    { from: 'post', to: 'cass', label: 'INSERT posts id=1873...848', detail: 'The post gets a time-sortable Snowflake ID and is written to the posts table and the posts-by-author table. This is the durable source of truth.' },
+    { from: 'post', to: 'kafka', label: 'produce post.created key=42', detail: 'An event with post ID, author ID and timestamp is published. Keying by author keeps one author’s events in order on one partition.' },
+    { from: 'post', to: 'client', label: '201 Created', tone: 'ok', detail: 'The author gets a response right away. Fan-out happens in the background, so posting stays fast no matter how many followers there are.' },
+    { from: 'kafka', to: 'fanout', label: 'consume post.created', detail: 'A fan-out worker in the consumer group picks up the event.' },
+    { from: 'fanout', to: 'fanout', label: '3,200 followers: push', detail: 'The author is under the celebrity threshold, so this post is pushed. A celebrity post would stop here and be pulled at read time instead.' },
+    { from: 'fanout', to: 'graph', label: 'GET /followers/42?active=true', detail: 'The worker pages through the author’s active followers in batches. Inactive users are skipped to save writes.' },
+    { from: 'graph', to: 'fanout', label: '3,200 follower IDs', detail: 'Batches of a few thousand IDs come back. Each batch can be handled by a different worker in parallel.' },
+    { from: 'fanout', to: 'redis', label: 'ZADD feed:777 1767117731 1873...848', detail: 'For each follower the post ID is added to their sorted set, scored by time. Commands are pipelined per Redis shard.' },
+    { from: 'fanout', to: 'redis', label: 'ZREMRANGEBYRANK feed:777 0 -301', tone: 'ok', detail: 'Each feed is trimmed to its newest 300 entries so memory stays bounded. Older history comes from the database on deep scroll.' },
+  ]}
+/>
+
+## Step 7: Reading the feed
+
+The read path assembles candidates from two sources, ranks them and then turns IDs into full objects (**hydration**). Hydration is done last and only for the page being returned, so the expensive part touches 20 posts, not 300.
+
+<Walkthrough
+  title="Feed read: candidates, ranking and hydration"
+  height={400}
+  nodes={[
+    { id: 'client', label: 'Reader app', sub: 'user 777', x: 9, y: 50, kind: 'client' },
+    { id: 'feed', label: 'Feed service', sub: 'stateless', x: 32, y: 50, kind: 'service' },
+    { id: 'redis', label: 'Redis', sub: 'feed:777', x: 60, y: 14, kind: 'cache' },
+    { id: 'posts', label: 'Post service', sub: 'posts by author', x: 60, y: 50, kind: 'service' },
+    { id: 'rank', label: 'Ranking service', sub: 'ML model', x: 60, y: 86, kind: 'service' },
+    { id: 'objs', label: 'Memcached', sub: 'post and user objects', x: 88, y: 32, kind: 'cache' },
+    { id: 'cdn', label: 'CDN', sub: 'images', x: 88, y: 78, kind: 'edge' },
+  ]}
+  steps={[
+    { from: 'client', to: 'feed', label: 'GET /v1/feed?limit=20', detail: 'The app opens and asks for the first page. There is no cursor, so this is the top of the feed.' },
+    { from: 'feed', to: 'redis', label: 'ZREVRANGE feed:777 0 199', detail: 'Read the newest 200 pushed post IDs with their scores from this user’s sorted set. One shard, one round trip.' },
+    { from: 'redis', to: 'feed', label: '200 post IDs + scores', tone: 'ok', detail: 'These are all posts from normal authors the user follows, already in time order.' },
+    { from: 'feed', to: 'posts', label: 'latest posts of 12 celebrities', detail: 'The user follows 12 accounts above the threshold. Their recent posts are fetched from the posts-by-author table, which is heavily cached because millions of readers ask for the same rows.' },
+    { from: 'posts', to: 'feed', label: '35 celebrity post IDs', detail: 'The celebrity posts are merged with the pushed ones to form about 235 candidates. Already-seen posts are filtered out.' },
+    { from: 'feed', to: 'rank', label: 'score 235 candidates', detail: 'The ranker scores each candidate using features like author affinity, post age, predicted like and comment probability. It returns the top 20 and the score to resume from.' },
+    { from: 'feed', to: 'objs', label: 'MGET post:... user:... x20', detail: 'Hydration: one multi-get fetches post bodies, author names, avatars and counters for just the 20 posts on this page.' },
+    { from: 'objs', to: 'feed', label: '20 posts + authors + counts', detail: 'Cache misses fall through to Cassandra and the user store, then refill the cache. Deleted or now-private posts are dropped here.' },
+    { from: 'feed', to: 'client', label: '200 OK items + nextCursor', tone: 'ok', detail: 'The response contains CDN URLs for media, never the media bytes, plus an opaque cursor for the next page.' },
+    { from: 'client', to: 'cdn', label: 'GET /img/m_8812_1080.jpg', tone: 'ok', detail: 'The app loads images straight from the nearest CDN edge, choosing the variant that fits the screen width.' },
+  ]}
+/>
+
+## Step 8: Deep dive: the feed cache in Redis
+
+A sorted set per user is a natural fit: members are post IDs, scores are timestamps (or rank scores), and Redis keeps them ordered.
+
+```bash
+# fan-out worker, pipelined per shard
+ZADD feed:777 1767117731 1873450012345678848
+ZREMRANGEBYRANK feed:777 0 -301          # keep only the newest 300
+
+# feed read: first page of candidates
+ZREVRANGE feed:777 0 199 WITHSCORES
+
+# next page: everything strictly older than the cursor score
+ZREVRANGEBYSCORE feed:777 (1767116900 -inf WITHSCORES LIMIT 0 200
+
+# post deleted: remove lazily, or filter at hydration time
+ZREM feed:777 1873450012345678848
+```
+
+- **Store IDs, not posts.** A post can be edited, deleted or liked; storing only IDs means one copy of each post, and hydration always sees the current version.
+- **Bound the size.** 300 to 800 entries per user covers almost every session. Users who scroll further fall back to the pull path from the database.
+- **Shard by user ID.** Redis Cluster spreads `feed:<userId>` keys across slots. One feed is always on one shard, so a read is one round trip.
+- **Small sets are compact.** Redis stores small sorted sets in a compact listpack encoding, which is what makes the 20 bytes per entry estimate realistic.
+- **The cache is rebuildable.** If a shard is lost, feeds can be regenerated by pulling recent posts from followees. Losing it costs latency, not data.
+- **Cold start.** A user returning after months has no feed key. The feed service builds one with a pull, writes it to Redis and turns push back on for that user.
+
+## Step 9: Deep dive: ranking
+
+Most large feeds are ranked rather than strictly chronological. Instagram switched from chronological to a ranked feed in 2016; Facebook's feed has been ranked for much longer.
+
+```mermaid
+%% Ranking funnel: cheap stages first, expensive model on few candidates
+flowchart LR
+  CG["Candidate generation · pushed feed plus pulled celebrities · about 500"] --> F["Filtering · seen, blocked, deleted"]
+  F --> L1["Light ranker · simple model · keep 100"]
+  L1 --> L2["Heavy ranker · neural net · score 100"]
+  L2 --> RR["Re-ranking · diversity, author caps, freshness"]
+  RR --> P["Page of 20"]
+```
+
+- **Candidate generation** gathers a few hundred posts cheaply. In-network candidates come from the feed cache; out-of-network suggestions can come from embedding similarity.
+- **Features**: how often the reader interacts with the author, post age, media type, engagement so far, the reader's recent behaviour.
+- **Model**: predicts probabilities (like, comment, share, hide) and combines them into one score with tuned weights.
+- **Re-ranking rules** stop one author from filling the page, mix media types and keep very fresh posts near the top.
+- **Latency budget**: the heavy model only runs on about 100 candidates; feature lookups come from a low-latency feature store.
+- **Fallback**: if the ranker is slow or down, serve the candidates in time order. A chronological feed is far better than an error.
+
+## Step 10: Deep dive: pagination with cursors
+
+Offset pagination (`?page=3`) breaks on a feed: if five new posts arrive while you scroll, page 3 now starts five posts earlier and you see duplicates.
+
+A **cursor** encodes where the last page ended, for example the score and post ID of the last item, base64-encoded:
+
+```text
+cursor = base64("s=1767116900,id=1873449990000000000")
+next page = items with (score, id) strictly less than (1767116900, 1873449990000000000)
+```
+
+- The **tie-breaker** (post ID) matters: several posts can share a score.
+- New posts above the first page do not shift anything. The app shows a "New posts" pill and fetches the top again when tapped.
+- For **ranked feeds**, scores change between requests, so the server keeps a short-lived **session snapshot** (the ranked list of IDs for this scroll session, in Redis with a TTL of about 30 minutes) and the cursor is an index into it.
+- Cursors are opaque and can be signed so clients cannot craft them.
+
+## Step 11: Media delivery
+
+- The client asks for an upload URL, then uploads **directly to S3** (multipart for videos). API servers never carry media bytes.
+- A `media.uploaded` event triggers a processor that creates **resized variants** (for example 150, 640 and 1080 pixels wide, in WebP or AVIF) and strips location metadata.
+- Posts reference media IDs; the feed response returns **CDN URLs** for the right variant.
+- The CDN serves almost all image traffic. Images are immutable once processed, so they can be cached with long TTLs and content-hashed URLs.
+- Videos use the adaptive streaming pipeline described in the video streaming case study.
+
+## Scaling and bottlenecks
+
+| Bottleneck | Why it hurts | Fix |
+| --- | --- | --- |
+| Celebrity fan-out | One post becomes tens of millions of writes | Hybrid model: pull for accounts above the threshold |
+| Hot celebrity timelines | Millions of readers fetch the same author partition | Cache posts-by-author in Redis or Memcached with replicas, plus in-process caches on feed servers |
+| Fan-out lag after a big event | Kafka consumer lag grows, posts appear late | Scale consumer groups, prioritise online followers, partition by author |
+| Redis memory | Hundreds of millions of feeds | Store IDs only, trim to N entries, skip inactive users |
+| Hydration fan-out | 20 posts, 20 authors, counters: many keys | One multi-get per cache tier, co-locate objects, cache aggressively |
+| Social graph reads | Follower lists of millions of IDs | Paginate followers, store graph in a dedicated sharded store |
+| Like counters | Very hot keys on viral posts | Counter in Redis with batched flush, approximate display (1.2K) |
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Redis feed shard lost | Some users have empty feeds | Replicas with automatic failover; rebuild feeds on demand via pull |
+| Fan-out workers down | New posts stop appearing in feeds | Kafka retains events; workers catch up when back. Read path can pull recent posts for freshness |
+| Ranking service slow | Feed latency spikes | Timeout of about 100 ms, then fall back to chronological order |
+| Post deleted after fan-out | Deleted post IDs remain in feeds | Filter at hydration (object missing or tombstoned); lazy `ZREM` |
+| Duplicate events | Same post inserted twice | `ZADD` is idempotent on the same member; idempotency key on create |
+| Kafka partition hot | One busy author slows a partition | Celebrities are not fanned out, so partitions stay balanced |
+| Region outage | Users in that region cannot load feeds | Multi-region deployment; feed caches rebuild in the surviving region |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Fan-out | Hybrid push and pull | Pure push breaks on celebrities; pure pull is too slow for heavy followers |
+| Feed storage | Redis sorted sets of IDs | Storing whole posts duplicates data and makes edits and deletes hard |
+| Post store | Cassandra or sharded MySQL | A single SQL primary cannot take the write volume |
+| Event transport | Kafka keyed by author | Synchronous fan-out would make posting slow and fragile |
+| Ordering | Ranked with chronological fallback | Pure chronological is simpler but lowers engagement at scale |
+| Pagination | Opaque cursor | Offsets produce duplicates and gaps on a live feed |
+| Consistency | Eventual (seconds) | Strong consistency across millions of feeds is not worth the cost |
+
+## How real companies do it
+
+<Callout type="example">
+- **X (Twitter)** has described its home timeline as fan-out on write into **Redis** clusters holding recent tweet IDs per user (about 800 per timeline), with very large accounts merged in at read time instead of fanned out. In 2023 it open-sourced parts of its recommendation pipeline, which gathers around 1,500 candidates and scores them with a neural network ranker.
+- **Facebook** has described **Multifeed**, which leans towards fan-out on read: posts are stored per author in leaf servers, and aggregator servers query them at request time, then rank the result.
+- **Instagram** started with feeds in Redis and moved to a ranked feed in 2016. Its engineering team has also written about using Cassandra for feed-related storage.
+- **LinkedIn** built FollowFeed, a feed system that indexes activities per member and assembles feeds at read time with a ranking layer.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Recommendation-first feeds**: TikTok-style "For You" feeds mix in a large share of posts from accounts you do not follow, so candidate generation leans on embeddings and approximate nearest neighbour search, not just the follow graph.
+- **Transformer and sequence models** for ranking that look at a user's recent interaction history as a sequence instead of hand-built features.
+- **User-chosen algorithms**: Bluesky's AT Protocol lets third parties publish custom feed generators that users subscribe to, separating the feed algorithm from the app.
+- **Regulation**: the EU Digital Services Act requires very large platforms to offer at least one feed option not based on profiling, so many apps now ship a chronological feed toggle.
+- **Integrity signals** (spam, misinformation, AI-generated content labels) are now standard ranking features.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **newspaper delivery service**. For most writers, the paper prints their article and drops a copy in every subscriber's mailbox overnight (fan-out on write). For a famous columnist with millions of readers, printing a copy per reader is too slow, so readers pick up that column at the newsstand when they want it (fan-out on read). Your morning bundle is the mailbox plus a stop at the newsstand, sorted by an editor who knows what you like (ranking).
+</Callout>
+
+## Interview questions
+
+<QA q="Fan-out on write or fan-out on read: which would you choose and why?">
+Neither alone. **Fan-out on write** gives the fastest reads (one Redis range read) but write cost scales with follower count, so a celebrity post means tens of millions of inserts. **Fan-out on read** makes writes trivial but each read must query and merge hundreds of author timelines, which is hard to keep under 300 ms. Since reads dominate (about 50 to 1), I default to **push** and switch to **pull for authors above a follower threshold** (for example 10K to 100K, tuned on cost). At read time the feed service merges the precomputed feed with the recent posts of the few celebrities the user follows. I also skip fan-out to inactive users and rebuild their feed on return.
+</QA>
+
+<QA q="How do you handle a celebrity with 100 million followers posting?">
+Do not fan out. Store the post only in the posts-by-author table and its cache. Every reader who follows that celebrity pulls the author's latest posts at read time and merges them. Because millions of readers request the same rows, the celebrity timeline is a **hot key**: cache it in Redis or Memcached with multiple replicas and keep a small in-process cache (a few seconds) on feed servers. Notifications to followers, if any, go through a separate rate-controlled pipeline.
+</QA>
+
+<QA q="Why store post IDs in the feed cache instead of full post objects?">
+Storing IDs keeps one copy of each post. Edits, deletes, like counts and privacy changes are visible immediately because hydration reads the current object. Full objects in every follower's feed would multiply memory by the post size and turn every edit into a fan-out. IDs (about 8 bytes, plus a score) are what make keeping hundreds of millions of feeds in memory affordable.
+</QA>
+
+<QA q="How do you paginate a feed when new posts keep arriving?">
+Use **cursor pagination**, not offsets. The cursor encodes the score and post ID of the last item returned; the next page asks for items strictly below it, so new posts at the top never shift later pages. The post ID breaks ties between equal scores. For ranked feeds, store a ranked snapshot of IDs for the scroll session in Redis with a TTL and make the cursor an index into it, so reranking does not reorder items the user is scrolling through. New posts are offered through a "New posts" pill that reloads the top.
+</QA>
+
+<QA q="A user deletes a post that was already fanned out to 5,000 feeds. What happens?">
+The post row is marked deleted (tombstoned) in the post store and its cache entry is invalidated. Feeds still hold the ID, but **hydration filters it out** because the object is missing or marked deleted, so it never renders. Optionally a `post.deleted` event drives a lazy `ZREM` from followers' feeds to reclaim space. The same filter handles blocks and privacy changes, which is another reason to hydrate at read time.
+</QA>
+
+<QA q="How would you make a new post appear in followers' feeds within a few seconds at peak?">
+Publish `post.created` to Kafka immediately after the durable write, run fan-out workers as a large consumer group with autoscaling on **consumer lag**, split each author's follower list into batches processed in parallel, pipeline Redis writes per shard, and **prioritise online followers** (known from the connection or presence service). For users who are online right now, a separate real-time channel can push a "new posts" hint. Monitor end-to-end fan-out latency as an SLO.
+</QA>
+
+<QA q="What happens when the ranking service is down?">
+The feed must still load. The feed service calls the ranker with a tight timeout (about 100 ms) behind a circuit breaker; on failure it returns candidates in **reverse chronological order**, which is always available from the sorted set scores. You can also cache the last ranked snapshot per user for a short time and serve that. Log the fallback rate so degraded ranking is visible.
+</QA>
+
+<QA q="How do you build the feed for a user who has not opened the app in six months?">
+Inactive users are excluded from fan-out, so they have no feed key. On their first request the feed service does a **pull**: fetch the list of followees, read the latest posts of each (bounded, in parallel), merge, rank and write the result into `feed:<userId>`. It also marks the user active so fan-out workers start pushing to them again. The first load is slower, which is acceptable for a rare case and saves a large amount of memory and write traffic.
+</QA>
+
+<Callout type="key">
+News feed = **precomputed lists of post IDs plus read-time hydration and ranking**. In interviews, do the fan-out math (about 230K inserts per second, millions for one celebrity), choose the **hybrid** push and pull model, keep feeds as trimmed Redis sorted sets of IDs, publish post events to Kafka, rank with a chronological fallback, paginate with opaque cursors and serve media from a CDN.
+</Callout>

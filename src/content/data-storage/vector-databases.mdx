@@ -1,0 +1,323 @@
+export const meta = {
+  title: 'Vector Databases & Semantic Search',
+  summary: 'Store embeddings and find the most similar ones fast: the retrieval engine behind semantic search, recommendations and RAG.',
+  level: 'Intermediate',
+  tags: ['embeddings', 'ANN', 'HNSW', 'IVF', 'pgvector', 'Pinecone', 'Qdrant', 'Milvus', 'RAG', 'hybrid search'],
+  order: 15,
+};
+
+<Callout type="tldr">
+An **embedding model** turns text, images or products into vectors of a few hundred to a few thousand numbers, placed so that similar meanings end up close together. A **vector database** stores those vectors and answers "which stored vectors are nearest to this one?" in milliseconds using **approximate nearest neighbour (ANN)** indexes such as HNSW or IVF. Combined with metadata filters and keyword search, it is the retrieval step in **RAG** (retrieval-augmented generation).
+</Callout>
+
+## Definition
+
+- **Embedding**: a fixed-length array of floats, for example 768 or 1536 dimensions, produced by a model such as OpenAI `text-embedding-3-small`, Cohere Embed or open models like BGE and E5. Texts with similar meaning get vectors that point in similar directions.
+- **Vector search (k-NN)**: given a query vector, return the k stored vectors closest to it.
+- **Vector database**: a system that stores vectors with IDs and metadata, builds ANN indexes, supports filtering and updates, and scales the search across nodes. It can be a dedicated product (Pinecone, Qdrant, Milvus, Weaviate) or a feature of an existing database (pgvector for PostgreSQL, OpenSearch and Elasticsearch k-NN, MongoDB Atlas Vector Search, Redis).
+
+```mermaid
+%% Ingest path and query path share the same embedding model
+flowchart LR
+  subgraph ING [Ingest]
+    D["Documents"] --> C["Chunker"]
+    C --> E1["Embedding model"]
+    E1 --> V[("Vector DB<br/>vector + text + metadata")]
+  end
+  subgraph QRY [Query]
+    Q["User query"] --> E2["Same embedding model"]
+    E2 -->|"query vector"| V
+    V -->|"top-k similar chunks"| R["Results"]
+  end
+```
+
+## Why it matters
+
+- **Keyword search misses meaning.** "How do I reset my password" and "forgot login credentials" share no words but mean the same thing. Embeddings match them.
+- **LLMs need grounding.** RAG retrieves relevant private documents and puts them in the prompt so the model answers from your data, with citations, instead of guessing.
+- **Recommendations and deduplication**: "items similar to this one", near-duplicate images, fraud pattern matching.
+- **Brute force does not scale.** Comparing a query against 100 million 1,536-dimension vectors means about 150 billion multiply-adds per query. ANN indexes look at a small fraction of them.
+
+## Similarity metrics
+
+| Metric | Formula idea | Range | When to use |
+| --- | --- | --- | --- |
+| Cosine similarity | Angle between vectors, ignores length | -1 to 1 (higher is closer) | Text embeddings; the common default |
+| Dot product (inner product) | Sum of element products, includes length | Unbounded (higher is closer) | Vectors already normalised (then equals cosine) or models trained for dot product |
+| Euclidean (L2) | Straight-line distance | 0 and up (lower is closer) | Image and some vision embeddings, k-means based indexes |
+
+Most text embedding models output **normalised** vectors, so cosine, dot product and L2 give the same ranking. Always use the metric the model was trained for.
+
+## ANN indexes
+
+Exact search is accurate but linear in data size. ANN indexes trade a little **recall** (the share of true nearest neighbours you actually return) for large speed-ups.
+
+### HNSW (Hierarchical Navigable Small World)
+
+A multi-layer graph. Upper layers have few nodes with long links; the bottom layer has every vector linked to its nearest neighbours. Search starts at the top, greedily walks toward the query, and drops down a layer each time it cannot get closer.
+
+```mermaid
+%% HNSW search: greedy walk on sparse upper layers, refine on the dense bottom layer
+flowchart TB
+  subgraph L2 [Layer 2, few nodes]
+    A2["entry point"] --> B2["closer node"]
+  end
+  subgraph L1 [Layer 1]
+    B1["same node"] --> C1["closer"] --> D1["closer"]
+  end
+  subgraph L0 [Layer 0, all vectors]
+    D0["same node"] --> E0["neighbour"] --> F0["best candidates, ef_search wide"]
+  end
+  B2 -->|"descend"| B1
+  D1 -->|"descend"| D0
+```
+
+Parameters: `M` (links per node), `ef_construction` (build quality), `ef_search` (search breadth; higher means better recall, slower queries).
+
+### IVF (inverted file index)
+
+Run k-means to split vectors into `nlist` clusters. At query time, find the `nprobe` closest centroids and only scan vectors in those clusters. Fast to build, lower memory than HNSW, but recall drops for queries near cluster borders unless `nprobe` is raised.
+
+### PQ (product quantization)
+
+A compression technique, usually combined with IVF (IVF-PQ). Each vector is split into sub-vectors, and each sub-vector is replaced by the ID of its nearest centroid in a small codebook. A 1,536-float vector (6 KB) can shrink to under 100 bytes. Distances are approximate, so systems often **re-score** the top candidates with full vectors. Simpler options are **scalar quantization** (float32 to int8) and **binary quantization** (1 bit per dimension).
+
+### DiskANN
+
+A graph index (Vamana) designed to live mostly on **SSD**, with only compressed vectors in RAM. It serves billion-scale datasets on one machine with good recall, at the cost of SSD reads per query. Used in Azure services, Milvus and as StreamingDiskANN in pgvectorscale.
+
+| Index | Recall | Query speed | Memory | Build time | Updates | Good for |
+| --- | --- | --- | --- | --- | --- | --- |
+| Flat (brute force) | 100 percent | Slow, linear | Full vectors | None | Trivial | Under about 100k vectors, ground truth |
+| HNSW | Very high | Very fast | High (vectors + graph) | Slow | Good inserts, deletes are harder | Default for most workloads that fit in RAM |
+| IVF-Flat | High, depends on nprobe | Fast | Full vectors | Fast, needs training | Needs retraining if data drifts | Large datasets, batch loads |
+| IVF-PQ | Medium, re-score helps | Very fast | Very low | Medium | Same as IVF | Hundreds of millions to billions in RAM |
+| DiskANN | High | Fast (SSD-bound) | Low RAM | Slow | Supported in newer versions | Billion-scale on SSD, cost-sensitive |
+
+## Filtering and hybrid search
+
+### Metadata filtering
+
+Real queries say "similar chunks, but only for `tenant_id = acme` and `lang = en`". Three approaches:
+
+- **Post-filtering**: search top-k, then drop non-matching results. Simple, but if the filter is selective you may end up with zero results.
+- **Pre-filtering**: filter first, then search only matching vectors. Accurate, but slow if it falls back to brute force.
+- **Filtered index traversal**: the ANN search skips non-matching nodes while walking the graph (Qdrant, Weaviate, Milvus, and pgvector 0.8 iterative scans). This is what modern engines do.
+
+For strict multi-tenancy, use a separate collection, partition or namespace per tenant, so a filter bug cannot leak data.
+
+### Hybrid search
+
+Embeddings are weak on exact terms: product codes, error IDs, names. **Hybrid search** runs BM25 keyword search and vector search and merges the lists, usually with **Reciprocal Rank Fusion (RRF)**: each document scores the sum of `1 / (k + rank)` across lists. A **reranker** (cross-encoder such as Cohere Rerank or BGE reranker) then rescores the top 50-100 candidates by reading the query and each chunk together, which is more accurate than vector similarity alone.
+
+### pgvector example
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE chunks (
+  id bigserial PRIMARY KEY,
+  tenant_id text NOT NULL,
+  content text NOT NULL,
+  embedding vector(1536)
+);
+
+CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+
+-- <=> is cosine distance; smaller is closer
+SET hnsw.ef_search = 100;
+SELECT id, content, 1 - (embedding <=> $1) AS similarity
+FROM chunks
+WHERE tenant_id = 'acme'
+ORDER BY embedding <=> $1
+LIMIT 20;
+```
+
+## RAG pipeline and chunking
+
+```mermaid
+%% Retrieval-augmented generation: correct order of steps at query time
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant A as RAG service
+  participant E as Embedding model
+  participant V as Vector DB
+  participant R as Reranker
+  participant L as LLM
+  U->>A: question
+  A->>E: embed question
+  E-->>A: query vector
+  A->>V: ANN top 50 with tenant filter, plus BM25
+  V-->>A: candidate chunks
+  A->>R: rerank question against candidates
+  R-->>A: top 5 chunks
+  A->>L: prompt with instructions, chunks, question
+  L-->>A: grounded answer with citations
+  A-->>U: streamed answer
+```
+
+**Chunking** decides what a "document" is for retrieval:
+
+- **Fixed-size with overlap**: for example 500 tokens with 50 tokens overlap. Simple and robust.
+- **Structure-aware**: split on headings, paragraphs, code blocks or table rows so chunks are coherent.
+- **Semantic chunking**: split where embedding similarity between sentences drops.
+- **Parent-child**: embed small chunks for precise matching, but send the larger parent section to the LLM for context.
+- Store **metadata** with each chunk (source URL, section title, tenant, updated date, ACL) for filtering and citations.
+
+Too small and chunks lose context; too large and the embedding becomes a blurry average and wastes prompt tokens.
+
+## Walkthrough: a RAG query
+
+<Walkthrough
+  title="RAG: from user question to grounded answer"
+  height={360}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'support portal', x: 9, y: 50, kind: 'user' },
+    { id: 'app', label: 'RAG service', sub: 'Python API', x: 34, y: 50, kind: 'service' },
+    { id: 'embed', label: 'Embedding API', sub: 'text-embedding-3-small', x: 62, y: 14, kind: 'external' },
+    { id: 'vdb', label: 'Qdrant', sub: 'HNSW, cosine', x: 88, y: 34, kind: 'db' },
+    { id: 'rerank', label: 'Reranker', sub: 'cross-encoder', x: 88, y: 76, kind: 'worker' },
+    { id: 'llm', label: 'LLM', sub: 'chat completion', x: 60, y: 86, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'user', to: 'app', label: 'How do I rotate API keys?', detail: 'The question arrives with the user session, which tells the service the tenant is acme and the user role.' },
+    { from: 'app', to: 'embed', label: 'POST /embeddings', detail: 'The question is embedded with the same model used at ingest time. Mixing models makes the vectors incomparable.' },
+    { from: 'embed', to: 'app', label: 'float[1536]', tone: 'ok', detail: 'A normalised 1536-dimension vector comes back in tens of milliseconds.' },
+    { from: 'app', to: 'vdb', label: 'search limit=50, tenant=acme', detail: 'Qdrant walks the HNSW graph while applying the tenant filter, and the service also runs a BM25 query for exact terms like API key.' },
+    { from: 'vdb', to: 'app', label: '50 chunks + scores', tone: 'ok', detail: 'Candidates come back with their text and metadata. The two result lists are merged with reciprocal rank fusion.' },
+    { from: 'app', to: 'rerank', label: 'rerank(query, 50 chunks)', detail: 'A cross-encoder reads the question and each chunk together and scores relevance more accurately than vector distance.' },
+    { from: 'rerank', to: 'app', label: 'top 5 chunks', tone: 'ok', detail: 'Only the five best chunks are kept, to fit the context window and reduce cost and distraction.' },
+    { from: 'app', to: 'llm', label: 'system + 5 chunks + question', detail: 'The prompt tells the model to answer only from the provided sources and cite them by ID.' },
+    { from: 'llm', to: 'app', label: 'answer with [doc-12] citations', tone: 'ok', detail: 'The model returns a grounded answer. The service can check that every cited ID was in the context.' },
+    { from: 'app', to: 'user', label: 'streamed answer + source links', tone: 'ok', detail: 'Tokens stream to the browser, with links to the source documents so the user can verify.' },
+  ]}
+/>
+
+## Popular vector databases
+
+| System | Type | Index options | Notes |
+| --- | --- | --- | --- |
+| pgvector | PostgreSQL extension | HNSW, IVFFlat | Vectors next to relational data, SQL joins, transactions; good up to tens of millions of vectors |
+| Pinecone | Managed, serverless | Proprietary | No ops, namespaces for tenants, hybrid sparse-dense vectors |
+| Qdrant | Open source (Rust), cloud | HNSW, quantization | Strong filtered search, payload indexes |
+| Weaviate | Open source (Go), cloud | HNSW, flat, dynamic | Built-in vectorizer modules, hybrid BM25 + vector |
+| Milvus / Zilliz | Open source, distributed | HNSW, IVF, PQ, DiskANN, GPU | Billion-scale, separates storage and compute |
+| OpenSearch / Elasticsearch | Search engine with k-NN | HNSW (Lucene, Faiss), IVF | Mature full-text plus vectors in one query |
+
+<Compare items={[
+  { title: 'Vector feature in your existing DB', tagline: 'pgvector, OpenSearch, MongoDB Atlas', points: ['One system to run, back up and secure', 'Join vectors with business data and ACLs', 'Transactions keep vectors in sync with rows', 'May hit limits at hundreds of millions of vectors'] },
+  { title: 'Dedicated vector database', tagline: 'Pinecone, Qdrant, Milvus, Weaviate', points: ['Built for ANN at large scale', 'Advanced quantization and filtered search', 'Another system to sync and operate', 'Needs a pipeline to keep it consistent with the source of truth'] },
+]} />
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Finds results by meaning, across wording and even languages',
+    'Works for text, images, audio and user behaviour with the same machinery',
+    'Millisecond queries over millions to billions of vectors with ANN',
+    'Grounds LLM answers in private, up-to-date data',
+  ]}
+  cons={[
+    'Approximate: results can miss true neighbours; recall must be measured',
+    'Weak on exact matches like IDs and codes without hybrid search',
+    'High memory cost for HNSW on large datasets unless quantized',
+    'Changing the embedding model means re-embedding everything',
+    'Hard to explain why a result ranked where it did',
+  ]}
+/>
+
+## Best practices
+
+- **Start with pgvector or your existing search engine**; move to a dedicated database when scale or features require it.
+- **Measure recall and relevance** on a labelled evaluation set, not just latency. Tune `ef_search` or `nprobe` against it.
+- Use **hybrid search plus a reranker** for production RAG.
+- **Version embeddings**: store the model name with each vector, and re-embed into a new index before switching.
+- Use **quantization** (int8 or binary with re-scoring) to cut memory 4-32 times.
+- Enforce **access control at retrieval time** with filters or per-tenant collections, never only in the prompt.
+- Keep chunks **traceable** to source documents and refresh them when documents change.
+
+## Real-world examples
+
+<Callout type="example">
+- **Spotify**: built Annoy, an early open-source ANN library, for music recommendations; later moved to Voyager, based on HNSW.
+- **Meta**: built FAISS, the widely used library for IVF, PQ and GPU vector search.
+- **E-commerce search**: hybrid keyword plus vector search so "running shoes for flat feet" finds relevant products without exact words.
+- **Customer support bots**: RAG over help-centre articles and tickets, filtered by product and customer.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Vectors became a feature, not just a product category**: PostgreSQL (pgvector), OpenSearch, Elasticsearch, MongoDB Atlas, Redis, Oracle and SQL Server all ship vector search.
+- **pgvector 0.8** (late 2024) added iterative index scans, fixing the classic problem of filtered HNSW queries returning too few rows. Timescale's **pgvectorscale** adds a StreamingDiskANN index for PostgreSQL.
+- **Quantization by default**: binary and int8 quantization with re-scoring (for example Elasticsearch BBQ, Qdrant binary quantization) cut memory by large factors with small recall loss. Matryoshka embeddings let you truncate vectors to fewer dimensions.
+- **Hybrid search is standard**: Milvus 2.5 (late 2024) added built-in BM25 full-text search, and most engines now offer BM25 plus vectors with RRF fusion.
+- **Amazon S3 Vectors** (preview July 2025) stores and queries vectors directly in S3 for low-cost, large, infrequently queried collections.
+- **Beyond plain RAG**: agentic retrieval, where the LLM issues several searches as tool calls, and late-interaction models like ColBERT and ColPali for higher accuracy on text and document images.
+</Callout>
+
+## Comparison with related concepts
+
+| | Vector search | Keyword search (BM25) | Relational query |
+| --- | --- | --- | --- |
+| Matches on | Meaning (embedding closeness) | Shared terms, weighted by rarity | Exact predicates |
+| Index | HNSW, IVF, DiskANN | Inverted index | B-tree, hash |
+| Result | Ranked by similarity, approximate | Ranked by relevance score, exact terms | Exact set |
+| Weak at | Exact IDs, rare terms, explainability | Synonyms, paraphrases, other languages | Fuzzy or semantic matching |
+| Examples | Qdrant, pgvector, Pinecone | Elasticsearch, OpenSearch, Lucene | PostgreSQL, MySQL |
+
+## Analogy
+
+<Callout type="analogy">
+Think of a huge **library where books are shelved by topic, not by title**. Books about similar things sit physically near each other (embeddings). To find what you need, you do not read every shelf; you follow signposts from the big hall to the right wing, then the right aisle, then the right shelf (HNSW layers). A librarian then reads the 50 books you pulled and hands you the best 5 (reranker), and you write your report only from those books (RAG).
+</Callout>
+
+## Interview questions
+
+<QA q="What is an embedding and why does vector search find things keyword search misses?">
+An embedding is a dense vector produced by a model trained so that inputs with similar meaning map to nearby points. Keyword search (BM25) matches shared terms, so it misses synonyms and paraphrases. Vector search compares meaning: "reset password" and "forgot login" land close together. The flip side is that embeddings are weak on exact strings like order IDs, which is why production systems use hybrid search.
+</QA>
+
+<QA q="Explain HNSW and its main tuning parameters.">
+HNSW builds a layered proximity graph. Every vector is in the bottom layer, linked to its nearest neighbours; each higher layer contains a random, exponentially smaller subset. A search starts at an entry point in the top layer, moves greedily toward the query, and descends layer by layer, finishing with a wider search in the bottom layer.
+
+- `M`: links per node. Higher gives better recall and more memory.
+- `ef_construction`: candidate list size while building. Higher gives a better graph and slower builds.
+- `ef_search`: candidate list size while querying. The main recall versus latency knob.
+
+It gives excellent recall and speed but keeps full vectors and the graph in memory.
+</QA>
+
+<QA q="HNSW vs IVF-PQ: when would you choose each?">
+**HNSW** when the dataset fits in RAM and you want the best recall and latency with frequent inserts. **IVF-PQ** when you have hundreds of millions or billions of vectors and memory is the constraint: PQ compresses vectors by 10-60 times, and IVF limits the scan to a few clusters. Expect lower recall, so re-score top candidates with full vectors. **DiskANN** is the third option when you want graph-quality recall at billion scale with data mostly on SSD.
+</QA>
+
+<QA q="How do you combine metadata filters with vector search without losing results?">
+Post-filtering (search then filter) can return too few results when the filter is selective. Pre-filtering with brute force is exact but slow. Modern engines apply the filter **during** index traversal, skipping non-matching nodes and widening the search until k results are found (Qdrant, Weaviate, Milvus, pgvector 0.8 iterative scans). For very selective filters, the planner may switch to exact search over the filtered subset. For tenant isolation, partition by tenant so the filter is structural.
+</QA>
+
+<QA q="Design a RAG system for a company's internal documents.">
+1. **Ingest**: connectors pull documents, keep ACLs, split them into structure-aware chunks with overlap, embed them, and upsert into a vector store with metadata (source, section, ACL groups, updated time). Re-index on change events.
+2. **Query**: embed the question, run hybrid search (vector + BM25) with an ACL filter for the user's groups, fuse with RRF, rerank the top 50 to the top 5.
+3. **Generate**: prompt the LLM to answer only from the provided chunks and cite them; stream the answer with source links.
+4. **Evaluate and operate**: a labelled question set to measure retrieval recall and answer faithfulness, logging of retrieved chunks, caching of frequent queries, and a re-embedding plan for model upgrades.
+</QA>
+
+<QA q="Cosine similarity, dot product or Euclidean distance: which should you use?">
+Use the metric the embedding model was trained with. For normalised vectors (unit length), all three rank results identically, and dot product is the cheapest to compute. Cosine ignores vector length, which suits text where length is not meaningful. Dot product rewards length, which some recommendation models use to encode popularity. L2 is common for image embeddings and clustering-based indexes.
+</QA>
+
+<QA q="Why does chunk size matter in RAG and how do you choose it?">
+Each chunk becomes one embedding. Too large and the vector averages many topics, so it matches nothing precisely, and it wastes prompt tokens. Too small and the chunk lacks context, so the LLM gets fragments. Start around 300-800 tokens with 10-20 percent overlap, split on document structure, and measure retrieval quality on real questions. Parent-child retrieval (match small chunks, send the parent section) gets the benefits of both.
+</QA>
+
+<QA q="When should you use pgvector instead of a dedicated vector database?">
+Use pgvector when you already run PostgreSQL, the dataset is up to tens of millions of vectors, and you want vectors in the same transaction as the rows they describe, with SQL filters, joins and existing backup and access control. Move to a dedicated system (Qdrant, Milvus, Pinecone) for hundreds of millions to billions of vectors, very high query rates, heavy filtered search at scale, or advanced quantization and multi-tenant features, accepting a second system to keep in sync.
+</QA>
+
+<Callout type="key">
+Vector database = **store embeddings, find nearest neighbours fast, with filters**. In interviews, cover the embedding step, the similarity metric, the ANN index trade-off (HNSW for RAM and recall, IVF-PQ or DiskANN for scale), filtered and hybrid search with reranking, and the full **RAG order**: embed, retrieve, rerank, prompt, answer.
+</Callout>

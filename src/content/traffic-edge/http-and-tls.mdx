@@ -1,0 +1,287 @@
+export const meta = {
+  title: 'HTTP/1.1, HTTP/2, HTTP/3 & TLS',
+  summary: 'What happens on the wire before and during a web request: TCP and QUIC handshakes, TLS 1.3, and how each HTTP version moves data.',
+  level: 'Intermediate',
+  tags: ['HTTP/1.1', 'HTTP/2', 'HTTP/3', 'QUIC', 'TLS 1.3', 'TCP', 'head-of-line blocking', 'HPACK', 'caching headers'],
+  order: 7,
+};
+
+<Callout type="tldr">
+Before a single byte of a page arrives, the client spends round trips on handshakes: **1 RTT for TCP** plus **1 RTT for TLS 1.3**. **HTTP/1.1** sends one request at a time per connection, **HTTP/2** multiplexes many streams over one TCP connection but still suffers TCP head-of-line blocking, and **HTTP/3** runs over **QUIC** on UDP, merging transport and TLS handshakes and making streams independent.
+</Callout>
+
+## Definition
+
+- **HTTP** (Hypertext Transfer Protocol) is the request/response protocol of the web: a method and path go out (`GET /cart`), a status, headers and body come back. The meaning (methods, status codes, headers) is the same in every version (RFC 9110); versions differ only in how messages are carried.
+- **TLS** (Transport Layer Security) encrypts and authenticates the connection. The server proves its identity with a certificate; both sides agree on keys. TLS 1.3 (RFC 8446) is the current version.
+- **TCP** gives a reliable, ordered byte stream. **QUIC** (RFC 9000) gives reliable, encrypted, multiplexed streams on top of UDP.
+
+```mermaid
+%% Protocol stacks: HTTP/3 replaces TCP + TLS with QUIC over UDP
+flowchart TB
+  subgraph H1 ["HTTP/1.1"]
+    A1["HTTP/1.1 · text"] --> A2["TLS (optional)"] --> A3[TCP] --> A4[IP]
+  end
+  subgraph H2 ["HTTP/2"]
+    B1["HTTP/2 · binary frames, HPACK"] --> B2["TLS 1.2+"] --> B3[TCP] --> B4[IP]
+  end
+  subgraph H3 ["HTTP/3"]
+    C1["HTTP/3 · QPACK"] --> C2["QUIC · streams + TLS 1.3 built in"] --> C3[UDP] --> C4[IP]
+  end
+```
+
+## Why it matters
+
+- **Latency is mostly round trips**: on a 100 ms mobile path, two handshake round trips cost 200 ms before the request is even sent.
+- **Choosing a protocol version** changes how many connections you need, how lost packets hurt you, and how proxies and load balancers must be configured.
+- **TLS everywhere** is mandatory for modern browser features, HTTP/2 in browsers and all of HTTP/3.
+- **Caching headers and status codes** are the contract between your servers, CDNs and browsers.
+
+## Connection setup
+
+### TCP three-way handshake
+
+1. Client sends **SYN** with its initial sequence number.
+2. Server replies **SYN-ACK** with its own sequence number and an acknowledgement.
+3. Client sends **ACK**. The connection is open after **1 RTT**; the client can send data with or right after this ACK.
+
+### TLS 1.3 handshake (1-RTT)
+
+1. **ClientHello**: supported cipher suites, the server name (**SNI**), the application protocols it speaks (**ALPN**, for example `h2`, `http/1.1`), and a **key share** guessed for the likely key exchange group (for example X25519).
+2. **ServerHello** with the server's key share. Both sides can now derive keys, so everything after this is encrypted: **EncryptedExtensions**, **Certificate**, **CertificateVerify** (proof the server owns the private key) and **Finished**.
+3. Client verifies the certificate chain and sends its **Finished**, followed immediately by the first HTTP request.
+
+TLS 1.2 needed **2 RTT** for the same thing. TLS 1.3 also removed weak algorithms such as RSA key exchange, so every connection has forward secrecy.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant S as Server
+  C->>S: SYN
+  S-->>C: SYN-ACK
+  C->>S: ACK
+  Note over C,S: TCP open after 1 RTT
+  C->>S: ClientHello (SNI, ALPN, key_share)
+  S-->>C: ServerHello + EncryptedExtensions, Certificate, CertificateVerify, Finished
+  C->>S: Finished + GET / (encrypted)
+  S-->>C: 200 OK (encrypted)
+  Note over C,S: First response byte after about 2 RTT
+```
+
+<Walkthrough
+  title="TCP, then TLS 1.3, then the first HTTP/2 request"
+  height={300}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'Chrome', x: 10, y: 50, kind: 'client' },
+    { id: 'edge', label: 'Edge server', sub: 'Nginx · shop.example.com', x: 50, y: 50, kind: 'lb' },
+    { id: 'app', label: 'App server', sub: '10.0.1.11:8080', x: 88, y: 50, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'browser', to: 'edge', label: 'SYN · seq=1000', detail: 'The browser asks to open a TCP connection to port 443 and picks a random starting sequence number.' },
+    { from: 'edge', to: 'browser', label: 'SYN-ACK · seq=5000 ack=1001', detail: 'The server agrees, picks its own sequence number and acknowledges the client’s.' },
+    { from: 'browser', to: 'edge', label: 'ACK · ack=5001', detail: 'TCP is open after one round trip. Nothing is encrypted yet.' },
+    { from: 'browser', to: 'edge', label: 'ClientHello · SNI, ALPN h2, key_share', detail: 'SNI says which site it wants, ALPN offers h2 and http/1.1, and the key share lets the server finish key exchange in one reply.' },
+    { from: 'edge', to: 'browser', label: 'ServerHello + Cert + CertVerify + Fin', detail: 'The server sends its key share, then (already encrypted) its certificate, a signature proving it owns the key, and Finished. ALPN picks h2.' },
+    { from: 'browser', to: 'browser', label: 'verify cert chain for shop.example.com', detail: 'The browser checks the chain up to a trusted root, the host name and the validity dates.' },
+    { from: 'browser', to: 'edge', label: 'Finished + HEADERS: GET /', detail: 'The client completes TLS and sends the HTTP/2 request on stream 1 in the same flight. Total so far: 2 RTT.' },
+    { from: 'edge', to: 'app', label: 'GET / (pooled keep-alive)', detail: 'TLS ends at the edge. The request goes to the app over an already-open internal connection, so no new handshake.' },
+    { from: 'app', to: 'edge', label: '200 OK · text/html', detail: 'The app renders the page.' },
+    { from: 'edge', to: 'browser', label: 'HEADERS 200 + DATA frames', tone: 'ok', detail: 'The edge sends the response as HTTP/2 frames on stream 1. Further requests reuse this connection with zero handshake cost.' },
+  ]}
+/>
+
+### TLS 1.3 resumption and 0-RTT
+
+When a client has connected before, the server can give it a **session ticket** (pre-shared key). On the next visit the client can send **early data** (the HTTP request) in its very first flight: **0-RTT**.
+
+Caveats:
+
+- Early data is **replayable**: an attacker can capture and resend it. Only allow it for safe, idempotent requests like `GET`. Servers and CDNs often reject early data for anything else, and can answer `425 Too Early`.
+- Early data does not have full forward secrecy, since it is protected only by the resumption key.
+- Many deployments disable 0-RTT entirely and accept 1-RTT resumption.
+
+## HTTP versions
+
+### HTTP/1.1
+
+- Text protocol. **Keep-alive** (persistent connections) is the default, so one TCP+TLS connection can carry many requests, **one after another**.
+- **Head-of-line blocking**: a slow response blocks every request queued behind it on that connection. Pipelining was meant to fix this but was never usable in browsers.
+- Browsers work around it by opening **about 6 connections per host**, which led to tricks like domain sharding, sprites and bundling.
+- Headers are repeated uncompressed on every request (cookies, user agent).
+
+### HTTP/2
+
+- **Binary framing**: messages are split into frames tagged with a **stream ID**, so many requests and responses are **multiplexed** on one connection, interleaved.
+- **HPACK** header compression: a static and dynamic table of previously sent headers, so repeated headers cost a few bytes.
+- **Stream prioritisation** and flow control per stream. Server push existed but browsers removed it; **103 Early Hints** replaced it.
+- Problem left: it still runs on **one TCP connection**. A single lost packet stalls **all** streams until it is retransmitted, because TCP delivers bytes in order. On lossy networks this can be worse than HTTP/1.1's six connections.
+
+### HTTP/3 over QUIC
+
+- **QUIC** runs over **UDP** port 443 and implements reliability, congestion control and streams itself, in user space.
+- **TLS 1.3 is built in**: the transport and crypto handshakes are combined, so a new connection takes **1 RTT** (0-RTT on resumption) instead of 2.
+- **Independent streams**: a lost packet only stalls the stream it belongs to. No transport head-of-line blocking.
+- **Connection migration**: connections are identified by a **connection ID**, not the IP and port 4-tuple, so a phone moving from Wi-Fi to mobile data keeps its connection.
+- **QPACK** replaces HPACK, because HPACK assumes in-order delivery that QUIC streams do not guarantee.
+- Discovery: the server advertises HTTP/3 with an `Alt-Svc: h3=":443"` header or a DNS **HTTPS** record; browsers fall back to HTTP/2 over TCP if UDP is blocked.
+
+```mermaid
+%% One lost packet: who has to wait?
+flowchart LR
+  L["Packet for stream 3 lost"] --> T{"Transport"}
+  T -->|"HTTP/2 over TCP"| ALL["Streams 1, 3, 5 all wait for the retransmit"]
+  T -->|"HTTP/3 over QUIC"| ONE["Only stream 3 waits, 1 and 5 continue"]
+```
+
+### Comparison
+
+| | HTTP/1.1 | HTTP/2 | HTTP/3 |
+| --- | --- | --- | --- |
+| Transport | TCP | TCP | QUIC over UDP |
+| Encoding | Text | Binary frames | Binary frames |
+| Concurrency | One request at a time per connection | Many streams on one connection | Many independent streams |
+| Header compression | None | HPACK | QPACK |
+| Head-of-line blocking | At HTTP and TCP level | At TCP level | Removed at transport level |
+| New connection cost with TLS 1.3 | 2 RTT (TCP + TLS) | 2 RTT (TCP + TLS) | 1 RTT |
+| Connection migration | No | No | Yes, via connection IDs |
+| Encryption | Optional | Required by browsers | Always |
+
+## Status codes cheat sheet
+
+| Code | Meaning | When you see it |
+| --- | --- | --- |
+| 200 OK | Success | Normal response |
+| 201 Created | Resource created | Successful `POST` |
+| 204 No Content | Success, empty body | `DELETE`, some `PUT` |
+| 206 Partial Content | Range response | Video seeking, resumable downloads |
+| 301 / 308 | Permanent redirect | 308 keeps the method and body |
+| 302 / 307 | Temporary redirect | 307 keeps the method and body |
+| 304 Not Modified | Cached copy is still valid | Conditional `GET` with `If-None-Match` |
+| 400 Bad Request | Malformed request | Validation failures |
+| 401 Unauthorized | Not authenticated | Missing or invalid token |
+| 403 Forbidden | Authenticated but not allowed | Missing permission |
+| 404 Not Found | No such resource | Wrong path or ID |
+| 409 Conflict | State conflict | Version mismatch, duplicate |
+| 425 Too Early | Refusing replayable early data | TLS 0-RTT request rejected |
+| 429 Too Many Requests | Rate limited | Check `Retry-After` |
+| 500 Internal Server Error | Bug or unhandled error | Server side |
+| 502 Bad Gateway | Proxy got a bad reply from upstream | Backend crashed or closed the connection |
+| 503 Service Unavailable | Temporarily overloaded or down | Load shedding, maintenance |
+| 504 Gateway Timeout | Proxy timed out waiting for upstream | Slow backend |
+
+## Caching headers
+
+```http
+# Response: cache for 10 minutes in browsers and CDNs, with a validator
+Cache-Control: public, max-age=600
+ETag: "v42-a1b2"
+Last-Modified: Mon, 28 Dec 2026 09:00:00 GMT
+Vary: Accept-Encoding
+
+# Later request: revalidate cheaply
+If-None-Match: "v42-a1b2"
+If-Modified-Since: Mon, 28 Dec 2026 09:00:00 GMT
+
+# Response if unchanged: no body
+HTTP/1.1 304 Not Modified
+```
+
+- `max-age` is freshness in seconds; `s-maxage` overrides it for shared caches (CDNs).
+- `no-cache` means store but **revalidate every time**; `no-store` means never store.
+- `private` keeps responses out of shared caches; `immutable` tells browsers not to revalidate fingerprinted files.
+- `ETag` with `If-None-Match` (or `Last-Modified` with `If-Modified-Since`) turns a full download into a tiny `304`.
+
+## Advantages and disadvantages of HTTP/3
+
+<ProsCons
+  pros={[
+    'Faster connection setup: 1 RTT, 0-RTT on resumption',
+    'No transport head-of-line blocking, better on lossy mobile links',
+    'Connection migration across network changes',
+    'Always encrypted, including most transport metadata',
+  ]}
+  cons={[
+    'UDP is blocked or throttled on some corporate networks, so TCP fallback is still needed',
+    'Higher CPU cost per byte than kernel TCP in many stacks',
+    'Harder to observe and debug with traditional network tools',
+    'L4 load balancers must route by connection ID, not the 4-tuple',
+  ]}
+/>
+
+## Best practices
+
+- Use **TLS 1.3** (keep 1.2 for old clients) and modern certificates (ECDSA where supported); automate renewal with ACME.
+- Enable **HTTP/2** everywhere and **HTTP/3** at the edge (most CDNs do this with a switch).
+- **Reuse connections**: keep-alive and connection pools between proxies and backends.
+- Avoid HTTP/1.1-era hacks under HTTP/2 and HTTP/3: domain sharding defeats multiplexing.
+- Enable **0-RTT only for idempotent requests**, or not at all.
+- Set explicit `Cache-Control` on every response, and use `ETag` for revalidation.
+- Turn on **HSTS** so browsers never try plain HTTP first.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google and QUIC**: Google built QUIC for Chrome and its services before it was standardised at the IETF in 2021 (RFC 9000), and HTTP/3 followed in 2022 (RFC 9114).
+- **CDNs**: Cloudflare, Fastly, Akamai and CloudFront serve HTTP/3 to browsers while talking HTTP/1.1 or HTTP/2 to origins.
+- **Mobile apps**: apps on unreliable networks benefit most from QUIC connection migration and the removal of head-of-line blocking.
+- **gRPC**: built on HTTP/2 streams, which is why it needs HTTP/2 end to end through proxies.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Post-quantum key exchange is mainstream**: the hybrid `X25519MLKEM768` group (classic X25519 plus the NIST ML-KEM standard published in 2024) is on by default in Chrome since late 2024 and in Firefox, and Cloudflare reports a large share of its TLS traffic now uses it. OpenSSL 3.5 (2025) added ML-KEM support.
+- **Shorter certificate lifetimes**: a 2025 CA/Browser Forum ballot cuts maximum public TLS certificate validity to 200 days from March 2026, 100 days from March 2027 and 47 days from March 2029, making automated renewal mandatory in practice.
+- **Revocation changes**: Let's Encrypt shut down its OCSP service in 2025 and relies on CRLs, and browsers increasingly use their own pushed revocation lists.
+- **HTTP/2 attack lessons**: Rapid Reset (2023) and the CONTINUATION flood disclosures (2024) showed how cheap stream operations can exhaust servers, leading proxies to add per-connection stream and frame limits.
+- **Encrypted Client Hello (ECH)** hides the SNI host name, using keys published in DNS HTTPS records. It is supported in Chrome and Firefox and enabled by Cloudflare.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+**HTTP/1.1** is a single-lane drive-through: each car waits for the one ahead to get its order, so restaurants open six lanes. **HTTP/2** is one wide lane where many orders are taken at once, but if one car breaks down (lost packet) everyone behind it stops. **HTTP/3** gives every order its own lane, so a breakdown only blocks that one, and you can switch roads (networks) without losing your place.
+</Callout>
+
+## Interview questions
+
+<QA q="Walk through what happens on the network when a browser loads an HTTPS page for the first time.">
+1. **DNS** lookup for the host name.
+2. **TCP handshake**: SYN, SYN-ACK, ACK (1 RTT).
+3. **TLS 1.3 handshake**: ClientHello with SNI, ALPN and key share; ServerHello with certificate, CertificateVerify and Finished; client verifies the certificate and sends Finished (1 RTT).
+4. **HTTP request** sent right after the client Finished; the response arrives about 2 RTT after starting.
+5. Further resources reuse the same connection (HTTP/2 multiplexing).
+
+With HTTP/3, steps 2 and 3 merge into a single QUIC handshake of 1 RTT.
+</QA>
+
+<QA q="What is head-of-line blocking, and how do HTTP/2 and HTTP/3 deal with it?">
+Head-of-line blocking is when one slow or lost item blocks everything queued behind it. **HTTP/1.1** has it at the application level (one response at a time per connection). **HTTP/2** fixes that with multiplexed streams, but all streams share one TCP byte stream, so one lost packet stalls all of them until retransmission. **HTTP/3** uses QUIC, where each stream is ordered independently, so a lost packet only delays its own stream.
+</QA>
+
+<QA q="Why is TLS 1.3 faster than TLS 1.2, and what is 0-RTT?">
+TLS 1.3 sends the client's key share in the first message, so the server can respond with everything needed and the handshake finishes in **1 RTT** instead of 2. It also removed slow and insecure options. **0-RTT** lets a returning client send its first request together with the ClientHello using a pre-shared key from an earlier session. The risk is **replay**: early data can be resent by an attacker, so it should only be accepted for idempotent requests.
+</QA>
+
+<QA q="Why does HTTP/3 use UDP instead of TCP?">
+TCP is implemented in operating system kernels and middleboxes, so changing it is extremely slow, and its in-order byte stream causes head-of-line blocking for multiplexed protocols. QUIC builds reliability, congestion control, streams and encryption on top of UDP in user space. That allows independent streams, a combined transport and TLS handshake, connection migration via connection IDs, and faster evolution. UDP was chosen because it passes through most networks.
+</QA>
+
+<QA q="What changes for load balancers and proxies with HTTP/2 and HTTP/3?">
+- **HTTP/2**: one long-lived connection carries many requests, so **L4 balancing** spreads connections, not requests, and can leave load uneven. Use L7 balancing per request (Envoy, ALB) for gRPC and HTTP/2.
+- **HTTP/3**: traffic is UDP, so L4 balancers must keep a QUIC connection on one backend using the **connection ID**, not the 4-tuple, because the client's IP and port can change.
+- Most setups terminate HTTP/3 at the edge and speak HTTP/1.1 or HTTP/2 to backends.
+</QA>
+
+<QA q="What is the difference between no-cache and no-store?">
+`no-store` forbids any cache from keeping the response; use it for sensitive data. `no-cache` allows storing but requires **revalidation** with the origin before each reuse, usually via `ETag` / `If-None-Match`, so unchanged content returns a cheap `304 Not Modified`.
+</QA>
+
+<QA q="What is the difference between 502, 503 and 504?">
+All are server-side errors usually returned by a proxy or gateway. **502 Bad Gateway**: the upstream returned an invalid response or closed the connection. **503 Service Unavailable**: the service is overloaded, in maintenance, or has no healthy backends; it may include `Retry-After`. **504 Gateway Timeout**: the upstream did not answer within the proxy's timeout.
+</QA>
+
+<Callout type="key">
+Count the **round trips**: TCP 1 + TLS 1.3 1 = 2 RTT before the first response byte, 1 RTT with QUIC, 0-RTT on resumption with replay caveats. HTTP/1.1 is one-at-a-time, HTTP/2 multiplexes but is still bound by TCP head-of-line blocking, HTTP/3 removes it and survives network changes. Know your status codes and caching headers.
+</Callout>

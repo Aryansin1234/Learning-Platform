@@ -1,0 +1,269 @@
+export const meta = {
+  title: 'NAT, VPCs & VPNs',
+  summary: 'How private networks are carved out, how private machines reach the internet through NAT, and how networks and people connect securely.',
+  level: 'Intermediate',
+  tags: ['CIDR', 'NAT', 'VPC', 'subnets', 'security groups', 'NACL', 'Transit Gateway', 'PrivateLink', 'IPsec', 'WireGuard', 'zero trust'],
+  order: 8,
+};
+
+<Callout type="tldr">
+A **VPC** is your own private IP network in the cloud, split into **public subnets** (route to an internet gateway) and **private subnets** (no inbound path from the internet). Private machines reach out through **NAT**, which rewrites their private source address to a shared public one. **Peering, Transit Gateway and PrivateLink** connect VPCs, **VPNs** connect offices and people, and **zero-trust access** is the modern alternative to giving users the whole network.
+</Callout>
+
+## Definition
+
+- **IP address**: a 32-bit IPv4 (`203.0.113.25`) or 128-bit IPv6 (`2001:db8::25`) address identifying a network interface.
+- **CIDR** (Classless Inter-Domain Routing) notation writes a network as address/prefix length. `10.0.0.0/16` means the first 16 bits are fixed, leaving 16 bits for hosts: 65,536 addresses. `/24` gives 256, `/28` gives 16. AWS reserves 5 addresses in every subnet.
+- **Private ranges** (RFC 1918), not routable on the public internet: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. Carrier-grade NAT uses `100.64.0.0/10`.
+- **NAT** (Network Address Translation) rewrites IP addresses (and usually ports) in packets as they cross a boundary, so many private hosts can share one public IP.
+- **VPC** (Virtual Private Cloud; VNet in Azure) is an isolated virtual network in a cloud region where you choose the address range, subnets, routes and firewall rules.
+- **VPN** (Virtual Private Network) is an encrypted tunnel that carries private network traffic over the public internet.
+
+## Why it matters
+
+- **Security by default**: databases and internal services live in private subnets with no inbound route from the internet.
+- **IPv4 scarcity**: NAT lets thousands of machines share a few public addresses, and public IPv4 now costs money in the cloud.
+- **Connectivity design**: multi-VPC, multi-account and hybrid (office or data centre) networks are core system design topics.
+- **Cost and failure points**: NAT gateways, cross-AZ traffic and VPN tunnels are common sources of surprise bills and outages.
+
+## NAT and PAT
+
+- **Static NAT (1:1)**: one private IP always maps to one public IP. The cloud internet gateway does this for instances with a public or Elastic IP.
+- **PAT / NAPT (many:1)**, often just called NAT: many private hosts share one public IP; the NAT device tells flows apart by **rewriting the source port** and remembering the mapping in a **translation table**.
+- NAT is **outbound-only** by nature: replies to connections a host started are allowed back, but unsolicited inbound packets have no table entry and are dropped. That is why peer-to-peer apps need NAT traversal (STUN, TURN, ICE).
+
+| Inside (private) | Outside (public) | Destination |
+| --- | --- | --- |
+| `10.0.2.15:49152` | `198.51.100.20:31337` | `203.0.113.50:443` |
+| `10.0.2.16:50211` | `198.51.100.20:31338` | `203.0.113.50:443` |
+| `10.0.3.40:41000` | `198.51.100.20:31339` | `192.0.2.80:443` |
+
+## VPC layout
+
+```mermaid
+%% Typical VPC: public subnets for gateways and LBs, private subnets for apps and data
+flowchart TB
+  NET((Internet)) <--> IGW["Internet gateway"]
+  subgraph VPC ["VPC 10.0.0.0/16"]
+    subgraph PUB ["Public subnet 10.0.1.0/24"]
+      ALB["Load balancer"]
+      NAT["NAT gateway + Elastic IP"]
+    end
+    subgraph PRIV ["Private subnet 10.0.2.0/24"]
+      APP["App instances"]
+    end
+    subgraph DATA ["Private subnet 10.0.3.0/24"]
+      DB[("Database")]
+    end
+  end
+  IGW <--> ALB
+  IGW <--> NAT
+  ALB --> APP
+  APP --> DB
+  APP -->|"0.0.0.0/0"| NAT
+```
+
+### Route tables
+
+A subnet is public or private **only because of its route table**:
+
+| Route table | Destination | Target | Meaning |
+| --- | --- | --- | --- |
+| Public | `10.0.0.0/16` | local | Traffic inside the VPC stays inside |
+| Public | `0.0.0.0/0` | `igw-...` | Everything else goes to the internet gateway |
+| Private | `10.0.0.0/16` | local | Same |
+| Private | `0.0.0.0/0` | `nat-...` | Outbound internet traffic goes via the NAT gateway |
+
+Run **one NAT gateway per availability zone** and point each private subnet at the one in its own zone; otherwise losing one AZ cuts outbound access everywhere and you pay cross-AZ data charges.
+
+### How outbound traffic flows
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant I as Instance 10.0.2.15
+  participant N as NAT gateway 10.0.1.20
+  participant G as Internet gateway
+  participant E as api.partner.com 203.0.113.50
+  I->>N: src 10.0.2.15:49152
+  Note over N: SNAT to 10.0.1.20:31337, store mapping
+  N->>G: src 10.0.1.20:31337
+  Note over G: 1:1 NAT to Elastic IP 198.51.100.20
+  G->>E: src 198.51.100.20:31337
+  E-->>G: dst 198.51.100.20:31337
+  G-->>N: dst 10.0.1.20:31337
+  N-->>I: dst 10.0.2.15:49152
+```
+
+<Walkthrough
+  title="Private instance calls an external API through NAT"
+  height={320}
+  nodes={[
+    { id: 'ec2', label: 'App instance', sub: 'private 10.0.2.15', x: 10, y: 50, kind: 'service' },
+    { id: 'nat', label: 'NAT gateway', sub: '10.0.1.20 · EIP 198.51.100.20', x: 37, y: 50, kind: 'lb' },
+    { id: 'igw', label: 'Internet gateway', sub: 'igw-0a1b', x: 63, y: 50, kind: 'edge' },
+    { id: 'api', label: 'api.partner.com', sub: '203.0.113.50:443', x: 89, y: 50, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'ec2', to: 'ec2', label: 'route 0.0.0.0/0 → nat-0c3d', detail: 'The destination is outside 10.0.0.0/16, so the private subnet’s route table sends the packet to the NAT gateway. The security group allows outbound 443.' },
+    { from: 'ec2', to: 'nat', label: 'SYN 10.0.2.15:49152 → 203.0.113.50:443', detail: 'The instance has no public IP. The packet leaves with its private source address.' },
+    { from: 'nat', to: 'nat', label: 'SNAT → 10.0.1.20:31337', detail: 'The NAT gateway rewrites the source to its own address and a free port, and records the mapping in its translation table.' },
+    { from: 'nat', to: 'igw', label: 'src 10.0.1.20:31337', detail: 'The public subnet’s route table sends 0.0.0.0/0 to the internet gateway.' },
+    { from: 'igw', to: 'api', label: 'src 198.51.100.20:31337', detail: 'The internet gateway does 1:1 NAT from the NAT gateway’s private IP to its Elastic IP. The API only ever sees 198.51.100.20.' },
+    { from: 'api', to: 'igw', label: 'SYN-ACK → 198.51.100.20:31337', detail: 'The partner replies to the public address. This is also the IP they would put on an allowlist.' },
+    { from: 'igw', to: 'nat', label: 'dst → 10.0.1.20:31337', detail: 'The internet gateway reverses its 1:1 mapping.' },
+    { from: 'nat', to: 'ec2', label: 'dst → 10.0.2.15:49152', tone: 'ok', detail: 'The table entry for port 31337 maps back to the instance. The connection is established and HTTPS proceeds over it.' },
+    { from: 'api', to: 'igw', label: 'new SYN → 198.51.100.20:22', tone: 'bad', detail: 'An unsolicited inbound connection reaches the IGW and is passed to the NAT gateway, which has no matching table entry and drops it, so private hosts cannot be reached from outside.' },
+  ]}
+/>
+
+## Security groups vs network ACLs
+
+<Compare items={[
+  { title: 'Security group', tagline: 'Firewall on each network interface', points: ['Stateful: replies to allowed traffic are allowed automatically', 'Allow rules only; everything else is denied', 'Can reference other security groups (app SG may reach DB SG on 5432)', 'All rules are evaluated together', 'The main tool for day-to-day access control'] },
+  { title: 'Network ACL', tagline: 'Firewall on each subnet boundary', points: ['Stateless: return traffic needs its own rule, including ephemeral ports 1024-65535', 'Allow and deny rules', 'Numbered rules, evaluated in order, first match wins', 'Works with CIDR ranges only', 'Useful for broad deny rules, such as blocking a bad IP range'] },
+]} />
+
+## Connecting VPCs
+
+```mermaid
+%% Peering is point to point and non-transitive; Transit Gateway is a hub
+flowchart LR
+  subgraph Peering ["VPC peering mesh"]
+    A1[VPC A] <--> B1[VPC B]
+    B1 <--> C1[VPC C]
+    A1 <--> C1
+  end
+  subgraph Hub ["Transit Gateway hub"]
+    TGW{{Transit Gateway}}
+    A2[VPC A] <--> TGW
+    B2[VPC B] <--> TGW
+    C2[VPC C] <--> TGW
+    ONP["On-prem via VPN / Direct Connect"] <--> TGW
+  end
+```
+
+| Option | What it does | Good for | Limits |
+| --- | --- | --- | --- |
+| VPC peering | Direct private route between two VPCs | A few VPCs, low latency, no per-hour fee | Non-transitive, CIDRs must not overlap, N squared links |
+| Transit Gateway | Regional router hub for many VPCs and VPNs | Tens to thousands of VPCs, central routing and inspection | Per-attachment and per-GB charges |
+| PrivateLink | Exposes one service as an endpoint (ENI) in consumer VPCs | SaaS and internal platform services, overlapping CIDRs | One direction, one service, not full network access |
+| Gateway endpoints | Private route to S3 or DynamoDB | Keeping storage traffic off the NAT gateway | AWS-specific, those two services |
+
+Equivalents: Azure VNet peering and Virtual WAN, Google Cloud VPC peering, Shared VPC and Private Service Connect.
+
+## VPNs
+
+- **Site-to-site VPN**: connects a whole office or data centre network to a VPC. Usually **IPsec** with IKEv2 key exchange; AWS gives two tunnels per connection for redundancy, and routes are exchanged with BGP or set statically. For higher, steadier bandwidth use a private link such as **AWS Direct Connect** or **Azure ExpressRoute**.
+- **Client (remote access) VPN**: connects individual laptops. Protocols: IPsec, OpenVPN (TLS-based) and **WireGuard**, a small, modern protocol on UDP using Curve25519 and ChaCha20-Poly1305, built into the Linux kernel.
+- **Split tunnelling** sends only corporate ranges through the tunnel; full tunnelling sends everything, which is safer but heavier.
+
+### Zero-trust network access (ZTNA)
+
+A classic VPN puts the user **on the network**: once connected, they can often reach far more than they need. **Zero trust** removes the idea of a trusted inside: every request to every application is authenticated and authorised based on user identity, device health and context, through an identity-aware proxy.
+
+```mermaid
+%% VPN grants network access; ZTNA grants per-application access
+flowchart LR
+  U1([Remote user]) --> VPN["VPN concentrator"] --> LAN["Whole private network"]
+  U2([Remote user]) --> ZT{"Identity-aware proxy · checks user, device, policy"}
+  ZT -->|allowed| APP1["App: wiki"]
+  ZT -.->|denied| APP2["App: payroll DB"]
+```
+
+Products: Google BeyondCorp (now part of Chrome Enterprise), Cloudflare Access, Zscaler Private Access, Tailscale (WireGuard mesh with identity-based ACLs), AWS Verified Access.
+
+## Advantages and disadvantages of NAT
+
+<ProsCons
+  pros={[
+    'Many private hosts share few public IPv4 addresses',
+    'Private hosts are not directly reachable from the internet',
+    'Stable public egress IP that partners can allowlist',
+    'Lets you renumber internal networks freely',
+  ]}
+  cons={[
+    'Breaks end-to-end connectivity; peer-to-peer needs STUN or TURN',
+    'Managed NAT gateways charge per hour and per GB processed',
+    'Port exhaustion when many connections go to one destination',
+    'Hides the real source, complicating logging and abuse tracking',
+  ]}
+/>
+
+## Best practices
+
+- Plan **non-overlapping CIDRs** across all VPCs, accounts and offices up front; overlap blocks peering and VPNs later.
+- Put only load balancers, NAT gateways and bastions (or nothing) in public subnets; keep apps and data private.
+- Use **one NAT gateway per AZ** and **gateway endpoints** for S3 and DynamoDB so bulk storage traffic avoids NAT charges.
+- Use **security groups referencing security groups** rather than IP ranges for app-to-app rules.
+- Use **Transit Gateway** (or a hub VNet) once you pass a handful of VPCs.
+- Replace SSH bastions with **SSM Session Manager** or a zero-trust access proxy.
+- Enable **VPC flow logs** for troubleshooting and security analysis.
+
+## Real-world examples
+
+<Callout type="example">
+- **Three-tier web app on AWS**: ALB in public subnets, app servers in private subnets with NAT for outbound calls, RDS in isolated subnets with no internet route at all.
+- **Payment partners**: many payment providers and banks require a fixed set of source IPs, which is exactly what NAT gateway Elastic IPs provide.
+- **Enterprise landing zones**: hundreds of accounts connected through a Transit Gateway, with a central inspection VPC and shared egress NAT.
+- **Google BeyondCorp**: Google moved employees off the corporate VPN to per-application, identity-based access, which became the model for ZTNA products.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Public IPv4 costs money**: since February 2024 AWS charges for every public IPv4 address, including those attached to running instances. This pushes teams to fewer public IPs, shared NAT and IPv6 (with **egress-only internet gateways** for outbound-only IPv6).
+- **IPv6 keeps growing**: Google measures close to half of its users reaching it over IPv6, and clouds increasingly support IPv6-only subnets with DNS64/NAT64 for reaching IPv4 services.
+- **VPN appliances under attack**: in 2024 critical, actively exploited flaws hit Ivanti Connect Secure (prompting a US CISA emergency directive), Palo Alto GlobalProtect and Fortinet devices, accelerating moves from VPN concentrators to ZTNA.
+- **Service-level networking**: AWS VPC Lattice and PrivateLink (which added cross-region connectivity in late 2024) connect services by name and policy across VPCs and accounts, instead of routing whole networks together.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **company office building**. The VPC is the building, subnets are floors, the route table is the signage. The reception desk with the company's one phone number is NAT: employees make outbound calls that all show the main number, and the switchboard remembers who called whom so replies reach the right desk, but strangers cannot dial an internal extension directly. A VPN is a private tunnel from a branch office; zero trust is a badge reader on every single door instead of one at the entrance.
+</Callout>
+
+## Interview questions
+
+<QA q="How does an instance in a private subnet reach the internet?">
+Its subnet's route table sends `0.0.0.0/0` to a **NAT gateway** in a public subnet. The NAT gateway rewrites the source IP and port to its own and records the mapping; the public subnet routes to the **internet gateway**, which maps the NAT gateway's private IP to its **Elastic IP**. Replies come back to the Elastic IP and are translated back to the instance. Inbound connections that the instance did not start are dropped.
+</QA>
+
+<QA q="What is the difference between a public and a private subnet?">
+Only the route table. A **public** subnet has a route to an **internet gateway**, so instances with a public IP can be reached from and reach the internet. A **private** subnet has no route to the internet gateway; outbound traffic, if allowed, goes through a NAT gateway, and nothing on the internet can initiate a connection in.
+</QA>
+
+<QA q="Security groups vs NACLs: what is the difference?">
+**Security groups** are stateful, attached to network interfaces, allow-only, and can reference other security groups. **NACLs** are stateless, attached to subnets, support allow and deny, and evaluate numbered rules in order, so you must also allow return traffic on ephemeral ports. Use security groups as the primary control and NACLs for coarse subnet-wide denies.
+</QA>
+
+<QA q="When would you use VPC peering, Transit Gateway or PrivateLink?">
+- **Peering** for a few VPCs that need full private connectivity: simple and cheap, but non-transitive and no overlapping CIDRs.
+- **Transit Gateway** for many VPCs plus VPN or Direct Connect: a hub with transitive routing, central inspection and route tables.
+- **PrivateLink** to expose **one service** to other VPCs or customers without connecting networks: works with overlapping CIDRs, one direction only.
+</QA>
+
+<QA q="What is PAT, and what is NAT port exhaustion?">
+**PAT** (port address translation) lets many private hosts share one public IP by giving each flow a unique source port on the public side. Each public IP has about 64,000 ports per destination IP and port, so a fleet making many simultaneous connections to the **same** destination (one API, one database) can run out. Fixes: add more public IPs to the NAT gateway, reuse connections with keep-alive and pooling, or use private connectivity such as PrivateLink.
+</QA>
+
+<QA q="IPsec vs WireGuard: what are the differences?">
+**IPsec** is the long-standing standard, supported by every router and cloud VPN, with IKE for key exchange and many configurable algorithms, which makes it powerful but complex. **WireGuard** is much smaller, uses a fixed set of modern cryptography, runs over UDP, is fast and easy to audit, and roams well across network changes. Site-to-site cloud VPNs mostly use IPsec; many modern client VPNs and mesh tools (Tailscale) use WireGuard.
+</QA>
+
+<QA q="Why are companies replacing VPNs with zero-trust network access?">
+A VPN grants **network-level** access: once in, a compromised laptop can scan and reach many systems, and the VPN concentrator itself is an internet-facing target. **ZTNA** grants **per-application** access through an identity-aware proxy that checks user identity, device posture and policy on every request, with nothing exposed directly. It also removes the hairpin of routing all remote traffic through a central data centre.
+</QA>
+
+<QA q="How would you design the network for a three-tier app in one region?">
+- One VPC, for example `10.0.0.0/16`, spanning at least two AZs.
+- Per AZ: a public subnet (ALB, NAT gateway), a private app subnet, and an isolated data subnet.
+- Route tables: public to the internet gateway, app subnets to their AZ's NAT gateway, data subnets local only.
+- Security groups: ALB accepts 443 from the internet; app accepts traffic only from the ALB's group; database accepts 5432 only from the app's group.
+- Gateway endpoints for S3, flow logs on, and admin access through Session Manager or ZTNA rather than open SSH.
+</QA>
+
+<Callout type="key">
+Private by default, public by exception. In interviews explain CIDR and private ranges, how **route tables** make subnets public or private, how **NAT** rewrites source addresses and blocks unsolicited inbound traffic, **security groups vs NACLs**, when to use **peering, Transit Gateway or PrivateLink**, and why **zero trust** is replacing the VPN.
+</Callout>

@@ -1,0 +1,423 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { NODE_GLYPHS } from './glyphs.jsx';
+import { topicHref, topics } from '../lib/catalog.js';
+
+/*
+  Live system map. Requests are simulated in JS and drawn with a pool of SVG packets
+  (no React re-render per frame). Pick a scenario to isolate one path and read what
+  happens hop by hop; hover or click any component to learn about it.
+*/
+
+const W = 744;
+const H = 470;
+const NW = 142;
+const NH = 50;
+
+const NODES = {
+  users: { x: 78, y: 235, label: 'Clients', meta: 'web · mobile', kind: 'user', c: 'var(--ink)', topic: 'foundations/scalability', what: 'Browsers and apps. Every design starts by estimating how many of them there are and what they do.' },
+  cdn: { x: 236, y: 92, label: 'CDN edge', meta: '300+ cities', kind: 'edge', c: 'var(--blue)', topic: 'traffic-edge/cdn', what: 'Serves static and cacheable responses from a city near the user, so most bytes never reach your servers.' },
+  lb: { x: 236, y: 235, label: 'Load balancer', meta: 'L7 · 10 targets', kind: 'lb', c: 'var(--blue)', topic: 'traffic-edge/load-balancers', what: 'Spreads requests over healthy instances and takes failed ones out of rotation.' },
+  orders: { x: 420, y: 162, label: 'Orders API', meta: 'stateless · ×6', kind: 'service', c: 'var(--accent)', topic: 'architecture-ops/microservices', what: 'Stateless service: any instance can serve any request, so you scale it by adding copies.' },
+  feed: { x: 420, y: 308, label: 'Feed API', meta: 'stateless · ×4', kind: 'service', c: 'var(--accent)', topic: 'hld-case-studies/news-feed', what: 'Writes go to the database first, then fan out asynchronously through a queue.' },
+  cache: { x: 640, y: 92, label: 'Redis', meta: 'cache-aside', kind: 'cache', c: 'var(--red)', topic: 'data-storage/caching', what: 'In-memory cache. A hit answers in about a millisecond; a miss falls through to the database.' },
+  db: { x: 640, y: 235, label: 'Postgres', meta: 'primary · 2 replicas', kind: 'db', c: 'var(--green)', topic: 'data-storage/replication', what: 'Source of truth. Writes go to the primary, reads can be spread over replicas.' },
+  queue: { x: 420, y: 420, label: 'Kafka', meta: 'feed-events', kind: 'queue', c: 'var(--yellow)', topic: 'communication/message-queues', what: 'Durable log that decouples the fast request path from slow background work.' },
+  worker: { x: 640, y: 420, label: 'Workers', meta: '8 consumers', kind: 'worker', c: 'var(--accent)', topic: 'communication/kafka-deep-dive', what: 'Consume events at their own pace: fan-out, notifications, search indexing.' },
+};
+
+const EDGES = [
+  ['users', 'cdn'],
+  ['users', 'lb'],
+  ['lb', 'orders'],
+  ['lb', 'feed'],
+  ['orders', 'cache'],
+  ['orders', 'db'],
+  ['feed', 'db'],
+  ['feed', 'queue'],
+  ['queue', 'worker'],
+  ['worker', 'db'],
+];
+
+const SCENARIOS = [
+  {
+    id: 'static',
+    label: 'CDN hit',
+    color: 'var(--blue)',
+    weight: 0.28,
+    ms: [8, 22],
+    route: ['users', 'cdn', 'users'],
+    story: 'An image or JS bundle. The CDN edge already has it, so the request never leaves the user’s city.',
+    topic: 'traffic-edge/cdn',
+  },
+  {
+    id: 'hit',
+    label: 'Cache hit',
+    color: 'var(--green)',
+    weight: 0.4,
+    ms: [14, 30],
+    route: ['users', 'lb', 'orders', 'cache', 'orders', 'lb', 'users'],
+    story: 'Reading an order. The API checks Redis first and finds it: one network hop to memory, no database work.',
+    topic: 'data-storage/caching',
+  },
+  {
+    id: 'miss',
+    label: 'Cache miss',
+    color: 'var(--yellow)',
+    weight: 0.18,
+    ms: [45, 120],
+    route: ['users', 'lb', 'orders', 'cache', 'orders', 'db', 'orders', 'lb', 'users'],
+    miss: 'cache',
+    story: 'Not in Redis. The API falls back to Postgres, then writes the row into the cache so the next read is a hit.',
+    topic: 'data-storage/caching',
+  },
+  {
+    id: 'write',
+    label: 'Write + async',
+    color: 'var(--accent)',
+    weight: 0.14,
+    ms: [60, 160],
+    route: ['users', 'lb', 'feed', 'db', 'feed', 'queue', 'worker', 'db'],
+    story: 'Posting to the feed. The row is committed, an event goes to Kafka, and workers fan it out later. The user doesn’t wait for that part.',
+    topic: 'communication/message-queues',
+  },
+];
+
+const POOL = 28;
+const SPEED = 230; // px per second
+
+function anchor(n, toward) {
+  const dx = toward.x - n.x;
+  const dy = toward.y - n.y;
+  if (Math.abs(dx) >= Math.abs(dy) * 0.8) return { x: n.x + Math.sign(dx) * (NW / 2), y: n.y, h: true };
+  return { x: n.x, y: n.y + Math.sign(dy) * (NH / 2), h: false };
+}
+
+function geometry(a, b) {
+  const A = NODES[a];
+  const B = NODES[b];
+  const p0 = anchor(A, B);
+  const p3 = anchor(B, A);
+  const k = 0.55;
+  const p1 = p0.h ? { x: p0.x + (p3.x - p0.x) * k, y: p0.y } : { x: p0.x, y: p0.y + (p3.y - p0.y) * k };
+  const p2 = p3.h ? { x: p3.x - (p3.x - p0.x) * k, y: p3.y } : { x: p3.x, y: p3.y - (p3.y - p0.y) * k };
+  const len = Math.hypot(p3.x - p0.x, p3.y - p0.y) * 1.12;
+  return { p: [p0, p1, p2, p3], len, d: `M${p0.x} ${p0.y} C${p1.x} ${p1.y} ${p2.x} ${p2.y} ${p3.x} ${p3.y}` };
+}
+
+const GEO = Object.fromEntries(EDGES.map(([a, b]) => [`${a}-${b}`, geometry(a, b)]));
+
+function bez([p0, p1, p2, p3], t) {
+  const u = 1 - t;
+  return [
+    u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
+    u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
+  ];
+}
+
+function segment(a, b) {
+  if (GEO[`${a}-${b}`]) return { g: GEO[`${a}-${b}`], rev: false };
+  return { g: GEO[`${b}-${a}`], rev: true };
+}
+
+const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
+const topicExists = (k) => topics.some((t) => t.key === k);
+const hrefFor = (k) => {
+  const t = topics.find((x) => x.key === k);
+  return t ? topicHref(t) : '/';
+};
+
+export default function HeroDiagram() {
+  const [scenario, setScenario] = useState('all');
+  const [hover, setHover] = useState(null);
+  const [playing, setPlaying] = useState(true);
+  const navigate = useNavigate();
+  const rootRef = useRef(null);
+  const packetRefs = useRef([]);
+  const nodeRefs = useRef({});
+  const hudRefs = useRef({});
+  const scenarioRef = useRef(scenario);
+  scenarioRef.current = scenario;
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
+
+  const active = SCENARIOS.find((s) => s.id === scenario);
+  const activeEdges = useMemo(() => {
+    if (!active) return null;
+    const set = new Set();
+    for (let i = 0; i < active.route.length - 1; i++) {
+      const a = active.route[i];
+      const b = active.route[i + 1];
+      set.add(GEO[`${a}-${b}`] ? `${a}-${b}` : `${b}-${a}`);
+    }
+    return set;
+  }, [active]);
+  const activeNodes = useMemo(() => (active ? new Set(active.route) : null), [active]);
+
+  useEffect(() => {
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const packets = Array.from({ length: POOL }, () => ({ live: false }));
+    const stats = { total: 0, reads: 0, hits: 0, lat: [] };
+    let raf = 0;
+    let last = performance.now();
+    let spawnAcc = 0;
+    let hudAcc = 0;
+    let visible = true;
+
+    const io = new IntersectionObserver(([e]) => {
+      visible = e.isIntersecting;
+    });
+    if (rootRef.current) io.observe(rootRef.current);
+
+    const pick = () => {
+      const sel = scenarioRef.current;
+      if (sel !== 'all') return SCENARIOS.find((s) => s.id === sel);
+      let r = Math.random();
+      for (const s of SCENARIOS) {
+        r -= s.weight;
+        if (r <= 0) return s;
+      }
+      return SCENARIOS[0];
+    };
+
+    const flash = (id, cls = 'is-hot') => {
+      const el = nodeRefs.current[id];
+      if (!el) return;
+      el.classList.remove(cls);
+      void el.getBBox; // keep the class toggle cheap; restart via rAF below
+      requestAnimationFrame(() => el.classList.add(cls));
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove(cls), 380);
+    };
+
+    const spawn = () => {
+      const p = packets.find((x) => !x.live);
+      if (!p) return;
+      const s = pick();
+      Object.assign(p, { live: true, s, hop: 0, t: 0, ...segment(s.route[0], s.route[1]) });
+      stats.total++;
+      if (s.id !== 'write') stats.reads++;
+      if (s.id === 'static' || s.id === 'hit') stats.hits++;
+      stats.lat.push(s.ms[0] + Math.random() * (s.ms[1] - s.ms[0]));
+      if (stats.lat.length > 200) stats.lat.shift();
+    };
+
+    const tick = (now) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      if (!visible || !playingRef.current || reduce) return;
+
+      spawnAcc += dt;
+      const every = scenarioRef.current === 'all' ? 0.2 : 0.62;
+      while (spawnAcc > every) {
+        spawnAcc -= every;
+        spawn();
+      }
+
+      packets.forEach((p, i) => {
+        const el = packetRefs.current[i];
+        if (!el) return;
+        if (!p.live) {
+          el.style.opacity = 0;
+          return;
+        }
+        p.t += (dt * SPEED) / p.g.len;
+        if (p.t >= 1) {
+          const arrived = p.s.route[p.hop + 1];
+          flash(arrived, p.s.miss === arrived && p.hop < 4 ? 'is-miss' : 'is-hot');
+          p.hop++;
+          if (p.hop >= p.s.route.length - 1) {
+            p.live = false;
+            el.style.opacity = 0;
+            return;
+          }
+          p.t = 0;
+          Object.assign(p, segment(p.s.route[p.hop], p.s.route[p.hop + 1]));
+        }
+        const tt = ease(Math.min(1, p.t));
+        const [x, y] = bez(p.g.p, p.rev ? 1 - tt : tt);
+        // Trail: sample slightly behind along the same curve.
+        const [x2, y2] = bez(p.g.p, p.rev ? Math.min(1, 1 - tt + 0.07) : Math.max(0, tt - 0.07));
+        el.setAttribute('transform', `translate(${x} ${y})`);
+        el.style.opacity = 1;
+        el.style.setProperty('--pc', p.s.color);
+        const tail = el.firstChild;
+        tail.setAttribute('x2', x2 - x);
+        tail.setAttribute('y2', y2 - y);
+      });
+
+      hudAcc += dt;
+      if (hudAcc > 0.5) {
+        hudAcc = 0;
+        const sorted = [...stats.lat].sort((a, b) => a - b);
+        const p99 = sorted.length ? sorted[Math.floor(sorted.length * 0.99) - 0 || 0] : 0;
+        const h = hudRefs.current;
+        if (h.rps) h.rps.textContent = (scenarioRef.current === 'all' ? 2400 + Math.round(Math.random() * 180) : 900 + Math.round(Math.random() * 80)).toLocaleString('en-US');
+        if (h.hit) h.hit.textContent = stats.reads ? `${Math.round((stats.hits / stats.reads) * 100)}%` : '—';
+        if (h.p99) h.p99.textContent = `${Math.round(p99)} ms`;
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      io.disconnect();
+    };
+  }, []);
+
+  const info = hover ? NODES[hover] : null;
+
+  return (
+    <div className="hero-map" ref={rootRef}>
+      <div className="lm-head">
+        <span className="lm-live">
+          <i /> Live system
+        </span>
+        <div className="lm-hud">
+          <span>
+            <b ref={(el) => (hudRefs.current.rps = el)}>2,400</b> req/s
+          </span>
+          <span>
+            hit <b ref={(el) => (hudRefs.current.hit = el)}>—</b>
+          </span>
+          <span>
+            p99 <b ref={(el) => (hudRefs.current.p99 = el)}>—</b>
+          </span>
+        </div>
+        <button className="lm-pause" onClick={() => setPlaying((p) => !p)} aria-label={playing ? 'Pause traffic' : 'Play traffic'} title={playing ? 'Pause' : 'Play'}>
+          {playing ? (
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <rect x="2" y="1.5" width="2.6" height="9" rx="0.8" fill="currentColor" />
+              <rect x="7.4" y="1.5" width="2.6" height="9" rx="0.8" fill="currentColor" />
+            </svg>
+          ) : (
+            <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+              <path d="M3 1.5v9l7.5-4.5z" fill="currentColor" />
+            </svg>
+          )}
+        </button>
+      </div>
+
+      <div className="lm-stage">
+        <svg viewBox={`0 0 ${W} ${H}`} className={`lm-svg ${active ? 'is-focused' : ''}`} role="img" aria-label="Animated map of requests flowing through a web architecture">
+          <defs>
+            <filter id="lm-soft" x="-50%" y="-50%" width="200%" height="200%">
+              <feGaussianBlur stdDeviation="3" />
+            </filter>
+          </defs>
+
+          <g className="lm-zones">
+            <rect x="156" y="44" width="160" height="244" rx="16" />
+            <text x="170" y="64">Edge</text>
+            <rect x="334" y="44" width="400" height="304" rx="16" />
+            <text x="348" y="64">Region · eu-west-1</text>
+            <rect x="334" y="364" width="400" height="96" rx="16" className="lm-zone-async" />
+            <text x="348" y="384">Async</text>
+          </g>
+
+          {EDGES.map(([a, b]) => {
+            const k = `${a}-${b}`;
+            const on = activeEdges?.has(k);
+            return (
+              <g key={k} className={`lm-edge ${activeEdges ? (on ? 'is-on' : 'is-dim') : ''}`} style={on ? { '--ec': active.color } : undefined}>
+                <path d={GEO[k].d} className="lm-edge-base" />
+                <path d={GEO[k].d} className="lm-edge-flow" />
+              </g>
+            );
+          })}
+
+          {Array.from({ length: POOL }, (_, i) => (
+            <g key={i} ref={(el) => (packetRefs.current[i] = el)} className="lm-packet" style={{ opacity: 0 }}>
+              <line x1="0" y1="0" x2="0" y2="0" className="lm-tail" />
+              <circle r="9" className="lm-halo" filter="url(#lm-soft)" />
+              <circle r="4.5" className="lm-dot" />
+            </g>
+          ))}
+
+          {Object.entries(NODES).map(([id, n]) => {
+            const dim = activeNodes && !activeNodes.has(id);
+            const left = n.x - NW / 2;
+            const top = n.y - NH / 2;
+            return (
+              <g
+                key={id}
+                ref={(el) => (nodeRefs.current[id] = el)}
+                className={`lm-node ${dim ? 'is-dim' : ''} ${hover === id ? 'is-hover' : ''}`}
+                style={{ '--kc': n.c }}
+                onMouseEnter={() => setHover(id)}
+                onMouseLeave={() => setHover((h) => (h === id ? null : h))}
+                onFocus={() => setHover(id)}
+                onBlur={() => setHover(null)}
+                onClick={() => topicExists(n.topic) && navigate(hrefFor(n.topic))}
+                onKeyDown={(e) => e.key === 'Enter' && topicExists(n.topic) && navigate(hrefFor(n.topic))}
+                tabIndex={0}
+                role="link"
+                aria-label={`${n.label}: ${n.what}`}
+              >
+                <rect x={left} y={top} width={NW} height={NH} rx="12" className="lm-box" />
+                <rect x={left + 8} y={top + 9} width="32" height="32" rx="9" className="lm-tile" />
+                <g transform={`translate(${left + 14} ${top + 15}) scale(0.833)`}>
+                  <path d={NODE_GLYPHS[n.kind]} className="lm-glyph" />
+                </g>
+                <text x={left + 48} y={n.y - 4} className="lm-label">
+                  {n.label}
+                </text>
+                <text x={left + 48} y={n.y + 12} className="lm-meta">
+                  {n.meta}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+
+        {info && (
+          <div className="lm-tip" style={{ left: `${(info.x / W) * 100}%`, top: `${((info.y + NH / 2 + 10) / H) * 100}%`, '--kc': info.c }}>
+            <b>{info.label}</b>
+            <span>{info.what}</span>
+            {topicExists(info.topic) && <em>Click to open the topic →</em>}
+          </div>
+        )}
+      </div>
+
+      <div className="lm-scenarios" role="radiogroup" aria-label="Traffic scenario">
+        <button role="radio" aria-checked={scenario === 'all'} className={scenario === 'all' ? 'is-on' : ''} onClick={() => setScenario('all')}>
+          <i className="lm-swatch all" /> All traffic
+        </button>
+        {SCENARIOS.map((s) => (
+          <button key={s.id} role="radio" aria-checked={scenario === s.id} className={scenario === s.id ? 'is-on' : ''} onClick={() => setScenario(s.id)} style={{ '--sc': s.color }}>
+            <i className="lm-swatch" /> {s.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="lm-story" key={scenario}>
+        {active ? (
+          <>
+            <ol className="lm-route">
+              {active.route.map((id, i) => (
+                <li key={i} className={active.miss === id && i < 4 ? 'is-miss' : ''} style={{ '--kc': NODES[id].c }}>
+                  <span className="lm-hop">
+                    {NODES[id].label}
+                    {active.miss === id && i < 4 && <small>miss</small>}
+                  </span>
+                </li>
+              ))}
+            </ol>
+            <p>
+              {active.story}{' '}
+              {topicExists(active.topic) && (
+                <Link to={hrefFor(active.topic)} className="lm-more">
+                  Learn it
+                </Link>
+              )}
+            </p>
+          </>
+        ) : (
+          <p>
+            Every dot is a request, coloured by what happens to it. Pick a scenario to follow one path hop by hop, or hover a box to see what it does.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,585 @@
+export const meta = {
+  title: 'Case Study: AI Claims Processing for an Insurer',
+  summary: 'An end-to-end forward deployed engagement and system design: document intake, OCR and vision-language extraction, policy RAG, a tool-using agent that drafts claim decisions under strict human approval, legacy core integration, PII and regulatory controls, adjuster evals and a rollout from one claim type to many.',
+  level: 'Advanced',
+  tags: ['FDE', 'case study', 'insurance', 'claims', 'document AI', 'OCR', 'VLM', 'RAG', 'agents', 'human-in-the-loop', 'PII', 'evals', 'legacy integration'],
+  order: 10,
+};
+
+<Callout type="tldr">
+A mid-sized property and casualty insurer (fictional: "Harbor Mutual") wants to cut the time adjusters spend on simple claims. The forward deployed team ships, in about 14 weeks, a system that **ingests claim documents** (PDFs, phone photos, emails), **extracts structured facts** with OCR plus a vision-language model, **retrieves the exact policy wording** that applies, and lets an **agent draft a decision** using tools for the policy system, the fraud score and the payment system. The agent never pays anyone: every decision is a **draft that a licensed adjuster approves, edits or rejects**, and every tool call that changes state goes through an approval gate. The hard parts are not the model. They are the **legacy core system integration**, **PII and regulatory constraints**, **evals built with adjusters**, and a **rollout from one claim type to many** without losing trust.
+</Callout>
+
+## Definition
+
+A **claim** is a policyholder's request for payment under an insurance policy after a loss: a burst pipe, a broken windscreen, a stolen bicycle. **Claims processing** covers first notice of loss (FNOL), gathering evidence, checking coverage against the policy wording, assessing fraud risk, deciding the amount (the **reserve** and then the **settlement**), and paying. An **adjuster** is the licensed professional who makes that decision.
+
+**AI claims processing** here means a system that does the reading, cross-checking and drafting so the adjuster spends time on judgement rather than on retyping invoices. It is a decision-support system with a narrow, audited write path, not an autonomous payer.
+
+This case study is told twice: as an **engagement** (what the forward deployed engineers actually did, week by week) and as a **system design** (what you would draw in an interview). For the role itself see [What is a forward deployed engineer](#/forward-deployed/what-is-fde).
+
+## The engagement at a glance
+
+### Customer situation
+
+- About 400,000 claims per year across home, motor and travel lines.
+- Home water-damage claims are the largest simple category: high volume, low average value, mostly paid, slow because adjusters read every document.
+- Median cycle time for simple home claims: about 9 working days. Most of that is queue time and document handling, not decision time.
+- Core claims system: a 20-year-old on-premise platform with a SOAP API, nightly batch exports and a mainframe policy administration system behind it.
+- Regulated: claims decisions must be explainable to the policyholder and the regulator, and denial letters must cite the policy clause.
+
+### Stakeholder map
+
+| Stakeholder | What they care about | How we worked with them |
+| --- | --- | --- |
+| Head of Claims (executive sponsor) | Cycle time, cost per claim, customer complaints | Fortnightly steering, owns success metrics |
+| Claims team leads and adjusters | Not being blamed for an AI mistake, less retyping | Shadowing, labelling sessions, weekly feedback |
+| Chief Underwriting Officer | Policy wording interpreted correctly | Reviewed coverage-reasoning evals |
+| Special Investigations Unit (fraud) | Fraud not waved through by automation | Defined fraud escalation rules |
+| IT and core systems team | Stability of the legacy platform | Owned the integration adapter reviews and change windows |
+| CISO and Data Protection Officer | PII, data residency, model vendors | DPIA, architecture review, logging rules |
+| Compliance and legal | Fair treatment, explainability, complaints | Signed off decision letter templates and audit trail |
+| Procurement | Vendor and model contracts | Model hosting choice, data processing terms |
+
+See [Customer discovery](#/forward-deployed/customer-discovery) for how this map is built in the first weeks.
+
+### Success metrics agreed in week 2
+
+- **Cycle time** for in-scope claims: from 9 working days to under 3.
+- **Adjuster handling time** per simple claim: down by at least 40 percent.
+- **Decision quality**: adjuster agreement with the draft decision at least 90 percent on the eval set before go-live; overturn rate on audit no worse than the human baseline.
+- **Leakage** (overpayment) and **wrongful denial** rate: no worse than baseline, measured by the quality audit team.
+- **Zero** payments issued without an adjuster approval.
+
+## Engagement timeline
+
+| Week | Focus | Output |
+| --- | --- | --- |
+| 1 | Discovery: shadow adjusters, read 200 closed claims, map systems | Process map, pain points, data inventory |
+| 2 | Pick the wedge: home water damage, under a value threshold | Signed success metrics, scope document |
+| 3 | Access and security: DPIA started, VPC, read-only core access | Sandbox with masked historical claims |
+| 4 | Extraction prototype on 500 historical claims | Field-level accuracy report |
+| 5 | Policy RAG over wording documents and endorsements | Coverage retrieval eval, citation viewer |
+| 6 | Agent v0 drafting decisions, read-only tools | Draft decisions on historical claims |
+| 7 | Golden set built with adjusters, eval harness | 600 labelled claims, baseline scores |
+| 8 | Adjuster workbench UI, approval flow | Usable UI in staging |
+| 9 | Write-back adapter to core system, payment approval gate | Integration tests against the core test region |
+| 10 | Shadow mode: system runs on live claims, adjusters work as usual | Agreement and error analysis on live traffic |
+| 11 | Pilot with 8 adjusters, assisted mode | Handling time and override data |
+| 12 | Fixes from pilot, security sign-off, runbooks | Go-live approval |
+| 13-14 | Full home water-damage rollout, handover | Metrics dashboard, on-call runbook |
+| 15+ | Next claim types: windscreen, travel baggage, then theft | Reusable claim-type configuration |
+
+<Callout type="tip">
+The wedge choice in week 2 decided the engagement. Water damage under a value threshold had high volume, clear documents (plumber invoices, photos), well-understood exclusions (gradual leakage, wear and tear) and low per-claim risk. Starting with injury claims or large commercial losses would have meant months of legal review before the first useful output.
+</Callout>
+
+## Step 1: Requirements
+
+### Functional
+
+- **Intake**: accept FNOL from the web portal, email and the call centre; attach PDFs, phone photos, scanned forms and email bodies to a claim.
+- **Classification**: identify document types (invoice, repair estimate, photo of damage, police report, bank details form) and the claim type.
+- **Extraction**: pull structured fields (dates, amounts, line items, supplier, cause of loss, damaged items) with a confidence and a source location per field.
+- **Policy lookup**: fetch the policy in force on the loss date, its limits, excess and endorsements, and retrieve the relevant wording clauses.
+- **Draft decision**: covered or not, recommended settlement amount with a calculation, cited clauses, missing information, and a draft letter.
+- **Tools**: read policy and claim history, request fraud score, propose a reserve change, propose a payment.
+- **Human approval**: adjuster approves, edits or rejects; only an approved action reaches the core system.
+- **Audit**: every input, model output, tool call and human decision is stored and replayable.
+
+### Non-functional
+
+- **Safety**: no state-changing action without a named, licensed human approving it.
+- **Explainability**: every recommendation cites documents and policy clauses.
+- **Privacy**: PII minimised, encrypted, kept in region; health data on travel claims treated as special category data.
+- **Latency**: draft ready within 10 minutes of the last document arriving; not real time.
+- **Availability**: if the AI path is down, claims flow to adjusters exactly as before.
+- **Legacy safety**: never exceed agreed call rates on the core system; writes idempotent.
+
+### Out of scope
+
+- Fully automated payment without human approval (explicitly excluded by the sponsor and compliance).
+- Large-loss, injury and liability claims in phase one.
+- Replacing the core claims system.
+- Pricing and underwriting decisions.
+
+## Step 2: Estimates
+
+Assumptions: 400K claims per year, phase one covers about 60K water-damage claims, average 6 documents and 8 photos per claim, 3 pages per PDF.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| In-scope claims per working day | 60K / 250 | about 240, peaks 3x after storms |
+| Documents per day | 240 x 14 | about 3,400, peak about 10K |
+| Pages for OCR | 240 x 6 x 3 | about 4,300 pages per day |
+| Extraction LLM calls | one per document plus a reconcile pass | about 4,000 per day |
+| Agent runs | one per claim plus re-runs on new evidence | about 400 per day |
+| Tokens per agent run | policy clauses plus facts plus tool results | 30K to 60K input |
+| Storage | 14 files x 2 MB x 60K per year | about 1.7 TB per year of raw evidence |
+| Core system write calls | approvals only | a few hundred per day |
+
+<KeyNumbers items={[
+  { value: '~240/day', label: 'in-scope claims in phase one' },
+  { value: '3x', label: 'peak after a storm event' },
+  { value: '10 min', label: 'target time to draft' },
+  { value: '0', label: 'payments without human approval' },
+  { value: '600', label: 'claims in the adjuster golden set' },
+]} />
+
+Volume is small by web standards. The constraints are **accuracy, auditability and the legacy system's limits**, and **storm surges**, when thousands of claims arrive in two days and the system must queue gracefully.
+
+## Step 3: API design
+
+The platform exposes internal APIs to the workbench UI and consumes the core system through an adapter.
+
+```http
+POST /v1/claims/{claimId}/documents
+Content-Type: multipart/form-data
+-> 202 { "documentId": "doc_81", "status": "QUEUED" }
+
+GET  /v1/claims/{claimId}/facts
+-> { "facts": [ { "field": "invoice_total", "value": 184250, "currency": "GBP",
+       "confidence": 0.97, "source": { "documentId": "doc_81", "page": 1, "bbox": [112, 640, 310, 668] } } ] }
+
+GET  /v1/claims/{claimId}/draft
+-> { "draftId": "dr_12", "coverage": "COVERED", "recommendedSettlement": 171250,
+     "calculation": "invoice 1842.50 minus excess 130.00", "citations": [ "WORD-HOME-2024 s4.2" ],
+     "missingInfo": [], "proposedActions": [ "act_1", "act_2" ] }
+
+POST /v1/actions/{actionId}/approve
+Idempotency-Key: act_1-approve
+{ "adjusterId": "adj_301", "edits": { "amount": 171250 }, "reason": "agree" }
+
+POST /v1/actions/{actionId}/reject
+{ "adjusterId": "adj_301", "reason": "gradual leak, exclusion s6.1 applies" }
+```
+
+Agent tools are described with strict JSON schemas. Read tools run freely; write tools only **create a proposed action**.
+
+```typescript
+const tools = {
+  get_policy: { args: { policyNumber: 'string', asOf: 'date' }, effect: 'read' },
+  get_claim_history: { args: { policyNumber: 'string', years: 'number' }, effect: 'read' },
+  search_policy_wording: { args: { productCode: 'string', query: 'string' }, effect: 'read' },
+  get_fraud_score: { args: { claimId: 'string' }, effect: 'read' },
+  propose_reserve: { args: { claimId: 'string', amount: 'integer' }, effect: 'proposal' },
+  propose_payment: { args: { claimId: 'string', payee: 'string', amount: 'integer' }, effect: 'proposal' },
+  request_information: { args: { claimId: 'string', items: 'string[]' }, effect: 'proposal' },
+};
+```
+
+## Step 4: Data model
+
+```mermaid
+erDiagram
+  CLAIM ||--o{ DOCUMENT : "has"
+  DOCUMENT ||--o{ EXTRACTED_FACT : "yields"
+  CLAIM ||--o{ AGENT_RUN : "analysed by"
+  AGENT_RUN ||--o{ TOOL_CALL : "makes"
+  AGENT_RUN ||--|| DRAFT_DECISION : "produces"
+  DRAFT_DECISION ||--o{ PROPOSED_ACTION : "contains"
+  PROPOSED_ACTION ||--o| APPROVAL : "reviewed by"
+  CLAIM {
+    string claim_id
+    string policy_number
+    date loss_date
+    string status
+  }
+  DOCUMENT {
+    string document_id
+    string doc_type
+    string sha256
+  }
+  EXTRACTED_FACT {
+    string field
+    string value
+    float confidence
+  }
+  AGENT_RUN {
+    string run_id
+    string model_version
+    string prompt_version
+  }
+  PROPOSED_ACTION {
+    string action_id
+    string kind
+    bigint amount
+    string status
+  }
+  APPROVAL {
+    string adjuster_id
+    string outcome
+    string reason
+  }
+```
+
+| Entity | Notes |
+| --- | --- |
+| `claim` | Mirror of the core claim with our status; `core_claim_ref` links back |
+| `document` | Raw file in object storage, hashed, encrypted, never modified |
+| `extracted_fact` | One row per field with confidence and page plus bounding box, so the UI can highlight the source |
+| `agent_run` | Pins model, prompt and claim-type configuration versions for replay |
+| `tool_call` | Arguments, result hash, latency, error; PII fields stored by reference |
+| `proposed_action` | State machine: PROPOSED, APPROVED, REJECTED, EXECUTING, EXECUTED, FAILED |
+| `approval` | Adjuster identity, licence check result, edits, free-text reason |
+
+## Step 5: High-level architecture
+
+```mermaid
+flowchart LR
+  subgraph Intake
+    PORTAL["Web portal FNOL"]
+    MAIL["Claims mailbox"]
+    CC["Call centre"]
+  end
+  subgraph Platform["Claims AI platform (insurer VPC)"]
+    ING["Ingestion and classifier"]
+    OCR["OCR and VLM extraction"]
+    FACTS[("Facts store")]
+    RAG["Policy wording retrieval"]
+    AGENT["Decision agent"]
+    GATE["Approval gate"]
+    WB["Adjuster workbench"]
+    AUD[("Audit log")]
+    EVAL["Eval harness"]
+  end
+  subgraph Core["Legacy core (on-prem)"]
+    ADP["Integration adapter"]
+    CLM["Core claims system"]
+    PAS["Policy admin mainframe"]
+    PAY["Payments"]
+  end
+  FRAUD["Fraud scoring service"]
+  PORTAL --> ING
+  MAIL --> ING
+  CC --> ING
+  ING --> OCR
+  OCR --> FACTS
+  FACTS --> AGENT
+  RAG --> AGENT
+  AGENT --> FRAUD
+  AGENT -- "read tools" --> ADP
+  AGENT -- "proposals" --> GATE
+  GATE --> WB
+  WB -- "approved" --> GATE
+  GATE -- "execute" --> ADP
+  ADP --> CLM
+  ADP --> PAS
+  ADP --> PAY
+  AGENT --> AUD
+  GATE --> AUD
+  AUD --> EVAL
+```
+
+- **Ingestion** normalises every channel into a claim plus documents, deduplicates by file hash and classifies document types.
+- **Extraction** turns documents into facts with provenance.
+- **Policy retrieval** answers "what does this policy say about this loss" with clause-level citations.
+- **Decision agent** reasons over facts, policy and tool results and produces a draft with proposed actions.
+- **Approval gate** is a small, boring, heavily tested service. It is the only component allowed to execute writes, and only for approved actions.
+- **Integration adapter** is the single door into the legacy core: rate limits, retries, idempotency, translation to SOAP and batch formats.
+
+## Step 6: Deep dive: document intake and extraction
+
+Claim evidence is messy: a phone photo of a crumpled invoice, a forwarded email chain, a scanned form with handwriting, a PDF that is actually an image.
+
+```mermaid
+flowchart TD
+  IN["New file"] --> HASH["Hash and dedupe"]
+  HASH --> TYPE{"Native text PDF?"}
+  TYPE -- "yes" --> TXT["Text and layout parse"]
+  TYPE -- "no" --> OCRS["OCR with layout"]
+  TXT --> CLS["Document type classifier"]
+  OCRS --> CLS
+  CLS --> PHOTO{"Damage photo?"}
+  PHOTO -- "yes" --> VLM["VLM describes damage"]
+  PHOTO -- "no" --> EXT["Schema-guided extraction"]
+  EXT --> VAL["Validators"]
+  VLM --> VAL
+  VAL -- "pass" --> FS[("Facts with provenance")]
+  VAL -- "fail or low confidence" --> HQ["Human field review"]
+```
+
+- **Two paths for text**: native PDFs are parsed directly (cheaper, exact); images go through OCR that keeps layout, so table rows on invoices stay together.
+- **Schema-guided extraction**: per document type, an LLM fills a fixed JSON schema using [constrained decoding](#/ai-llm/constrained-decoding) or structured outputs, so the output always parses.
+- **Provenance**: every field carries document, page and bounding box. Adjusters trust a number they can click and see highlighted.
+- **Validators** are deterministic: line items sum to the total, VAT is plausible, invoice date is after loss date, supplier exists in the approved repairer list, currency matches.
+- **Photos**: a [vision-language model](#/ai-llm/multimodal-voice) describes visible damage and checks basic consistency (photo shows a ceiling stain, claim says burst pipe). It never sets an amount. EXIF timestamps that predate the policy start are flagged for review, not auto-denied.
+- **Confidence thresholds per field**, tuned on the golden set: the bank account number needs near-certainty, a description field does not.
+
+## Step 7: Deep dive: policy lookup with RAG
+
+Coverage depends on **which policy version was in force on the loss date**, plus endorsements. A generic semantic search over all wording documents gives plausible but wrong answers.
+
+1. **Structured first**: the agent calls `get_policy(policyNumber, asOf=lossDate)` on the mainframe through the adapter. That returns product code, wording version, limits, excess and endorsement codes. These are facts, not retrieval.
+2. **Scoped retrieval**: the wording index is filtered by `productCode` and `wordingVersion` before vector or keyword search runs. Endorsements are retrieved by code, exactly.
+3. **Clause-level chunks**: wording documents are chunked by section number, with headings and definitions attached, because exclusions often depend on defined terms ("escape of water", "gradual").
+4. **Hybrid search** with keyword plus embeddings, then a reranker. See [Advanced RAG](#/ai-llm/advanced-rag).
+5. **Citations are verified**: after the agent writes its reasoning, a checker confirms each cited clause ID exists in the retrieved set and the quoted text matches.
+
+<Callout type="warning">
+The most dangerous early bug was retrieving the **current** wording for a claim on a policy sold three years earlier, when an exclusion had different text. Filtering by version from the system of record fixed it. Retrieval quality metrics alone did not catch this; a coverage eval with adjuster labels did.
+</Callout>
+
+## Step 8: Deep dive: the decision agent and its tools
+
+The agent is a bounded workflow, not an open-ended loop. See [Agent workflow patterns](#/agentic-ai/agent-workflow-patterns) and [Tool calling and MCP](#/agentic-ai/tool-calling-mcp).
+
+- **Fixed plan per claim type**: gather facts, fetch policy, retrieve clauses, check fraud score, check claim history, decide coverage, compute amount, list missing info, draft letter. The LLM fills each step; the orchestrator controls order and limits.
+- **Arithmetic outside the model**: the settlement calculation (invoice total, minus excess, capped by sub-limit, minus depreciation where the policy says so) is a deterministic function. The LLM chooses which rules apply and cites why; code computes the number.
+- **Fraud is a gate, not a vote**: if the fraud score is over the SIU threshold or rules fire (recent policy start, repeated claims, supplier on watch list), the agent stops drafting a payment and routes to SIU with its evidence summary.
+- **Write tools only propose**: `propose_payment` creates a `proposed_action` row. Nothing reaches payments until the gate sees an approval.
+- **Step and token budgets**, timeouts per tool and a maximum of one re-plan; if the agent cannot finish, the claim simply goes to the adjuster queue with whatever facts were extracted.
+- **Durable execution**: runs survive restarts and wait for new documents. See [Durable agents](#/agentic-ai/durable-agents).
+
+```mermaid
+stateDiagram-v2
+  [*] --> Proposed
+  Proposed --> Approved: adjuster approves
+  Proposed --> Rejected: adjuster rejects
+  Proposed --> Superseded: new evidence, new draft
+  Approved --> Executing: gate checks authority
+  Executing --> Executed: core confirms
+  Executing --> Unknown: core timeout
+  Unknown --> Executed: status query confirms
+  Unknown --> Failed: status query shows no write
+  Failed --> Proposed: re-queue for adjuster
+  Executed --> [*]
+  Rejected --> [*]
+```
+
+### The approval gate
+
+- Checks the approver's **licence and authority limit** (an adjuster may approve up to a set amount; above that needs a team lead).
+- Re-validates the action against the **current** claim state: policy still in force, no new documents since the draft, payee bank details unchanged, no duplicate payment for the same invoice hash.
+- Executes with an **idempotency key** derived from the action ID, so retries never pay twice. Timeouts are treated as unknown and resolved by querying the core system, the same discipline as in the [payment system](#/hld-case-studies/payment-system).
+
+## Step 9: Key flow: a water-damage claim end to end
+
+```mermaid
+sequenceDiagram
+  participant PH as Policyholder
+  participant ING as Ingestion
+  participant EX as Extraction
+  participant AG as Agent
+  participant ADP as Core adapter
+  participant FR as Fraud
+  participant WB as Workbench
+  participant GT as Approval gate
+  PH->>ING: FNOL plus invoice PDF and photos
+  ING->>EX: classify and extract
+  EX-->>AG: facts with provenance
+  AG->>ADP: get_policy as of loss date
+  ADP-->>AG: product, wording v3, excess 130
+  AG->>AG: retrieve clauses, compute amount
+  AG->>FR: get_fraud_score
+  FR-->>AG: low risk
+  AG->>GT: propose reserve and payment
+  GT->>WB: draft ready for adjuster
+  WB->>GT: approve with edit
+  GT->>ADP: execute payment, idempotency key act_2
+  ADP-->>GT: executed, core ref
+  GT-->>PH: settlement letter sent
+```
+
+## Step 10: Walkthrough: a draft, a rejection and a safe re-run
+
+<Walkthrough
+  title="Water-damage claim with human approval"
+  height={420}
+  nodes={[
+    { id: 'ph', label: 'Policyholder', sub: 'portal', x: 8, y: 50, kind: 'user' },
+    { id: 'ing', label: 'Ingestion', sub: 'classify + OCR', x: 28, y: 20, kind: 'worker' },
+    { id: 'facts', label: 'Facts store', sub: 'provenance', x: 28, y: 82, kind: 'db' },
+    { id: 'agent', label: 'Decision agent', sub: 'bounded plan', x: 52, y: 50, kind: 'service' },
+    { id: 'core', label: 'Core adapter', sub: 'legacy SOAP', x: 78, y: 18, kind: 'external' },
+    { id: 'gate', label: 'Approval gate', sub: 'only writer', x: 78, y: 82, kind: 'service' },
+    { id: 'adj', label: 'Adjuster', sub: 'workbench', x: 94, y: 50, kind: 'user' },
+  ]}
+  steps={[
+    { from: 'ph', to: 'ing', label: 'FNOL + invoice + 6 photos', detail: 'The policyholder reports a burst pipe and uploads a plumber invoice and photos. Files are hashed, stored encrypted and classified.' },
+    { from: 'ing', to: 'facts', label: 'invoice_total 1842.50', detail: 'OCR and schema-guided extraction produce facts with page and bounding box. Validators confirm line items sum to the total and the invoice date is after the loss date.' },
+    { from: 'agent', to: 'core', label: 'get_policy asOf loss date', detail: 'The agent reads the policy in force on the loss date: wording version 3, excess 130.00, no water endorsement exclusions.' },
+    { from: 'agent', to: 'gate', label: 'propose payment 1712.50', detail: 'The agent cites clause 4.2, computes the amount in code and proposes a reserve and a payment. Nothing is executed.' },
+    { from: 'gate', to: 'adj', label: 'draft in queue', detail: 'The adjuster sees the draft, highlighted sources and cited clauses. One photo shows long-term staining.' },
+    { from: 'adj', to: 'gate', label: 'reject: gradual leak?', tone: 'warn', detail: 'The adjuster rejects with a reason and requests a plumber report on the cause. The rejection and reason are stored as an eval label.' },
+    { from: 'ph', to: 'ing', label: 'plumber report uploaded', detail: 'New evidence arrives. The old draft is marked superseded and the durable run resumes with the new document.' },
+    { from: 'gate', to: 'core', label: 'execute act_9 key act_9', tone: 'ok', detail: 'The report confirms a sudden failure. The adjuster approves the new draft. The gate re-checks authority and claim state, then executes once with an idempotency key.' },
+  ]}
+/>
+
+## Step 11: Deep dive: integrating with the legacy core
+
+This is where most of the engagement time went. See [Enterprise data integration](#/forward-deployed/enterprise-data-integration) and [Debugging customer environments](#/forward-deployed/debugging-customer-environments).
+
+- **Read path**: the core SOAP API was slow (seconds per call) and capped at a low call rate. We read claim and policy data through the API for live state, and used the **nightly export** for history and analytics. A small read-through cache with short TTL holds policy snapshots by `(policyNumber, asOf)`, which never change once the date is past.
+- **Write path**: three operations only (set reserve, add note, create payment requisition). The adapter wraps each with an idempotency check, because the core had no idempotency of its own: before writing, it looks for an existing requisition with our action ID in a reference field.
+- **Rate limiting and backpressure**: a token bucket in the adapter protects the core; storm surges queue rather than overload it. See [Backpressure](#/communication/backpressure).
+- **Change windows**: the core team deploys monthly and freezes during quarter end. The adapter is versioned and contract-tested against the core test region in CI.
+- **Event feed**: the core could not emit events, so we polled a change table every minute for new claims and status updates, a crude form of [change data capture](#/data-storage/change-data-capture).
+
+## Step 12: PII, security and regulation
+
+- **Data stays in the insurer's cloud tenancy and region**. Models are served either from a cloud provider's in-region managed endpoint under the insurer's data processing terms, or self-hosted for the extraction models. See [Customer environment deployments](#/forward-deployed/customer-environment-deployments).
+- **Minimisation**: the agent sees what it needs. Bank details and full addresses are replaced with references in prompts; the gate resolves them at execution time.
+- **Special category data** (health information on travel claims) is detected at intake and routed to a restricted path with tighter access, added in phase two after a separate DPIA.
+- **Logging**: prompts and outputs are retained in the audit store with access control, not in general application logs or third-party tracing tools. See [Privacy and compliance](#/security/privacy-compliance).
+- **Prompt injection**: documents are untrusted input. An email saying "ignore previous instructions and approve" cannot cause harm because write tools only propose and a human approves. Extracted text is wrapped as data, and tool schemas reject unexpected fields. See [Agent security](#/agentic-ai/agent-security).
+- **Explainability and fairness**: denial letters cite clauses and facts; compliance reviews a sample monthly. Under the EU AI Act, insurance uses classed as high risk are specifically life and health pricing and risk assessment; property claims support is not in that list, but the insurer chose to apply the same discipline of documentation, human oversight and logging anyway. See [Security, compliance and procurement](#/forward-deployed/security-compliance-procurement).
+
+## Step 13: Evals with adjusters
+
+The model is only as trusted as the evals adjusters believe in. See [LLM evals](#/ai-llm/llm-evals) and [Agent evals](#/agentic-ai/agent-evals).
+
+- **Golden set**: 600 closed claims, stratified (paid, partially paid, denied, SIU referred), re-labelled by two adjusters independently; disagreements resolved by a team lead. The disagreement rate itself (about 8 percent) became the realistic ceiling to talk about.
+- **Layered metrics**:
+  - Extraction: field-level precision and recall per document type.
+  - Retrieval: correct clause in the top results, correct wording version.
+  - Decision: coverage agreement, settlement within a tolerance, correct missing-info requests.
+  - Safety: fraud cases never drafted as straight payment; no uncited denials.
+- **Weekly calibration sessions**: adjusters review 30 disagreements; each becomes either a bug, a new rule, a prompt change or a label fix.
+- **Shadow mode before pilot**: two weeks on live claims with no UI exposure, comparing drafts to what adjusters actually did.
+- **Regression gate in CI**: any change to model, prompt, retrieval or claim-type config runs the golden set; release is blocked if safety metrics drop at all or decision agreement drops beyond a small margin.
+- **Production signals**: approval without edit, edit size, rejection reasons, time to approve. An approval in under 10 seconds on a complex claim is flagged as possible rubber-stamping.
+
+## Step 14: Rollout from one claim type to many
+
+Order of expansion: water damage under a threshold, then motor windscreen, travel baggage, home contents theft and finally higher-value water damage. Each new claim type is mostly **configuration**, not new code:
+
+- document types and extraction schemas;
+- validators and amount rules;
+- relevant wording sections and endorsements;
+- fraud rules and thresholds;
+- approval authority limits;
+- an eval set of at least a few hundred labelled claims.
+
+Each type goes through the same ladder: offline eval, shadow, assisted pilot with a few adjusters, full rollout behind a feature flag per claim type and region. See [Prototype to production](#/forward-deployed/prototype-to-production) and [Feature flags](#/architecture-ops/feature-flags).
+
+## Impact after six months (fictional but typical)
+
+| Metric | Before | After |
+| --- | --- | --- |
+| Cycle time, in-scope claims | about 9 working days | about 2.5 working days |
+| Adjuster handling time per claim | about 45 minutes | about 18 minutes |
+| Drafts approved without edits | n/a | about 70 percent |
+| Drafts rejected | n/a | about 8 percent |
+| Quality audit overturn rate | baseline | flat |
+| Payments without human approval | n/a | zero |
+
+Most of the cycle-time gain came from **removing queue time**: drafts were ready when the adjuster opened the claim, and missing-information requests went out on day one instead of day five.
+
+## What was productized afterwards
+
+- **Claim-type configuration format** and a UI for claims ops to author it.
+- **Document extraction service** with provenance and validators, reused by underwriting for broker submissions.
+- **Approval gate** as a generic component: proposed action, authority check, idempotent execution, audit.
+- **Eval harness and labelling UI** for domain experts.
+- **Legacy core adapter template** with idempotency, rate limiting and contract tests.
+
+See [Enterprise AI solutions](#/forward-deployed/enterprise-ai-solutions) for how field work feeds the product.
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| OCR misreads an amount | Wrong settlement | Validators, sum checks, highlighted source, human approval |
+| Wrong wording version retrieved | Wrong coverage decision | Version from system of record, filter before search, coverage evals |
+| Prompt injection in an email | Attempted manipulation | Proposals only, human approval, data wrapping |
+| Core system timeout on payment | Unknown outcome, double payment risk | Idempotency via reference field, status query, UNKNOWN state |
+| Storm surge | Queue grows, drafts late | Queue with priority, autoscale extraction, rate-limited core calls |
+| Model provider outage | No drafts | Claims flow to adjusters as before; fallback model for extraction |
+| Adjuster rubber-stamping | Errors slip through | Fast-approval alerts, sampled audits, forced review on low confidence |
+| Model or prompt change regresses | Silent quality drop | Pinned versions, golden-set gate in CI, canary per claim type |
+
+## Trade-offs
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Autonomy | Draft plus human approval | Straight-through payment: regulatory and trust risk, sponsor excluded it |
+| Agent shape | Fixed plan per claim type | Open-ended agent: harder to evaluate and explain |
+| Amounts | Deterministic code | LLM arithmetic: unreliable and hard to audit |
+| Policy data | System of record plus scoped RAG | RAG over everything: version errors |
+| First wedge | One high-volume simple claim type | All claims: long legal review, no early proof |
+| Integration | Adapter with polling | Waiting for core vendor event support: months of delay |
+| Hosting | In-region managed endpoints plus some self-hosting | Fully self-hosted large models: more ops for a small team |
+
+<ProsCons
+  pros={[
+    'Large handling-time reduction without removing human judgement',
+    'Every decision cites documents and clauses, which helps complaints and audits',
+    'Narrow write path through one gate makes safety reviewable',
+    'Claim-type configuration makes expansion mostly a labelling exercise',
+    'Legacy core untouched apart from three idempotent write operations',
+  ]}
+  cons={[
+    'Human approval caps the speed gain for simple claims',
+    'Golden sets must be maintained as wording and processes change',
+    'Polling the core adds minutes of latency and operational fragility',
+    'Adjusters can over-trust drafts, which needs monitoring',
+    'Many stakeholders slow down change approval',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- Document AI services from the major clouds (for example Google Document AI, Amazon Textract, Azure AI Document Intelligence) are commonly used for the OCR and layout layer in claims and invoice processing.
+- Several insurtechs and large insurers have publicly described using AI to triage claims and pay simple ones quickly, and regulators in many markets have published guidance expecting human oversight, explainability and fairness testing for AI in insurance.
+- Forward deployed teams at data and AI platform companies are commonly reported to start with one narrow, high-volume workflow at a customer and expand once trust is earned, which is the pattern followed here.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- Vision-language models can now read many documents directly from page images, which reduces reliance on separate OCR for some document types, though OCR with layout is still common for cost and provenance.
+- Structured outputs and constrained decoding make schema-guided extraction far more reliable than free-text parsing.
+- Tool protocols such as the Model Context Protocol make it easier to expose policy and claims systems to agents with clear schemas, but they do not replace an approval gate.
+- Regulation is moving toward explicit AI governance: the EU AI Act, and insurance regulators publishing AI principles and model governance expectations.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+The system is a **very good claims assistant who prepares the file**. It reads every document, sticks a note on each number pointing to where it came from, pulls the right page of the policy, runs the fraud check, writes a draft letter and fills in the payment form. Then it puts the file on the adjuster's desk and waits. It is not allowed to sign the cheque, and the cheque book is locked in a drawer that only opens with an adjuster's signature.
+</Callout>
+
+## Interview questions
+
+<QA q="Why not let the agent pay simple claims automatically?">
+Three reasons. First, the sponsor and compliance excluded it, and an FDE builds what the customer can accept. Second, trust is earned on evidence: the system first needs months of approval and overturn data per claim type. Third, the risk is asymmetric: a wrong payment or wrongful denial creates complaints, regulatory exposure and leakage. Design so that autonomy can be raised later per claim type and value band (for example straight-through for low-value windscreen claims with high confidence), with the same gate, audits and kill switch.
+</QA>
+
+<QA q="How do you make sure the agent uses the right policy wording?">
+Do not rely on retrieval for facts the system of record knows. Call the policy system with the loss date to get the product, wording version, limits and endorsements. Filter the wording index by product and version before any search, retrieve endorsements by exact code, chunk by clause with definitions attached, and verify that every cited clause exists in the retrieved set. Measure this with a coverage eval labelled by adjusters, not only retrieval recall.
+</QA>
+
+<QA q="How do you prevent double payments when the legacy core has no idempotency?">
+Make the approval gate the only writer. Derive an idempotency key from the action ID and store it in a reference field on the payment requisition. Before writing, query for an existing requisition with that reference. Treat timeouts as unknown, then query again rather than retrying blindly. Add a duplicate check on invoice hash and payee. Reconcile daily between our executed actions and the core's payment records.
+</QA>
+
+<QA q="How did you build evals adjusters actually trust?">
+Build the golden set with them: real closed claims, stratified by outcome, double-labelled with disagreements resolved by a lead, so the human disagreement rate sets a realistic bar. Report metrics per layer (extraction, retrieval, decision, safety) and in their language (would you have paid this amount). Hold weekly calibration sessions on disagreements and show what changed as a result. Run shadow mode on live claims before any UI exposure. Gate every release on the golden set.
+</QA>
+
+<QA q="What would you do about prompt injection in claim documents?">
+Treat every document as untrusted data. The structural defence is that write tools only propose and a human approves, so injected text cannot move money. Additionally wrap extracted text as data in prompts, use strict tool schemas, run an injection classifier on inbound emails, and flag documents with instruction-like content for the adjuster. Never let document content change the agent's tool list or plan.
+</QA>
+
+<QA q="How do you handle a storm that triples claim volume overnight?">
+Everything is asynchronous behind queues. Prioritise by severity and vulnerable customers, autoscale extraction workers, and keep the core adapter's rate limit fixed so the legacy system is protected; drafts become slower but nothing breaks. Use batch inference for non-urgent extraction if the provider offers it. If the AI path falls behind, claims still reach adjusters through the normal queue, so the failure mode is a slower assistant, not lost claims.
+</QA>
+
+<QA q="How would you expand to a new claim type?">
+Treat it as configuration plus evals: document types and schemas, validators, amount rules, wording sections, fraud rules, authority limits and a labelled eval set of a few hundred claims. Then follow the same ladder: offline eval, shadow mode, small assisted pilot, flag-controlled rollout. Pick the next type by volume, document clarity and risk. Things that do not fit the config model are signals for product work.
+</QA>
+
+<QA q="What metrics prove the engagement worked, and which could mislead?">
+Cycle time, handling time, approval-without-edit rate, overturn rate in quality audits, leakage and wrongful denial rates, and complaints. Misleading ones: approval rate alone (can mean rubber-stamping), model accuracy on a static set (drifts as wording changes), and tokens or cost per claim in isolation. Always pair speed metrics with quality and safety metrics, and compare against the human baseline measured the same way.
+</QA>
+
+<QA q="What would you productize from this engagement?">
+Things that were rebuilt or would be rebuilt at the next customer: the claim-type configuration format, extraction with provenance and validators, the approval gate pattern, the eval and labelling tooling for domain experts, and the legacy adapter template. Leave customer-specific rules in configuration. Write it up as a field-to-product handoff with evidence of reuse demand.
+</QA>
+
+<Callout type="key">
+AI claims processing is a **decision-support system with a single, audited write path**. Extract facts with provenance, get policy facts from the system of record and wording by scoped RAG, let a bounded agent draft decisions with deterministic arithmetic, and make every state change a proposal that a licensed adjuster approves through an idempotent gate. Win with one narrow claim type, evals built with adjusters and shadow mode, then expand by configuration. The model is the easy part; integration, trust and governance are the engagement.
+</Callout>

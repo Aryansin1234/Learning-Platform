@@ -1,0 +1,366 @@
+export const meta = {
+  title: 'Containers & Kubernetes',
+  summary: 'Package an app with everything it needs into a container image, then let Kubernetes schedule, heal, scale and connect those containers across a cluster.',
+  level: 'Core',
+  tags: ['Docker', 'containers', 'Kubernetes', 'pods', 'Deployment', 'Service', 'Gateway API', 'HPA', 'Karpenter', 'probes'],
+  order: 5,
+};
+
+<Callout type="tldr">
+A **container** is a normal Linux process isolated with **namespaces** and limited with **cgroups**, started from an **image** that bundles the app and its dependencies. **Kubernetes** runs many containers across many machines: you declare the desired state in YAML, and controllers keep working until reality matches it, restarting, rescheduling and scaling as needed.
+</Callout>
+
+## Definition
+
+- **Container**: an isolated process (or group of processes) that shares the host kernel but has its own view of the filesystem, network, process IDs and users. It starts in milliseconds to seconds because there is no guest OS to boot.
+- **Container image**: a read-only, layered filesystem plus metadata (entrypoint, env, ports), described by the **OCI** image spec and stored in a registry (Docker Hub, ECR, GCR/Artifact Registry, GHCR).
+- **Kubernetes (K8s)**: an open-source **container orchestrator**. It decides which machine runs each container, restarts failed ones, gives them stable network names, rolls out new versions and scales them.
+
+## Containers vs virtual machines
+
+```mermaid
+%% VMs virtualise hardware; containers share one kernel
+flowchart TB
+  subgraph VM [Virtual machines]
+    direction TB
+    A1[App A] --> G1[Guest OS] --> H1[Hypervisor]
+    A2[App B] --> G2[Guest OS] --> H1
+    H1 --> HW1[Physical server]
+  end
+  subgraph CT [Containers]
+    direction TB
+    C1[App A + libs] --> RT[Container runtime]
+    C2[App B + libs] --> RT
+    RT --> K["Host OS kernel (namespaces, cgroups)"]
+    K --> HW2[Physical server]
+  end
+```
+
+| | Virtual machine | Container |
+| --- | --- | --- |
+| Isolation | Hardware level, own kernel | Process level, shared kernel |
+| Start time | Tens of seconds to minutes | Milliseconds to seconds |
+| Size | Gigabytes (full OS) | Megabytes (app and libraries) |
+| Density | Tens per host | Hundreds per host |
+| Security boundary | Strong | Weaker; harden with seccomp, AppArmor, rootless, or sandboxes like gVisor and Kata |
+
+### The Linux building blocks
+
+- **Namespaces** give the process its own view: `pid` (own process tree, the app is PID 1), `net` (own interfaces and IP), `mnt` (own filesystem mounts), `uts` (hostname), `ipc`, `user` (map root inside to an unprivileged user outside) and `cgroup`.
+- **cgroups** (control groups, v2 on modern distros) cap and account for **CPU, memory, I/O and PIDs**. When a container exceeds its memory limit, the kernel OOM-kills it.
+- **Union filesystem** (overlayfs): image layers are stacked read-only, with a thin writable layer on top for the running container. Ten containers from one image share the same layers on disk.
+
+### Images and layers
+
+Each instruction in a Dockerfile that changes the filesystem creates a layer. Layers are cached and content-addressed by SHA-256 digest, so put rarely changing steps first.
+
+```dockerfile
+# Build stage: has the full toolchain
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci                      # cached until the lockfile changes
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+# Runtime stage: only what is needed to run
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/node_modules ./node_modules
+USER node                       # do not run as root
+EXPOSE 8080
+CMD ["node", "dist/server.js"]
+```
+
+Multi-stage builds keep compilers and dev dependencies out of the final image, which makes it smaller and gives attackers less to work with. Pin base images by digest in production and scan them (Trivy, Grype) in CI.
+
+## Kubernetes architecture
+
+```mermaid
+%% Control plane stores and reconciles desired state; nodes run the pods
+flowchart LR
+  U(["kubectl, CI, Argo CD"]) --> API
+  subgraph CP [Control plane]
+    API[kube-apiserver] <--> ETCD[(etcd)]
+    SCH[kube-scheduler] --> API
+    CM[kube-controller-manager] --> API
+    CCM[cloud-controller-manager] --> API
+  end
+  subgraph N1 [Worker node]
+    KL[kubelet] --> CRI["containerd (CRI)"]
+    CRI --> P1[Pod] & P2[Pod]
+    KP["kube-proxy or eBPF (Cilium)"]
+  end
+  KL --> API
+  KP --> API
+```
+
+| Component | Where | Job |
+| --- | --- | --- |
+| **kube-apiserver** | Control plane | The only component that talks to etcd. Authenticates, authorises (RBAC), runs admission, validates and stores objects. Everything else watches it. |
+| **etcd** | Control plane | Consistent key-value store (Raft) holding all cluster state. Back it up. |
+| **kube-scheduler** | Control plane | Picks a node for each unscheduled pod: filter nodes that fit (resources, taints, affinity), score them, then bind. |
+| **kube-controller-manager** | Control plane | Runs control loops: Deployment, ReplicaSet, Node, Job, EndpointSlice and more. Each compares desired vs actual state and acts. |
+| **cloud-controller-manager** | Control plane | Talks to the cloud: creates load balancers for Services, manages node lifecycle and routes. |
+| **kubelet** | Every node | Watches pods bound to its node, asks the container runtime to start them, runs probes, reports status. |
+| **Container runtime** | Every node | containerd or CRI-O, via the Container Runtime Interface. Docker Engine support (dockershim) was removed in 1.24. |
+| **kube-proxy / CNI** | Every node | CNI plugin (Calico, Cilium, AWS VPC CNI) gives each pod an IP. kube-proxy programs iptables or IPVS so Service IPs reach pods; Cilium can replace it with eBPF. |
+
+The key idea is **reconciliation**: nothing calls the scheduler or kubelet directly. Each component watches the API server and moves the world one step closer to what is stored there.
+
+## Core objects
+
+- **Pod**: the smallest deployable unit. One or more containers that share a network namespace (same IP, talk over localhost) and volumes. Pods are disposable; they get new IPs when recreated.
+- **ReplicaSet**: keeps N identical pods running.
+- **Deployment**: manages ReplicaSets to do rolling updates and rollbacks. Use it for stateless apps.
+- **StatefulSet**: stable pod names (`db-0`, `db-1`), ordered start, and a persistent volume per pod. For databases and brokers.
+- **DaemonSet**: one pod per node (log shippers, CNI agents, node exporters).
+- **Job / CronJob**: run to completion, once or on a schedule.
+- **Service**: a stable virtual IP and DNS name (`orders.shop.svc.cluster.local`) in front of a changing set of pods selected by labels. Types: `ClusterIP` (internal), `NodePort`, `LoadBalancer` (cloud LB), `Headless` (DNS returns pod IPs).
+- **Ingress / Gateway API**: L7 HTTP routing from outside the cluster. **Gateway API** (`Gateway`, `HTTPRoute`, `GRPCRoute`) is the successor to Ingress, with role separation between platform and app teams and built-in traffic splitting.
+- **ConfigMap / Secret**: configuration injected as env vars or files. Secrets are only base64-encoded by default; enable encryption at rest for etcd and prefer an external store (Vault, AWS Secrets Manager via External Secrets Operator).
+- **Namespace**: a scope for names, RBAC, quotas and network policies.
+
+```mermaid
+%% How a request reaches a pod
+flowchart LR
+  C([Client]) --> GW["Gateway (HTTPRoute /orders)"]
+  GW --> SVC["Service orders (ClusterIP)"]
+  SVC --> ES["EndpointSlice: ready pod IPs"]
+  ES --> P1[orders pod 1]
+  ES --> P2[orders pod 2]
+  D[Deployment] --> RS[ReplicaSet] --> P1 & P2
+```
+
+### A Deployment and Service
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels: { app: web }
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels: { app: web }
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/acme/web:1.4.2
+          ports: [{ containerPort: 8080 }]
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          readinessProbe:
+            httpGet: { path: /ready, port: 8080 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            initialDelaySeconds: 10
+          envFrom:
+            - configMapRef: { name: web-config }
+            - secretRef: { name: web-secrets }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  selector: { app: web }
+  ports: [{ port: 80, targetPort: 8080 }]
+```
+
+## What happens on kubectl apply
+
+<Walkthrough
+  title="From kubectl apply to a pod receiving traffic"
+  height={400}
+  nodes={[
+    { id: 'user', label: 'kubectl', sub: 'developer or CI', x: 9, y: 50, kind: 'user' },
+    { id: 'cm', label: 'controller-manager', sub: 'Deployment, RS, EPS', x: 36, y: 13, kind: 'worker' },
+    { id: 'api', label: 'kube-apiserver', sub: 'control plane', x: 36, y: 50, kind: 'lb' },
+    { id: 'etcd', label: 'etcd', sub: 'cluster state', x: 36, y: 88, kind: 'db' },
+    { id: 'sch', label: 'kube-scheduler', sub: 'control plane', x: 66, y: 13, kind: 'worker' },
+    { id: 'kl', label: 'kubelet', sub: 'node-3 + containerd', x: 66, y: 62, kind: 'service' },
+    { id: 'reg', label: 'Registry', sub: 'ghcr.io', x: 90, y: 88, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'user', to: 'api', label: 'PATCH apps/v1 deployments/web', detail: 'kubectl apply sends the new spec. The API server authenticates the caller, checks RBAC, runs admission webhooks and validates the object.' },
+    { from: 'api', to: 'etcd', label: 'txn put /registry/deployments/…', detail: 'The desired state is persisted. Nothing is running yet; only the record changed.' },
+    { from: 'cm', to: 'api', label: 'POST ReplicaSet, then POST pods', detail: 'The Deployment controller sees the change and creates a ReplicaSet; the ReplicaSet controller creates Pod objects with no node assigned.' },
+    { from: 'sch', to: 'api', label: 'POST pods/web-7d9f/binding', detail: 'The scheduler filters nodes with enough free requests and matching taints and affinity, scores them, and binds the pod to node-3. The API server stores spec.nodeName.' },
+    { from: 'api', to: 'kl', label: 'watch event: pod on node-3', detail: 'The kubelet on node-3 is watching for pods bound to it and picks this one up.' },
+    { from: 'kl', to: 'reg', label: 'pull ghcr.io/acme/web:1.4.2', detail: 'containerd pulls only the layers not already cached on the node.' },
+    { from: 'kl', to: 'kl', label: 'sandbox, CNI IP, start container', detail: 'Through CRI the runtime creates the pod sandbox, the CNI plugin assigns IP 10.244.3.17, and the container starts inside its cgroup limits.' },
+    { from: 'kl', to: 'kl', label: 'readinessProbe GET /ready → 200', tone: 'ok', detail: 'Until the readiness probe passes, the pod gets no Service traffic, even though it is running.' },
+    { from: 'kl', to: 'api', label: 'PATCH pod status: Ready=True', detail: 'The kubelet reports the pod condition back to the API server.' },
+    { from: 'cm', to: 'api', label: 'EndpointSlice += 10.244.3.17', tone: 'ok', detail: 'The EndpointSlice controller adds the ready pod IP. kube-proxy or Cilium on every node updates its rules, and the pod starts receiving requests.' },
+  ]}
+/>
+
+## Health and resources
+
+### Probes
+
+| Probe | Question | On failure |
+| --- | --- | --- |
+| **startupProbe** | Has the app finished starting? | Other probes wait; after too many failures the container restarts |
+| **readinessProbe** | Can it take traffic right now? | Removed from Service endpoints, not restarted |
+| **livenessProbe** | Is it stuck beyond repair? | Container is restarted |
+
+Keep liveness checks cheap and local. A liveness probe that calls the database will restart every pod when the database is slow, turning a slowdown into an outage.
+
+### Requests and limits
+
+- **Requests** are what the scheduler reserves. A pod is only placed on a node with that much unreserved CPU and memory.
+- **Limits** are what cgroups enforce. Going over the CPU limit causes **throttling**; going over the memory limit causes an **OOM kill**.
+- QoS classes follow from them: **Guaranteed** (requests = limits), **Burstable**, **BestEffort** (none set, evicted first).
+- A common pattern: set memory request = limit, set a CPU request, and skip the CPU limit for latency-sensitive services to avoid throttling.
+
+## Autoscaling
+
+```mermaid
+%% Pods scale first; nodes follow when pods cannot be scheduled
+flowchart LR
+  M["metrics-server or Prometheus adapter"] --> HPA["HPA: change replica count"]
+  HPA --> D[Deployment replicas 3 to 8]
+  D --> PEND{Pods Pending?}
+  PEND -->|yes| CA["Cluster Autoscaler or Karpenter"]
+  CA --> NODE[New node joins]
+  NODE --> SCH[Scheduler places pods]
+  VPA["VPA: right-size requests"] -.-> D
+```
+
+| Scaler | Scales | Based on |
+| --- | --- | --- |
+| **HPA** (Horizontal Pod Autoscaler) | Number of pods | CPU, memory, or custom and external metrics (requests per second, queue length) |
+| **VPA** (Vertical Pod Autoscaler) | Requests and limits per pod | Observed usage; often run in recommendation mode |
+| **KEDA** | Pods, including to zero | Event sources: Kafka lag, SQS depth, cron |
+| **Cluster Autoscaler** | Nodes in predefined node groups | Pending pods and underused nodes |
+| **Karpenter** | Nodes, picked per workload | Pending pods; chooses instance types directly, consolidates and replaces nodes |
+
+Do not let HPA and VPA both act on CPU for the same Deployment; they will fight.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Same image runs on a laptop, in CI and in production',
+    'Self-healing: failed containers restart, failed nodes are rescheduled',
+    'Declarative rollouts and rollbacks, built-in service discovery',
+    'High density and fast scaling compared with VMs',
+    'Portable across clouds and on-premises, huge ecosystem',
+  ]}
+  cons={[
+    'Steep learning curve and many moving parts',
+    'Operating the cluster itself (upgrades every few months, CNI, ingress, security) is real work',
+    'Shared kernel is a weaker isolation boundary than VMs',
+    'Easy to waste money with oversized requests and idle nodes',
+    'Overkill for a handful of services; managed PaaS or serverless may fit better',
+  ]}
+/>
+
+## Best practices
+
+- Use **managed Kubernetes** (EKS, GKE, AKS) unless you have a strong reason not to.
+- Small images, multi-stage builds, non-root user, pinned digests, image scanning and signing (Sigstore cosign).
+- Always set **requests**, a **readiness probe** and a **PodDisruptionBudget** for important services.
+- Spread replicas across zones with `topologySpreadConstraints`.
+- Keep manifests in Git and deploy with **GitOps** (Argo CD, Flux) instead of manual `kubectl apply`.
+- Default-deny **NetworkPolicies**, least-privilege RBAC, Pod Security Admission at `restricted`.
+- Handle `SIGTERM`: finish in-flight requests before exiting, within `terminationGracePeriodSeconds`.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google** ran containers at massive scale on Borg for years before open-sourcing Kubernetes in 2014; Kubernetes is a redesign of those ideas.
+- **Spotify** moved from its in-house orchestrator Helios to Kubernetes on GKE.
+- **OpenAI** has written about scaling Kubernetes clusters to 7,500 nodes for research workloads.
+- **Typical SaaS**: EKS with Karpenter, Argo CD, Gateway API for ingress and HPA on request rate.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Gateway API** reached v1.0 in late 2023 and is now the recommended way to model ingress; the community `ingress-nginx` controller was retired in 2026.
+- **Native sidecar containers** (init containers with `restartPolicy: Always`) went GA in Kubernetes 1.33 (2025), fixing start and shutdown ordering for proxies and log agents.
+- **In-place pod resize** (change CPU and memory without restarting the pod) graduated to GA in 1.35 (late 2025).
+- **Dynamic Resource Allocation (DRA)** went GA in 1.34, giving a proper API for GPUs and other accelerators, driven by AI workloads.
+- **Karpenter** reached v1.0 in 2024, and **EKS Auto Mode** (late 2024) and GKE Autopilot push more node management onto the provider.
+</Callout>
+
+## Comparison with related concepts
+
+| | Kubernetes | Serverless containers (Cloud Run, Fargate) | FaaS (Lambda) | VMs + autoscaling groups |
+| --- | --- | --- | --- | --- |
+| You manage | Workloads, plus cluster config | Container image and settings | Function code | OS, runtime, app |
+| Scale to zero | With KEDA or Knative | Yes (Cloud Run) | Yes | No |
+| Control | Very high | Medium | Low | High |
+| Ops effort | High | Low | Lowest | Medium |
+
+## Analogy
+
+<Callout type="analogy">
+A **container** is a standard shipping container: whatever is inside, cranes and ships handle it the same way. **Kubernetes** is the port authority. You hand it a manifest saying "keep three containers of this kind moving", and it decides which ship carries each one, replaces any that fall overboard and updates the harbour signs (Services) so deliveries still find them.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between a container and a virtual machine?">
+A **VM** virtualises hardware: each VM runs its own guest kernel on a hypervisor, so isolation is strong but boot is slow and images are large. A **container** is a process on the host kernel, isolated with **namespaces** (what it can see) and limited with **cgroups** (what it can use). Containers start in milliseconds and pack densely, but share the kernel, so a kernel exploit can escape. Many platforms combine both: containers inside VMs, or microVMs like Firecracker and Kata for stronger isolation.
+</QA>
+
+<QA q="Walk through what happens when you run kubectl apply on a Deployment.">
+1. The **API server** authenticates, authorises (RBAC), runs admission and stores the Deployment in **etcd**.
+2. The **Deployment controller** creates or updates a ReplicaSet; the **ReplicaSet controller** creates Pod objects.
+3. The **scheduler** sees unbound pods, filters and scores nodes, and writes a binding.
+4. The **kubelet** on that node sees the pod, pulls the image through containerd, the CNI assigns an IP, and the container starts.
+5. When the **readiness probe** passes, the pod is marked Ready and the **EndpointSlice** controller adds its IP, so kube-proxy or eBPF routes Service traffic to it.
+
+No component calls another directly; they all watch the API server.
+</QA>
+
+<QA q="Readiness vs liveness probe: what is the difference and what goes wrong if you mix them up?">
+**Readiness** decides if the pod gets traffic; failing it removes the pod from endpoints without restarting it. **Liveness** decides if the container is broken; failing it restarts the container.
+
+If you put dependency checks (database, downstream API) in the liveness probe, a slow database makes every pod restart at once, which turns a slowdown into an outage and adds cold-start load. Keep liveness cheap and local; use readiness for 'can I serve right now', and a startup probe for slow-starting apps.
+</QA>
+
+<QA q="Explain requests and limits. Why might you not set a CPU limit?">
+**Requests** are reserved capacity used by the scheduler for placement. **Limits** are enforced by cgroups at runtime. Exceeding memory limit means OOM kill; exceeding CPU limit means throttling within each CFS period.
+
+CPU throttling can add large tail latency even when the node has idle CPU. Many teams therefore set CPU requests (for fair sharing and scheduling) but no CPU limit, while keeping memory request equal to limit to avoid surprise OOMs and evictions.
+</QA>
+
+<QA q="How does a Service route traffic to pods whose IPs keep changing?">
+A Service has a **label selector** and a stable virtual IP and DNS name. The EndpointSlice controller keeps a list of IPs of **ready** pods matching the selector. On each node, **kube-proxy** (iptables or IPVS) or an **eBPF** dataplane like Cilium translates traffic for the Service IP to one of those pod IPs. Pods come and go; the Service name and IP stay the same. A headless Service skips the virtual IP and returns pod IPs from DNS directly, which StatefulSets use.
+</QA>
+
+<QA q="HPA, VPA, Cluster Autoscaler and Karpenter: how do they fit together?">
+- **HPA** changes the **number of pods** based on metrics.
+- **VPA** changes **requests per pod** based on observed usage.
+- When new pods cannot fit, they stay **Pending**; the **Cluster Autoscaler** grows a predefined node group, while **Karpenter** launches a right-sized instance directly and later consolidates underused nodes.
+
+So pods scale first, nodes follow. Avoid HPA and VPA both acting on CPU for the same workload.
+</QA>
+
+<QA q="How do you get zero-downtime deploys on Kubernetes?">
+- Rolling update with `maxUnavailable: 0` and some `maxSurge`.
+- A correct **readiness probe**, so new pods only get traffic when ready.
+- Graceful shutdown: handle `SIGTERM`, stop accepting new work, finish in-flight requests; a short `preStop` sleep covers the delay before endpoints update everywhere.
+- A **PodDisruptionBudget** so node drains do not take too many replicas at once.
+- Backward-compatible schema changes, since old and new versions run side by side.
+</QA>
+
+<Callout type="key">
+Containers = **namespaces + cgroups + layered images**. Kubernetes = **desired state in etcd, reconciled by controllers**. In interviews, walk the apply-to-traffic path, explain probes and requests/limits, and know which autoscaler scales pods versus nodes.
+</Callout>

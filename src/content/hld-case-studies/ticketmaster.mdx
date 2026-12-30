@@ -1,0 +1,475 @@
+export const meta = {
+  title: 'HLD: Design Ticketmaster',
+  summary: 'A full system design walkthrough for selling event tickets under flash-sale demand: virtual waiting rooms, seat holds with TTL, preventing double booking, inventory sharded per event, bot defence, payments and fairness.',
+  level: 'Advanced',
+  tags: ['HLD', 'Ticketmaster', 'flash sale', 'waiting room', 'seat hold', 'TTL', 'double booking', 'inventory', 'bots', 'payments', 'fairness'],
+  order: 17,
+};
+
+<Callout type="tldr">
+Ticketmaster is a **tiny inventory meeting enormous, spiky demand**: 50,000 seats and millions of people arriving in the same minute. The design protects a small, strongly consistent **inventory service sharded per event** behind a **virtual waiting room** that admits users at a controlled rate. A seat is first **held with a TTL** (atomic conditional write, so two users can never hold the same seat), then **confirmed** after payment, or released automatically when the hold expires. Bot defence and fair admission order matter as much as throughput.
+</Callout>
+
+## Definition
+
+**Ticketmaster** (and similar platforms such as SeatGeek, AXS and BookMyShow) lets fans browse events, pick seats on a venue map (or ask for the best available), and buy tickets. Most of the year traffic is modest. When a stadium tour goes on sale, traffic can jump by orders of magnitude within seconds, nearly all of it chasing the same few events.
+
+The object model of seats, shows and bookings is designed in [LLD: BookMyShow](#/low-level-design/lld-bookmyshow); this page is the distributed system around it. Related designs: [Hotel Booking](#/hld-case-studies/hotel-booking) (inventory by count rather than specific seats), [E-commerce Checkout](#/hld-case-studies/ecommerce-checkout) and [Payment System](#/hld-case-studies/payment-system).
+
+## Step 1: Requirements
+
+### Functional
+
+- **Browse and search** events by artist, city, date.
+- **View seat map** with live availability per section and seat.
+- **Hold seats**: pick specific seats or "best available N"; held seats are reserved for a short time (for example 8 minutes).
+- **Checkout**: pay and receive tickets; on failure or timeout, seats return to the pool.
+- **Waiting room** for high-demand on-sales, with a visible place in line.
+- Ticket limits per customer (for example at most 4 per account per event), presales with codes.
+
+### Non-functional
+
+- **No double booking, ever**: one seat, one buyer. This needs **strong consistency** on inventory.
+- **Survive flash crowds**: millions of users arriving at on-sale time without the site falling over.
+- **Fairness**: arrival order respected roughly, bots and scalpers kept out.
+- **Availability** for browse; inventory correctness beats inventory availability (better to slow down than oversell).
+- Holds and payment must be **idempotent** so retries never charge twice or hold twice.
+
+### Out of scope
+
+- Resale marketplace, dynamic pricing algorithms, venue mapping tools, ticket transfer and barcode rotation details.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions for one major on-sale: 3M users arrive in the first 10 minutes for a 60,000-seat stadium; each active buyer makes about 20 requests (seat map polls, holds, checkout); normal daily traffic is 10M browse requests.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Arrival burst | 3M users in about 10 min | about 5K new users per second, with a spike at the opening second |
+| Naive request rate | 3M x 20 / 600 s | about 100K requests per second against one event |
+| Inventory rows | 60K seats x 200 B | about 12 MB: fits in memory on one machine |
+| Admission rate | Checkout and inventory can handle, say, 2K buyers per minute per event | the rest wait in line |
+| Demand to supply | 3M / 60K | 50 people per seat: most will not get tickets |
+| Normal traffic | 10M / 86,400 | about 120 requests per second |
+
+<KeyNumbers items={[
+  { value: '50:1', label: 'fans per seat in a hot on-sale' },
+  { value: '~100K/s', label: 'requests aimed at a single event if unprotected' },
+  { value: '~12 MB', label: 'whole seat inventory of a stadium' },
+  { value: '8-10 min', label: 'typical seat hold TTL' },
+  { value: '1000x', label: 'peak versus normal traffic' },
+]} />
+
+The insight: the **data is tiny but the contention is extreme**. The problem is not storage scale; it is protecting one hot event from the crowd and making the seat state transitions atomic.
+
+## Step 3: API design
+
+```http
+GET  /v1/events?q=taylor&city=london
+GET  /v1/events/{eventId}/seatmap                  # cached section-level availability
+GET  /v1/events/{eventId}/sections/{sectionId}     # seat-level availability
+
+POST /v1/waiting-room/{eventId}/join
+200  { "queueToken": "qt_...", "position": 184233, "estimatedWaitS": 1500 }
+GET  /v1/waiting-room/{eventId}/status             # poll or SSE
+200  { "state": "ADMITTED", "accessToken": "at_...signed...", "expiresIn": 900 }
+
+POST /v1/events/{eventId}/holds
+Authorization: Bearer at_...
+Idempotency-Key: 6c1f...
+{ "seats": ["SEC112-ROW14-S7", "SEC112-ROW14-S8"] }   # or { "bestAvailable": 2, "priceLevel": "P2" }
+201  { "holdId": "h_77", "expiresAt": "2026-12-31T10:08:00Z", "seats": [ ... ] }
+409  { "error": "SEAT_UNAVAILABLE", "unavailable": ["SEC112-ROW14-S8"] }
+
+POST /v1/holds/{holdId}/checkout
+Idempotency-Key: 9ab2...
+{ "paymentMethodId": "pm_..." }
+202  { "orderId": "o_31", "status": "PAYMENT_PENDING" }
+
+DELETE /v1/holds/{holdId}                          # user abandons, release immediately
+```
+
+- Inventory endpoints require an **access token** issued by the waiting room; without it, the gateway rejects the request at the edge.
+- Holds are **all-or-nothing** for the requested seats.
+- **Idempotency keys** on hold and checkout make retries safe. See [Idempotency](#/communication/idempotency).
+
+## Step 4: Data model
+
+```mermaid
+erDiagram
+  VENUE ||--o{ SEAT : "has"
+  EVENT }o--|| VENUE : "at"
+  EVENT ||--o{ EVENT_SEAT : "sells"
+  SEAT ||--o{ EVENT_SEAT : "instance"
+  HOLD ||--o{ EVENT_SEAT : "reserves"
+  ORDER ||--|| HOLD : "converts"
+  ORDER ||--o{ TICKET : "issues"
+  EVENT {
+    bigint event_id
+    bigint venue_id
+    timestamp onsale_at
+    int per_user_limit
+  }
+  SEAT {
+    string seat_id
+    string section
+    string row_label
+    int number
+  }
+  EVENT_SEAT {
+    bigint event_id
+    string seat_id
+    string status
+    string hold_id
+    timestamp hold_expires_at
+    int price_level
+    int version
+  }
+  HOLD {
+    string hold_id
+    bigint user_id
+    bigint event_id
+    timestamp expires_at
+    string status
+  }
+  ORDER {
+    string order_id
+    string hold_id
+    bigint amount
+    string payment_status
+  }
+  TICKET {
+    string ticket_id
+    string order_id
+    string seat_id
+    string barcode
+  }
+```
+
+- **`event_seat`** is the hot table: one row per seat per event with `status` in AVAILABLE, HELD, SOLD. Its partition key is **`event_id`**, so an event's whole inventory lives on one shard.
+- **Event catalogue** (names, images, descriptions) is separate, read-heavy and served from caches and CDN.
+- Orders and tickets live in a durable SQL store; payments go through a payment service.
+
+## Step 5: Seat lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Available
+  Available --> Held: atomic hold succeeds
+  Held --> Available: TTL expired
+  Held --> Available: user released
+  Held --> Sold: payment captured
+  Held --> Available: payment failed
+  Sold --> Available: order refunded and seat resold
+  Available --> Blocked: production or hold-back
+  Blocked --> Available: released to public
+```
+
+Every arrow is a **conditional update** that only succeeds from the expected current state. That is the whole double-booking defence.
+
+## Step 6: Preventing double booking
+
+Two people click the same seat in the same millisecond. Only one may win.
+
+### Option A: conditional update in a strongly consistent database
+
+```sql
+-- Hold: succeeds only if every seat is still available or its hold expired.
+UPDATE event_seat
+SET status = 'HELD', hold_id = :hold_id, hold_expires_at = now() + interval '8 minutes',
+    version = version + 1
+WHERE event_id = :event_id
+  AND seat_id = ANY(:seat_ids)
+  AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at < now()));
+-- Inside a transaction: if rows updated != number of seats, ROLLBACK and return 409.
+
+-- Confirm: only the current holder can convert a live hold to sold.
+UPDATE event_seat
+SET status = 'SOLD', version = version + 1
+WHERE event_id = :event_id AND hold_id = :hold_id AND status = 'HELD';
+```
+
+The `WHERE` clause is a compare-and-set. Under concurrency, the database's row locks make one transaction win; the other sees zero or fewer rows updated and rolls back. This is **optimistic concurrency** without an explicit read-then-write race. Note the second condition: an **expired hold counts as available** even before a sweeper cleans it, so expiry does not depend on a background job being on time.
+
+### Option B: in-memory atomic holds (Redis) backed by a database
+
+```bash
+# Hold one seat for 480 s only if nobody holds it (NX = only if not exists)
+SET hold:evt42:SEC112-ROW14-S7 h_77 NX EX 480
+```
+
+Multi-seat holds need all-or-nothing behaviour, so use a **Lua script** that checks every seat and sets them together atomically on one Redis shard (hash tags keep one event's keys on the same shard):
+
+```typescript
+const HOLD_SCRIPT = `
+for i, key in ipairs(KEYS) do
+  if redis.call('EXISTS', key) == 1 then return 0 end
+  if redis.call('SISMEMBER', 'sold:{' .. ARGV[3] .. '}', key) == 1 then return 0 end
+end
+for i, key in ipairs(KEYS) do
+  redis.call('SET', key, ARGV[1], 'EX', ARGV[2])
+end
+return 1`;
+
+async function holdSeats(eventId: string, seatIds: string[], holdId: string): Promise<boolean> {
+  const keys = seatIds.map((s) => `hold:{${eventId}}:${s}`);
+  const ok = await redis.eval(HOLD_SCRIPT, keys.length, ...keys, holdId, 480, eventId);
+  return ok === 1;
+}
+```
+
+Redis gives very high throughput and TTL for free, but the **final sale must be recorded durably** in the database with its own conditional update, since Redis failover can lose recent writes. A common pattern: Redis absorbs the hold storm, the database is the source of truth for SOLD.
+
+<Compare items={[
+  { title: 'DB conditional update', tagline: 'Postgres, MySQL, Spanner, DynamoDB conditional writes', points: ['One source of truth, durable on commit', 'Strong guarantees with simple SQL', 'Row contention on hot sections limits throughput', 'Throughput is fine once a waiting room caps admission'] },
+  { title: 'Redis holds + DB sale', tagline: 'SET NX EX or Lua for atomic multi-seat holds', points: ['Very high hold throughput, native TTL', 'Two systems to keep consistent', 'Failover can lose holds, so sale must be re-checked in DB', 'Good when the seat map is extremely hot'] },
+  { title: 'Single-writer actor per event', tagline: 'One process owns an event inventory in memory', points: ['No locks: requests are serialised through a queue', 'Extremely fast, natural fairness ordering', 'Needs durable log and failover (Raft, Kafka) for the state', 'Hot event limited to one core, which is usually enough'] },
+]} />
+
+**Pessimistic locking** (`SELECT ... FOR UPDATE`, then update) also works, but holds locks across a round trip and deadlocks become likely when users grab overlapping seat sets in different orders; sort seat IDs before locking if you use it.
+
+## Step 7: Seat holds with TTL
+
+- A hold has an **expiry time stored with the seat** (or a Redis TTL). The client shows a countdown.
+- **Lazy expiry**: queries treat `HELD AND hold_expires_at < now()` as available, so a correct answer never waits on a cleanup job.
+- **Active release**: a sweeper (or delayed message queue, or Redis keyspace expiry events) flips expired holds back to AVAILABLE and pushes a seat-map update, so other users see the seat return.
+- **Payment in flight at expiry**: when checkout starts, **extend** the hold (move to a PAYMENT_PENDING state with a longer TTL) so a slow card authorisation does not lose the seat mid-payment. If payment fails, release.
+- **Clock source**: compare expiries using the database or Redis server clock, not application server clocks.
+- Users may only hold up to the **per-user limit**; enforce with a per-user-per-event counter updated in the same transaction as the hold.
+
+## Step 8: Virtual waiting room
+
+The waiting room is the primary scaling mechanism. Instead of letting 3M people hammer inventory, admit them at the rate the backend can handle.
+
+1. Before on-sale, users land on a **static waiting page served from the CDN** (cheap, cacheable).
+2. At on-sale time, everyone present is placed in line in **random order** (a lottery among early arrivals, so refreshing at 09:59:59 is no advantage); later arrivals join at the back in arrival order.
+3. Each user gets a **signed queue token** containing event ID, position and an issue time.
+4. An **admission controller** releases N users per second, where N is tuned from live backend health (hold latency, error rate, checkout capacity).
+5. Admitted users receive a short-lived **access token** (signed, single user, single event) required by inventory APIs. The gateway or edge validates it cheaply without calling a database.
+6. Position updates are delivered by polling a cached endpoint or server-sent events, so the queue itself does not become the bottleneck.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as Fan
+  participant E as CDN edge
+  participant W as Waiting room
+  participant A as Admission controller
+  participant G as Gateway
+  participant I as Inventory shard
+  U->>E: open on-sale page
+  E-->>U: static waiting page
+  U->>W: join queue
+  W-->>U: signed queue token, position 184233
+  loop every few seconds
+    U->>W: status
+    W-->>U: position and estimate
+  end
+  A->>W: admit next 2000
+  W-->>U: ADMITTED with access token
+  U->>G: POST holds with access token
+  G->>G: verify token signature locally
+  G->>I: hold seats
+  I-->>G: hold h_77 until 10:08
+  G-->>U: 201 hold created
+```
+
+Queue state is a sorted set per event (`ZADD queue:evt42 position userId`) or a counter pair "issued position" and "admitted up to position". Admission then only increments one number, and a user is admitted if their position is at most that number.
+
+## Step 9: Inventory sharding per event
+
+- **Shard by `event_id`**. Every hold and sale touches one event, so transactions never cross shards. See [Database Sharding](#/data-storage/database-sharding).
+- A hot on-sale makes that one shard a **hotspot**, which is acceptable because the inventory is small and the waiting room caps load. Place known hot events on **dedicated, oversized shards** ahead of time.
+- Within an event, **section-level partitioning** can spread contention: different sections can be different rows or even different actors, with best-available search fanning out across sections.
+- **Seat map reads** are separated from writes: an aggregated **availability snapshot** (counts per section and per price level, plus a bitmap of seats) is published every second or two to a cache and CDN. Users see near-real-time availability; the hold call is the authority. See [Hotspot Keys](#/data-storage/hotspot-keys).
+- **Best available**: a server-side allocator picks seats (adjacent, best price level) and attempts an atomic hold; on conflict it retries with the next candidates. Doing allocation server-side reduces the "everyone clicks the same front-row seat" collision rate.
+
+## Step 10: Bots, scalpers and fairness
+
+- **Identity friction**: verified accounts, phone verification, presale registration in advance ("verified fan" style programmes), and limits per account, card and address.
+- **Edge defence**: WAF, IP reputation, device fingerprinting, behavioural signals, and challenge pages (CAPTCHA or proof-of-work) at queue entry rather than at checkout. See [DDoS and WAF](#/security/ddos-waf).
+- **Rate limiting** per user, device and IP on hold and status endpoints. See [Rate Limiting](#/traffic-edge/rate-limiting).
+- **Signed, non-transferable tokens** bound to the session prevent one bot from passing an access token to many workers.
+- **Randomised initial order** removes the advantage of millisecond-precise refresh scripts.
+- **Post-sale controls**: cancel orders that violate limits, non-transferable or delayed-delivery mobile tickets with rotating barcodes, which make bulk resale harder.
+
+## Step 11: Payments
+
+- Checkout creates an **order in PAYMENT_PENDING** linked to the hold, with an idempotency key, then authorises the card through the [payment system](#/hld-case-studies/payment-system).
+- On authorisation success, the **confirm** conditional update moves seats HELD to SOLD for that hold ID. If it updates fewer rows than expected (hold expired and seats were re-sold, a rare race), **void or refund** the authorisation automatically.
+- Payment provider webhooks and timeouts are handled by a state machine; unknown outcomes are reconciled by querying the provider.
+- Issue tickets asynchronously after SOLD via an outbox event; email and app delivery happen later. See [Distributed Transactions](#/architecture-ops/distributed-transactions).
+
+## Step 12: High-level architecture
+
+```mermaid
+flowchart LR
+  U([Fans]) --> CDN["CDN and WAF"]
+  CDN --> BOT["Bot detection"]
+  BOT --> GW["API gateway · token check"]
+  subgraph Queue["Waiting room"]
+    WR["Queue service"]
+    AC["Admission controller"]
+    QS[("Queue state · Redis")]
+  end
+  subgraph Inventory["Inventory · sharded by event"]
+    INV["Inventory service"]
+    HC[("Hold cache · Redis")]
+    IDB[("Seat DB · per event shard")]
+    SNAP["Availability snapshotter"]
+  end
+  subgraph Commerce["Checkout"]
+    CO["Checkout service"]
+    PAY["Payment service"]
+    ODB[("Orders DB")]
+    K[["Outbox to Kafka"]]
+    TK["Ticket issuer"]
+  end
+  CDN --> WR
+  WR --> QS
+  AC --> QS
+  AC -. "health metrics" .-> INV
+  GW --> INV
+  INV --> HC
+  INV --> IDB
+  IDB --> SNAP --> CDN
+  GW --> CO --> PAY
+  CO --> INV
+  CO --> ODB --> K --> TK
+  CAT["Event catalogue"] --> CDN
+```
+
+## Step 13: Key flow walkthrough
+
+<Walkthrough
+  title="Admitted fan holds two seats and pays"
+  height={400}
+  nodes={[
+    { id: 'fan', label: 'Fan browser', sub: 'admitted from queue', x: 9, y: 50, kind: 'client' },
+    { id: 'gw', label: 'Gateway', sub: 'verifies access token', x: 30, y: 20, kind: 'lb' },
+    { id: 'inv', label: 'Inventory service', sub: 'event 42 shard', x: 55, y: 20, kind: 'service' },
+    { id: 'db', label: 'Seat DB', sub: 'event_seat rows', x: 84, y: 20, kind: 'db' },
+    { id: 'co', label: 'Checkout service', sub: 'order state machine', x: 30, y: 82, kind: 'service' },
+    { id: 'pay', label: 'Payment provider', sub: 'card auth', x: 58, y: 82, kind: 'external' },
+    { id: 'kafka', label: 'Kafka', sub: 'order.confirmed', x: 84, y: 82, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'fan', to: 'gw', label: 'POST /holds S7, S8', detail: 'The fan picks two seats on the cached seat map. The request carries the signed access token from the waiting room and an idempotency key.' },
+    { from: 'gw', to: 'inv', label: 'token valid, forward', detail: 'The gateway verifies the token signature, event and expiry locally with no database call. Requests without a valid token never reach inventory.' },
+    { from: 'inv', to: 'db', label: 'UPDATE ... WHERE AVAILABLE', detail: 'One transaction attempts to flip both seats to HELD with an 8 minute expiry, and checks the per-user limit.' },
+    { from: 'db', to: 'inv', label: '2 rows updated', tone: 'ok', detail: 'Both seats were free, so the hold succeeds. A competing fan who clicked S8 a millisecond later updates zero rows and gets a 409 with alternatives.' },
+    { from: 'inv', to: 'fan', label: '201 hold h_77, 8:00 left', tone: 'ok', detail: 'The browser shows a countdown. The availability snapshot shows the seats as taken within a second or two.' },
+    { from: 'fan', to: 'co', label: 'POST /checkout', detail: 'The order is created in PAYMENT_PENDING and the hold is extended so a slow card check cannot expire it.' },
+    { from: 'co', to: 'pay', label: 'authorise card', detail: 'The provider call uses the order idempotency key, so a retry after a timeout cannot charge twice.' },
+    { from: 'co', to: 'inv', label: 'confirm h_77: HELD to SOLD', tone: 'ok', detail: 'A conditional update keyed on hold ID converts seats to SOLD. If it failed, the authorisation would be voided.' },
+    { from: 'co', to: 'kafka', label: 'order.confirmed (outbox)', detail: 'The order row and outbox event commit together. Ticket issuing, email and analytics consume it asynchronously.' },
+  ]}
+/>
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Crowd bypasses waiting room | Inventory shard overload | Access tokens enforced at gateway and edge, reject without token |
+| Inventory shard primary fails | Holds and sales pause | Synchronous replica failover, waiting room pauses admission automatically |
+| Redis hold cache loses data | Duplicate holds possible | DB conditional update on sale is the final authority |
+| Payment provider slow | Holds expire during payment | Extend hold on checkout start, timeouts, reconcile |
+| Sweeper falls behind | Seats look held longer | Lazy expiry in queries, so correctness unaffected |
+| Seat map snapshot stale | Users click taken seats | Hold call is authoritative, 409 with nearby alternatives |
+| Bot surge at queue entry | Real fans pushed back | Challenges, rate limits, verified-fan presales, randomised order |
+
+## Trade-offs
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Consistency | Strong for inventory, eventual for seat map | Eventual inventory risks overselling |
+| Load control | Waiting room with admission rate | Autoscaling alone cannot scale one hot event shard |
+| Concurrency | Conditional updates (CAS) | Pessimistic locks hold locks longer and risk deadlocks |
+| Hold expiry | Stored TTL plus lazy check plus sweeper | Sweeper-only makes correctness depend on a job |
+| Queue order | Random among early arrivals, then FIFO | Pure FIFO rewards bots with fast refresh |
+| Sharding | By event | By user splits one event's inventory across shards |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Double booking is impossible by construction: every transition is a conditional write',
+    'Waiting room turns an unbounded spike into a steady, tunable rate',
+    'Inventory is small, so one event fits on one strongly consistent shard',
+    'Seat map reads are cached snapshots, keeping reads off the hot shard',
+    'Holds expire safely even if background jobs are slow',
+  ]}
+  cons={[
+    'Users wait in line, and most will not get tickets in a 50:1 sale',
+    'Several stores (Redis, DB, queue state) must stay coherent',
+    'Bot defence is an arms race needing constant tuning',
+    'Hold TTLs lock seats that some users never buy',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Ticketmaster** runs a "Verified Fan" presale programme and uses a virtual queue for high-demand on-sales; very large on-sales have publicly exceeded expected demand and caused delays.
+- **Queue-it** and **Cloudflare Waiting Room** are commercial virtual waiting rooms used by ticketing, retail drops and government sites.
+- **BookMyShow** and cinema chains use short seat holds with countdown timers during checkout.
+- Sneaker and console **limited drops** use the same pattern: lottery or queue plus atomic inventory decrement.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Edge waiting rooms** run entirely in the CDN (for example Cloudflare Waiting Room), so the origin never sees the queued crowd.
+- **Registration and lottery presales** spread demand before the on-sale and allocate access codes instead of pure first-come-first-served.
+- **Dynamic pricing** for high-demand events is increasingly common and controversial, changing the incentive for scalpers.
+- **Rotating barcode mobile tickets** and identity-linked tickets reduce counterfeits and bulk resale.
+- **Bot detection with behavioural ML** and privacy-preserving attestation tokens complement or replace CAPTCHAs.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **popular bakery on launch day**. A doorman (waiting room) lets people in a few at a time so the shop does not get crushed. Inside, each pastry has a single name tag holder: putting your tag on it is instant and only works if the holder is empty (conditional hold). You have a few minutes to pay before your tag is removed and the pastry goes back on the shelf (TTL). The board outside showing what is left (seat map snapshot) can be a moment behind, but the name tag holder never lies.
+</Callout>
+
+## Interview questions
+
+<QA q="How do you guarantee no seat is ever sold twice?">
+Make every state transition a **conditional write** on a strongly consistent store: hold only if the seat is AVAILABLE (or its hold has expired), confirm only if the seat is HELD by this hold ID. In SQL, an `UPDATE ... WHERE status = 'AVAILABLE'` inside a transaction, checking the affected row count. Concurrent attempts serialise on the row; exactly one wins. Multi-seat holds are all-or-nothing in one transaction. If a faster in-memory layer such as Redis handles holds, the final SOLD transition still uses the database's conditional update, and a payment that cannot be confirmed is voided.
+</QA>
+
+<QA q="Why use a waiting room instead of just autoscaling?">
+The bottleneck is one event's inventory, which lives on one shard and must stay strongly consistent; adding stateless servers does not make that shard faster. Without control, millions of requests cause timeouts, retries and a collapse that helps nobody. A waiting room serves a cheap static page from the CDN, gives each user a signed position, and admits users at a rate the inventory and payment systems can sustain, tuned from live health metrics. It also creates a natural place for bot challenges and fair ordering.
+</QA>
+
+<QA q="How do seat holds expire reliably?">
+Store the expiry with the hold and treat expired holds as available in every query (lazy expiry), so correctness never depends on a background job running on time. A sweeper or delayed queue then actively flips expired holds back to AVAILABLE and updates the seat map so other users see them. Extend the hold when checkout starts so payment does not race the timer. Use the database or Redis clock for comparisons. In Redis, `SET key value NX EX ttl` gives atomic hold plus automatic expiry.
+</QA>
+
+<QA q="How would you shard the inventory?">
+By event ID. Every hold and sale touches a single event, so transactions stay on one shard and the whole venue fits in memory. Hot events become hotspots, which is accepted and managed: put them on dedicated, oversized shards in advance, cap load with the waiting room, serve seat-map reads from cached snapshots and optionally partition by section within the event. Sharding by user would spread one event across shards and make atomic multi-seat holds cross-shard.
+</QA>
+
+<QA q="How do you show live seat availability to hundreds of thousands of viewers?">
+Do not query the inventory shard per viewer. An availability snapshotter publishes a compact view every second or two: counts per section and price level and a bitmap of seat states. It is cached in Redis and at the CDN, and clients poll it or receive pushes. The view can be slightly stale; the hold call is authoritative and returns 409 with alternatives if a seat was just taken. Server-side best-available allocation further reduces collisions.
+</QA>
+
+<QA q="How do you make the waiting room fair and resistant to bots?">
+Randomise the order of everyone who arrived before on-sale time so refresh timing does not matter, then add later arrivals in FIFO. Require a signed queue token bound to the session and device, and a short-lived access token for inventory calls, validated at the edge. Put challenges, device fingerprinting, IP reputation and rate limits at queue entry. Enforce per-account, per-card and per-address limits, use registration-based presales for the biggest events, and cancel orders that violate rules after the fact.
+</QA>
+
+<QA q="What happens if the payment succeeds but the hold already expired?">
+This should be rare because the hold is extended when checkout starts, but it must be handled. The confirm step is a conditional update requiring the seat to be HELD by this hold ID. If it fails because the seat was released and resold, the checkout state machine automatically voids the authorisation or refunds the capture, and tells the user. Prefer authorise then confirm then capture, so failures void an authorisation instead of refunding money.
+</QA>
+
+<QA q="How would you implement best available seat selection?">
+Do it server-side. For the requested quantity and price level, the allocator scans the section availability (an in-memory bitmap per row) for runs of adjacent free seats, ranks candidates by section quality and centrality, then attempts an atomic hold on the best candidate. On conflict it tries the next candidate. Because the allocator spreads users across equally good options and does not depend on stale client maps, collisions drop sharply compared with everyone clicking the same seat.
+</QA>
+
+<QA q="How do you prevent one user from holding all the good seats?">
+Enforce a per-user per-event limit in the same transaction as the hold (a counter row or count of the user's active holds and purchases), limit the number of concurrent holds per access token, rate-limit hold attempts, and keep hold TTLs short. Repeated abandon-and-rehold patterns are a bot signal. Identity verification and card or address limits stop one person from using many accounts.
+</QA>
+
+<Callout type="key">
+Ticketmaster = **small, strongly consistent inventory per event, protected by a waiting room**. In interviews, point out that data is tiny but contention is extreme, use conditional writes for hold and sell, give holds a TTL with lazy expiry, shard by event, serve seat maps from snapshots, and treat bots and fairness as first-class requirements.
+</Callout>

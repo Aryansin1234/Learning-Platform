@@ -1,0 +1,322 @@
+export const meta = {
+  title: 'Clocks, Lamport & Vector Clocks',
+  summary: 'Why machine clocks cannot order events in a distributed system, and the logical, hybrid and bounded clocks that can.',
+  level: 'Advanced',
+  tags: ['clock skew', 'NTP', 'PTP', 'Lamport timestamps', 'vector clocks', 'HLC', 'TrueTime', 'last-write-wins', 'CockroachDB', 'Spanner'],
+  order: 10,
+};
+
+<Callout type="tldr">
+Wall clocks on different machines drift apart and can even jump backwards, so comparing timestamps from two servers does not tell you which event came first. **Lamport timestamps** give a cheap order consistent with cause and effect. **Vector clocks** go further and detect when two events are **concurrent**. **Hybrid logical clocks** (CockroachDB) mix physical time with a logical counter, and **TrueTime** (Spanner) exposes the clock error as an interval and waits it out.
+</Callout>
+
+## Definition
+
+In a distributed system there is no shared clock. Each machine has its own quartz oscillator and its own idea of "now". Ordering then means one of three things:
+
+- **Physical time**: what the machine clock says (time of day, synchronised by NTP or PTP).
+- **Logical time**: counters that capture the **happened-before** relation (Lamport, 1978) without caring about real seconds.
+- **Hybrid or bounded time**: physical time plus extra information (a logical counter, or an explicit error bound) so it can be both close to real time and safe for ordering.
+
+**Happened-before** (written `a → b`) holds when a and b are on the same process and a came first, or a is the sending of a message and b is its receipt, or there is a chain of these. If neither `a → b` nor `b → a`, the events are **concurrent**.
+
+## Why wall clocks lie
+
+- **Drift**: quartz clocks typically drift by tens of parts per million, which is a few seconds per day if left unsynchronised.
+- **Skew between machines**: NTP over the public internet usually keeps clocks within a few to tens of milliseconds; inside a data centre often within a millisecond. Under load or misconfiguration it can be far worse.
+- **Jumps**: when NTP corrects a large offset it can **step** the clock, including backwards. A VM resumed after migration can be seconds off.
+- **Leap seconds**: a 61-second minute broke software in 2012 (Linux kernel livelocks hit several large sites) and in 2017 (a DNS provider outage caused by time appearing to go backwards). Large providers now **smear** the leap second over many hours instead.
+- **Monotonic vs wall clock**: `CLOCK_MONOTONIC` (or `performance.now()`, `System.nanoTime()`) never goes backwards and is right for measuring durations, but its value means nothing on another machine.
+
+```mermaid
+%% NTP hierarchy: accuracy degrades with each stratum and with network delay
+flowchart TB
+  GPS["Stratum 0: GPS / atomic clock"] --> S1["Stratum 1: time server"]
+  S1 --> S2a["Stratum 2: data centre NTP"]
+  S1 --> S2b["Stratum 2: cloud time service"]
+  S2a --> H1["App server, offset about 1 ms"]
+  S2a --> H2["App server, offset about 3 ms"]
+  S2b --> H3["DB node, offset in microseconds with PTP"]
+```
+
+<KeyNumbers items={[
+  { value: 'about 10 to 100 ppm', label: 'typical quartz drift, seconds per day if unsynced' },
+  { value: 'about 1 ms', label: 'typical NTP skew inside one data centre' },
+  { value: '10s of ms', label: 'NTP skew over the public internet' },
+  { value: '500 ms', label: 'CockroachDB default maximum clock offset' },
+]} />
+
+## Types of clocks
+
+| Clock | What it gives | Detects concurrency? | Size | Used by |
+| --- | --- | --- | --- | --- |
+| Wall clock (NTP) | Approximate real time | No | 8 bytes | Logs, TTLs, Cassandra write timestamps |
+| Lamport timestamp | Total order consistent with causality | No | 1 integer | Ordering in some consensus and mutual-exclusion algorithms |
+| Vector clock | Exact happened-before | Yes | 1 counter per node | Riak, Dynamo-style conflict detection |
+| Version vector / dotted version vector | Per-object causality between replicas | Yes | 1 counter per replica | Riak, CRDT libraries |
+| Hybrid logical clock (HLC) | Causal order close to real time | No | physical time + counter | CockroachDB, YugabyteDB, MongoDB cluster time |
+| TrueTime | Interval `[earliest, latest]` around real time | Not needed: orders by real time | 2 timestamps | Google Spanner |
+
+## Lamport timestamps
+
+### Algorithm
+
+Every process keeps an integer counter `C`, starting at 0.
+
+1. Before any local event, `C = C + 1`.
+2. When sending a message, increment `C` and attach it to the message.
+3. On receiving a message with timestamp `t`, set `C = max(C, t) + 1`.
+
+Guarantee: if `a → b` then `L(a) < L(b)`. The converse is **not** true: a smaller timestamp does not prove an event happened earlier, it may just be concurrent. Break ties with the process id to get a **total order** `(C, pid)`.
+
+<Walkthrough
+  title="Lamport clocks across three processes"
+  height={320}
+  nodes={[
+    { id: 'p1', label: 'Process P1', sub: 'order service', x: 14, y: 50, kind: 'service' },
+    { id: 'p2', label: 'Process P2', sub: 'payment service', x: 50, y: 18, kind: 'service' },
+    { id: 'p3', label: 'Process P3', sub: 'shipping service', x: 86, y: 50, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'p1', to: 'p1', label: 'event a: C 0 to 1', detail: 'P1 records a local event (order created). It increments its counter before the event, so a has timestamp 1.' },
+    { from: 'p1', to: 'p2', label: 'send m1, C=2, ts=2', detail: 'P1 increments to 2 and sends m1 (charge card) carrying timestamp 2.' },
+    { from: 'p3', to: 'p3', label: 'event x: C 0 to 1', detail: 'Meanwhile P3 does unrelated local work. Its counter goes to 1. Nothing links x to a.' },
+    { from: 'p2', to: 'p2', label: 'recv m1: max(0, 2)+1 = 3', tone: 'ok', detail: 'P2 had counter 0. On receipt it takes the max of its own value and the message timestamp, plus one. Now C = 3, so the receipt is ordered after the send.' },
+    { from: 'p2', to: 'p3', label: 'send m2, C=4, ts=4', detail: 'Payment succeeded. P2 increments to 4 and tells P3 to ship, attaching timestamp 4.' },
+    { from: 'p3', to: 'p3', label: 'recv m2: max(1, 4)+1 = 5', tone: 'ok', detail: 'P3 jumps from 1 to 5. Its clock now reflects that it has heard, indirectly, about everything up to P1 event a.' },
+    { from: 'p3', to: 'p1', label: 'send m3, C=6, ts=6', detail: 'P3 confirms shipment to P1 with timestamp 6.' },
+    { from: 'p1', to: 'p1', label: 'recv m3: max(2, 6)+1 = 7', tone: 'ok', detail: 'P1 jumps from 2 to 7. The whole causal chain a, m1, m2, m3 has strictly increasing timestamps.' },
+    { from: 'p1', to: 'p1', label: 'a=1 vs x=1: concurrent?', tone: 'warn', detail: 'Events a on P1 and x on P3 both have timestamp 1. Lamport clocks cannot tell whether they are concurrent; ties are broken by process id, giving an arbitrary but consistent order.' },
+  ]}
+/>
+
+```mermaid
+%% The same run as a timeline. Numbers are Lamport timestamps.
+sequenceDiagram
+  participant P1
+  participant P2
+  participant P3
+  Note over P1: a, C=1
+  Note over P3: x, C=1
+  P1->>P2: m1 ts=2
+  Note over P2: recv, C=3
+  P2->>P3: m2 ts=4
+  Note over P3: recv, C=5
+  P3->>P1: m3 ts=6
+  Note over P1: recv, C=7
+```
+
+## Vector clocks
+
+A vector clock keeps **one counter per process**. Process `i` increments only its own entry; on receive it takes the element-wise maximum, then increments its own entry.
+
+Comparing two vectors `V` and `W`:
+
+- `V ≤ W` if every entry of V is less than or equal to the matching entry of W. Then V happened before (or equals) W.
+- If neither `V ≤ W` nor `W ≤ V`, the events are **concurrent**: a real conflict that the application must resolve.
+
+```js
+// Vector clock as a plain object: { nodeId: counter }
+function tick(clock, nodeId) {
+  return { ...clock, [nodeId]: (clock[nodeId] || 0) + 1 };
+}
+
+function merge(local, remote, nodeId) {
+  const merged = { ...local };
+  for (const [node, count] of Object.entries(remote)) {
+    merged[node] = Math.max(merged[node] || 0, count);
+  }
+  // receiving is itself an event on this node
+  return tick(merged, nodeId);
+}
+
+function compare(a, b) {
+  let aBigger = false;
+  let bBigger = false;
+  const nodes = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const node of nodes) {
+    const x = a[node] || 0;
+    const y = b[node] || 0;
+    if (x > y) aBigger = true;
+    if (y > x) bBigger = true;
+  }
+  if (aBigger && bBigger) return 'concurrent';
+  if (aBigger) return 'after';
+  if (bBigger) return 'before';
+  return 'equal';
+}
+
+// Two replicas edit the same cart without seeing each other
+let a = tick({}, 'A');          // { A: 1 }
+let b = merge({}, a, 'B');      // { A: 1, B: 1 }  B saw A's write
+a = tick(a, 'A');               // { A: 2 }        A writes again
+b = tick(b, 'B');               // { A: 1, B: 2 }  B writes again
+
+compare(a, b);                  // 'concurrent' -> keep both siblings, resolve later
+```
+
+```mermaid
+%% Vector clocks detect the conflict that Lamport clocks would hide
+sequenceDiagram
+  participant A as Replica A
+  participant B as Replica B
+  participant C as Client
+  Note over A: put cart=[milk], A:1
+  A->>B: replicate, A:1
+  Note over B: A:1 B:1
+  Note over A: put cart=[milk, eggs], A:2
+  Note over B: put cart=[milk, bread], A:1 B:2
+  C->>A: get cart
+  C->>B: get cart
+  Note over C: A:2 vs A:1 B:2, neither dominates, concurrent
+  Note over C: return both siblings, app merges to milk, eggs, bread
+```
+
+Costs and fixes:
+
+- Vectors grow with the number of writers. Riak moved from per-client to per-replica (vnode) clocks and later to **dotted version vectors** to keep them small and avoid false conflicts.
+- Pruning old entries can cause false "concurrent" results, never false "ordered" ones, so it is safe but noisy.
+
+## Hybrid logical clocks (HLC)
+
+An HLC timestamp is `(l, c)`: `l` is the largest physical time seen so far, `c` is a counter that breaks ties when physical time has not advanced.
+
+- On a local or send event: `l' = max(l, now)`; if `l'` equals the old `l`, increment `c`, otherwise reset `c` to 0.
+- On receive of `(lm, cm)`: `l' = max(l, lm, now)`, and set `c` based on which of the three won.
+
+Properties: respects happened-before like Lamport, stays within the clock skew bound of real time, fits in 64 bits, and never goes backwards even if NTP steps the wall clock.
+
+**CockroachDB** stamps every transaction with an HLC timestamp. Because clocks may be off by up to `max-offset` (500 ms by default), a read at time `t` that finds a value written in `(t, t + max-offset]` cannot be sure it is in the past, so the transaction **restarts at a higher timestamp** (an uncertainty restart). A node whose clock drifts too far from its peers shuts itself down rather than risk serving inconsistent data.
+
+## TrueTime and commit wait (Spanner)
+
+Google's TrueTime API returns an **interval**, `TT.now() = [earliest, latest]`, guaranteed to contain the true time. GPS receivers and atomic clocks in each data centre keep the uncertainty `ε` small (the 2012 Spanner paper reported it was usually under 7 ms).
+
+To commit a read-write transaction:
+
+1. The Paxos leader picks commit timestamp `s = TT.now().latest`.
+2. It replicates the commit through Paxos.
+3. **Commit wait**: it does not release locks or acknowledge until `TT.now().earliest > s`, so `s` is definitely in the past everywhere.
+
+Result: if transaction T2 starts after T1 finished in real time, T2 gets a larger timestamp. That is **external consistency** without any cross-shard message to agree on time. The price is roughly `2ε` of extra latency per write, which is why tight clock bounds matter.
+
+```mermaid
+%% Spanner commit wait: wait out the clock uncertainty before acknowledging
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant L as Paxos leader
+  participant F as Followers
+  C->>L: commit transaction
+  Note over L: s = TT.now().latest
+  L->>F: Paxos accept with timestamp s
+  F-->>L: majority accepted
+  Note over L: commit wait until TT.now().earliest is greater than s
+  L-->>C: committed at s
+  Note over C: any later transaction gets timestamp greater than s
+```
+
+## Last-write-wins pitfalls
+
+Last-write-wins (LWW) keeps the value with the highest timestamp. Cassandra and DynamoDB global tables (in the default multi-Region mode) resolve conflicts this way.
+
+- **Lost updates on skew**: if node A's clock is 2 seconds ahead, its older write beats a genuinely newer write from node B. The newer write is silently discarded and no error is raised.
+- **Concurrent writes look ordered**: two users editing at the same moment; one edit vanishes. LWW cannot tell concurrent from sequential.
+- **Deletes resurrect or vanish**: a tombstone with a skewed timestamp can delete a newer insert or be overridden by an older one.
+- **Mitigations**: use LWW only for data where losing a concurrent update is fine (presence, last-seen); use conditional writes or Paxos LWT for read-modify-write; use version vectors or CRDTs when merges matter; monitor clock offset and alert on it.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Logical clocks need no clock synchronisation at all',
+    'Vector clocks detect real conflicts instead of silently dropping data',
+    'HLCs give causal order and near-real timestamps in 64 bits',
+    'TrueTime-style bounds enable strict serializability without extra coordination messages',
+  ]}
+  cons={[
+    'Lamport clocks cannot detect concurrency',
+    'Vector clocks grow with the number of nodes or writers',
+    'HLC systems still depend on a maximum offset assumption and must restart uncertain reads',
+    'TrueTime needs specialised time infrastructure and adds commit wait latency',
+  ]}
+/>
+
+## Best practices
+
+- **Never use wall clock time to order events across machines** unless the system bounds the error explicitly.
+- Use **monotonic clocks for timeouts and durations**, wall clocks only for display and coarse TTLs.
+- Run **chrony** (or the cloud provider's time service) everywhere, and **alert on clock offset**.
+- Prefer **version vectors or CRDTs** over LWW for user data that can be edited concurrently.
+- For leases and locks, do not rely on synchronised clocks alone; add **fencing tokens** (see Quorums & Split Brain).
+
+## Real-world examples
+
+<Callout type="example">
+- **Google Spanner**: TrueTime and commit wait for globally consistent transactions.
+- **CockroachDB and YugabyteDB**: hybrid logical clocks with a configured maximum clock offset.
+- **MongoDB**: a hybrid logical cluster time, gossiped between nodes and drivers, powers causally consistent sessions.
+- **Riak**: dotted version vectors and sibling values for conflicting writes.
+- **Cassandra**: per-cell write timestamps with last-write-wins, which is why clock sync matters so much there.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Microsecond cloud clocks.** AWS announced microsecond-accurate time through Amazon Time Sync Service on supported EC2 instances in late 2023, and the open-source **ClockBound** daemon exposes the current error bound, a TrueTime-like interval. Amazon Aurora DSQL (generally available in 2025) builds on this kind of bounded clock.
+- **PTP replacing NTP in large fleets.** Meta has publicly described moving its data centres to Precision Time Protocol for much tighter synchronisation.
+- **Leap seconds are going away.** In 2022 the General Conference on Weights and Measures voted to stop inserting leap seconds by 2035, removing a classic source of clock bugs.
+- **HLCs are the default in new distributed SQL engines**, combined with tighter offset bounds as better clocks become available.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Lamport timestamp', tagline: 'One integer', points: ['If a happened before b, L(a) is smaller', 'Smaller does not imply happened before', 'Cheap total order with pid tie-break'] },
+  { title: 'Vector clock', tagline: 'One counter per node', points: ['Exact happened-before test', 'Detects concurrent writes', 'Metadata grows with writers'] },
+  { title: 'HLC / TrueTime', tagline: 'Physical time with safety', points: ['Close to real time', 'HLC: causal, bounded by max offset', 'TrueTime: interval plus commit wait'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Each office has its own wall clock, and none quite agree, so "who emailed first" by clock time is unreliable. Lamport clocks are like numbering every letter one higher than the highest number you have received. Vector clocks are like each letter carrying a list of how many letters you have read from every office, so you can tell when two people wrote without seeing each other. TrueTime is saying "it is between 10:00:01 and 10:00:03" and waiting until 10:00:03 has surely passed before announcing your decision.
+</Callout>
+
+## Interview questions
+
+<QA q="Why can you not use server timestamps to decide which of two writes happened first?">
+Clocks on different machines are only loosely synchronised. NTP skew is milliseconds at best and can be seconds after a VM pause, a misconfigured server or a clock step. A write on a server whose clock runs ahead will look newer than a write that really came later. With last-write-wins that newer write is silently lost. Use logical clocks, version vectors, conditional writes or a single ordering authority (a leader, a sequencer) instead.
+</QA>
+
+<QA q="Explain the Lamport clock algorithm and its limitation.">
+Each process keeps a counter. Increment it before every local event and send; attach it to messages; on receive set it to `max(local, received) + 1`. This guarantees that if a happened before b, a has a smaller timestamp, and with a process-id tie-break you get a total order.
+
+The limitation: the converse does not hold. A smaller timestamp does not prove causality, so Lamport clocks cannot detect concurrent events. For that you need vector clocks.
+</QA>
+
+<QA q="How do vector clocks detect a conflict?">
+Each node keeps a counter per node. Compare two vectors entry by entry. If one is less than or equal to the other in every entry, it happened before. If each vector is larger in at least one entry, neither saw the other: the writes are **concurrent**, a true conflict. Dynamo-style stores then keep both versions (siblings) and let the application or a CRDT merge them.
+</QA>
+
+<QA q="What is a hybrid logical clock and why does CockroachDB use one?">
+An HLC is a pair: the highest physical time seen so far plus a logical counter. It never goes backwards, respects causality like a Lamport clock, and stays close to wall-clock time, so timestamps are meaningful for MVCC and time-travel queries.
+
+CockroachDB uses it to timestamp transactions without specialised hardware. Because it assumes clocks are within `max-offset`, reads that see values inside that uncertainty window restart at a higher timestamp, and nodes with too much offset shut down.
+</QA>
+
+<QA q="What is Spanner commit wait and why is it needed?">
+TrueTime returns an interval guaranteed to contain the real time. The leader picks commit timestamp `s = TT.now().latest`, then waits until `TT.now().earliest > s` before acknowledging. After the wait, every clock in the system agrees `s` is in the past, so any transaction that starts later in real time gets a larger timestamp. That gives **external consistency** across data centres. The cost is about twice the clock uncertainty in extra write latency.
+</QA>
+
+<QA q="What goes wrong with last-write-wins and how do you mitigate it?">
+LWW silently drops one of two concurrent writes, and with clock skew it can drop the genuinely newer write. Deletes can also resurrect data. Mitigate by keeping LWW to data where loss is acceptable, using conditional writes or lightweight transactions for read-modify-write, using version vectors or CRDTs for mergeable data, and monitoring clock offset.
+</QA>
+
+<QA q="Wall clock vs monotonic clock: which do you use for a request timeout?">
+The **monotonic** clock. The wall clock can jump forward or backward when NTP corrects it, which could make a timeout fire instantly or never. A monotonic clock only moves forward at a steady rate, so differences between two readings on the same machine are reliable durations. Its absolute value is meaningless across machines.
+</QA>
+
+<Callout type="key">
+Physical clocks drift and jump, so they cannot order events across machines on their own. **Lamport** clocks give causal order, **vector clocks** detect concurrency, **HLCs** add near-real time, and **TrueTime** bounds the error and waits it out. In interviews, call out last-write-wins as data loss waiting to happen when clocks skew.
+</Callout>

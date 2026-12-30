@@ -1,0 +1,386 @@
+export const meta = {
+  title: 'LLD: Design an LRU Cache',
+  summary: 'A fixed-size cache that evicts the least recently used entry, with O(1) get and put using a hash map plus a doubly linked list.',
+  level: 'Intermediate',
+  tags: ['LLD', 'LRU', 'cache', 'doubly linked list', 'HashMap', 'LinkedHashMap', 'LFU', 'TTL', 'machine coding'],
+  order: 5,
+};
+
+<Callout type="tldr">
+An LRU cache holds at most **capacity** entries and, when full, throws out the one **used longest ago**. The standard answer combines a **HashMap** (key to node, O(1) lookup) with a **doubly linked list** (recency order, O(1) move and remove). Every `get` or `put` moves the node to the head; eviction removes the tail. Then discuss thread safety, TTL and the LFU variant.
+</Callout>
+
+## Definition
+
+A **cache** keeps a small, fast copy of data that is expensive to fetch. Because memory is limited, it needs an **eviction policy**. **LRU (least recently used)** bets that what you touched recently you will touch again soon, so it evicts the entry whose last access is the oldest.
+
+The interview version: implement `get(key)` and `put(key, value)` in **O(1)** time.
+
+## Step 1: Requirements
+
+### Functional
+
+- `get(key)` returns the value or empty if missing, and marks the key as **most recently used**.
+- `put(key, value)` inserts or updates and marks the key most recently used.
+- If an insert makes size exceed **capacity**, evict the **least recently used** key.
+- Fixed capacity, set at construction, greater than zero.
+
+### Non-functional
+
+- `get` and `put` in **O(1)** average time.
+- Generic keys and values.
+- Optional: thread-safe, per-entry **TTL**, eviction listener, hit and miss stats.
+
+## Step 2: Entities
+
+| Entity | Responsibility |
+| --- | --- |
+| `Cache` (interface) | `get`, `put`, `size`; lets callers swap LRU for LFU or a library cache |
+| `LRUCache` | Implements the policy; owns the map and the list |
+| `Node` | Key, value, `prev`, `next` pointers |
+| `DoublyLinkedList` | Head is most recent, tail is least recent; `addFirst`, `remove`, `removeLast` |
+| `EvictionListener` (optional) | Callback when an entry is evicted |
+
+Why both structures? A map alone has no order. A list alone needs O(n) search. A **singly** linked list cannot unlink a node in O(1) because you need its predecessor. The node stores its **key** so that when the tail is evicted you can also remove it from the map.
+
+## Step 3: Class diagram
+
+```mermaid
+%% Map gives O(1) lookup, the doubly linked list gives O(1) recency updates
+classDiagram
+  direction LR
+  class Cache~K~ {
+    <<interface>>
+    +get(K) Optional
+    +put(K, V)
+    +size() int
+  }
+  class LRUCache {
+    -int capacity
+    -Map map
+    -Node head
+    -Node tail
+    +get(K) Optional
+    +put(K, V)
+    -moveToFront(Node)
+    -addFirst(Node)
+    -unlink(Node)
+    -evictLast()
+  }
+  class Node {
+    K key
+    V value
+    Node prev
+    Node next
+  }
+  class EvictionListener {
+    <<interface>>
+    +onEvict(K, V)
+  }
+  Cache <|.. LRUCache
+  LRUCache "1" *-- "many" Node
+  LRUCache o-- EvictionListener
+  Node --> Node : prev / next
+```
+
+Use **sentinel** head and tail nodes (dummies that are never removed). Every real node then always has a non-null `prev` and `next`, which removes all the null checks.
+
+```mermaid
+%% Sentinels at both ends; most recent next to head
+flowchart LR
+  H[head sentinel] <--> N4["key 4 (MRU)"] <--> N1[key 1] <--> N3["key 3 (LRU)"] <--> T[tail sentinel]
+```
+
+## Step 4: Key flows
+
+```mermaid
+%% put on a full cache: update order, then evict the tail
+sequenceDiagram
+  autonumber
+  participant C as Caller
+  participant L as LRUCache
+  participant M as HashMap
+  participant D as Linked list
+  C->>L: put(4, D)
+  L->>M: get(4)
+  M-->>L: null, new key
+  L->>D: addFirst(node4)
+  L->>M: put(4, node4)
+  Note over L: size 4 is over capacity 3
+  L->>D: removeLast()
+  D-->>L: node2
+  L->>M: remove(2)
+```
+
+Follow a capacity-3 cache that already holds keys 1, 2 and 3 (3 is most recent). The labels show the list from most to least recent.
+
+<Walkthrough
+  title="get and put on an LRU cache of capacity 3"
+  height={320}
+  nodes={[
+    { id: 'client', label: 'Caller', sub: 'service code', x: 10, y: 50, kind: 'client' },
+    { id: 'cache', label: 'LRUCache', sub: 'capacity 3', x: 40, y: 50, kind: 'service' },
+    { id: 'map', label: 'HashMap', sub: 'key → Node', x: 78, y: 18, kind: 'cache' },
+    { id: 'list', label: 'Doubly linked list', sub: 'MRU ... LRU', x: 78, y: 82, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'cache', label: 'get(1)', detail: 'The list is 3, 2, 1. Key 1 is the least recently used right now.' },
+    { from: 'cache', to: 'map', label: 'map.get(1) → node1', detail: 'O(1) lookup gives a direct pointer to the node, no list scan.' },
+    { from: 'cache', to: 'list', label: 'moveToFront(node1): 1 3 2', detail: 'Unlink node1 using its prev and next, then insert it after the head sentinel. Key 2 is now least recent.' },
+    { from: 'cache', to: 'client', label: 'Optional[A] (hit)', tone: 'ok', detail: 'The value is returned. A read changed the order, which matters later for thread safety.' },
+    { from: 'client', to: 'cache', label: 'put(4, D)', detail: 'A new key while the cache is full.' },
+    { from: 'cache', to: 'list', label: 'addFirst(node4): 4 1 3 2', detail: 'Create the node and put it at the front.' },
+    { from: 'cache', to: 'map', label: 'map.put(4, node4)', detail: 'Size is now 4, one over capacity.' },
+    { from: 'cache', to: 'list', label: 'removeLast() → node2', tone: 'warn', detail: 'The node just before the tail sentinel is the LRU entry.' },
+    { from: 'cache', to: 'map', label: 'map.remove(2)', tone: 'bad', detail: 'The node stored its key, so the map entry can be removed too. Key 2 is evicted.' },
+    { from: 'cache', to: 'client', label: 'done: list 4 1 3', tone: 'ok', detail: 'Every step was a constant number of pointer and map operations: O(1).' },
+  ]}
+/>
+
+## Step 5: Patterns used
+
+| Pattern | Where | Why |
+| --- | --- | --- |
+| Strategy | `Cache` interface with `LRUCache`, `LFUCache` | Swap the eviction policy without touching callers |
+| Observer | `EvictionListener` | Metrics, write-back to disk or logging on eviction without coupling |
+| Decorator | `SynchronizedCache`, `TtlCache`, `StatsCache` wrapping a `Cache` | Add thread safety, expiry or metrics as layers |
+| Proxy / cache-aside | A `CachingUserRepository` in front of the real repository | Callers do not know a cache exists |
+
+## Step 6: Core code
+
+```java
+public interface Cache<K, V> {
+    Optional<V> get(K key);
+    void put(K key, V value);
+    int size();
+}
+```
+
+```java
+public final class LRUCache<K, V> implements Cache<K, V> {
+
+    private static final class Node<K, V> {
+        final K key;
+        V value;
+        Node<K, V> prev, next;
+        Node(K key, V value) { this.key = key; this.value = value; }
+    }
+
+    private final int capacity;
+    private final Map<K, Node<K, V>> map;
+    private final Node<K, V> head = new Node<>(null, null);   // sentinel: most recent side
+    private final Node<K, V> tail = new Node<>(null, null);   // sentinel: least recent side
+
+    public LRUCache(int capacity) {
+        if (capacity <= 0) throw new IllegalArgumentException("capacity must be positive");
+        this.capacity = capacity;
+        this.map = new HashMap<>(capacity * 2);
+        head.next = tail;
+        tail.prev = head;
+    }
+
+    @Override
+    public Optional<V> get(K key) {
+        Node<K, V> node = map.get(key);
+        if (node == null) return Optional.empty();
+        moveToFront(node);
+        return Optional.of(node.value);
+    }
+
+    @Override
+    public void put(K key, V value) {
+        Node<K, V> node = map.get(key);
+        if (node != null) {                  // update existing
+            node.value = value;
+            moveToFront(node);
+            return;
+        }
+        node = new Node<>(key, value);
+        map.put(key, node);
+        addFirst(node);
+        if (map.size() > capacity) {
+            Node<K, V> lru = tail.prev;
+            unlink(lru);
+            map.remove(lru.key);
+        }
+    }
+
+    @Override
+    public int size() { return map.size(); }
+
+    private void moveToFront(Node<K, V> n) { unlink(n); addFirst(n); }
+
+    private void addFirst(Node<K, V> n) {
+        n.prev = head;
+        n.next = head.next;
+        head.next.prev = n;
+        head.next = n;
+    }
+
+    private void unlink(Node<K, V> n) {
+        n.prev.next = n.next;
+        n.next.prev = n.prev;
+    }
+}
+```
+
+### The LinkedHashMap shortcut
+
+Java already ships this structure. With `accessOrder = true`, `LinkedHashMap` moves an entry to the end on every access, and `removeEldestEntry` is called after each insert.
+
+```java
+public final class LinkedLRU<K, V> extends LinkedHashMap<K, V> {
+    private final int capacity;
+
+    public LinkedLRU(int capacity) {
+        super(16, 0.75f, true);          // true = access order, not insertion order
+        this.capacity = capacity;
+    }
+
+    @Override
+    protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+        return size() > capacity;
+    }
+}
+```
+
+Mention it in the interview to show you know the library, then write the manual version, because that is what is being tested.
+
+## Step 7: Concurrency
+
+The trap: **`get` is a write**. It reorders the list. So a `ReadWriteLock` with `get` under the read lock is **wrong**; two readers would corrupt the pointers at the same time.
+
+| Option | How | Trade-off |
+| --- | --- | --- |
+| `synchronized` on `get` and `put` | One monitor for the whole cache | Correct and simple; all callers serialise. Fine for moderate traffic |
+| `ReentrantLock` | Same, with `tryLock` timeouts | Same contention; more control |
+| `Collections.synchronizedMap(new LinkedLRU(...))` | Library wrapper | Quick; same single-lock limit |
+| Lock striping | N independent LRU segments, `segment = hash(key) % N`, one lock each | Scales with cores; LRU becomes per segment, so approximate globally |
+| Buffered recency (Caffeine style) | Reads go to the map lock-free; access events are written to a ring buffer and replayed in batches under a lock | Near lock-free reads, best throughput; much more complex |
+
+```java
+public final class SynchronizedCache<K, V> implements Cache<K, V> {
+    private final Cache<K, V> delegate;
+    public SynchronizedCache(Cache<K, V> delegate) { this.delegate = delegate; }
+
+    public synchronized Optional<V> get(K key)   { return delegate.get(key); }
+    public synchronized void put(K key, V value) { delegate.put(key, value); }
+    public synchronized int size()               { return delegate.size(); }
+}
+```
+
+In production on the JVM, use **Caffeine** rather than writing your own concurrent cache.
+
+## Step 8: Extensions
+
+### TTL (time to live)
+
+Store an expiry time in each node and inject a `Clock` so tests can move time forward.
+
+```java
+// inside Node: long expiresAtMillis;
+
+public Optional<V> get(K key) {
+    Node<K, V> node = map.get(key);
+    if (node == null) return Optional.empty();
+    if (clock.millis() >= node.expiresAtMillis) {   // lazy expiry on read
+        unlink(node);
+        map.remove(key);
+        return Optional.empty();
+    }
+    moveToFront(node);
+    return Optional.of(node.value);
+}
+```
+
+Lazy expiry alone leaves dead entries taking space until they reach the tail or are read. Add a background sweeper (`ScheduledExecutorService`) or keep a second structure ordered by expiry (a `PriorityQueue` or timer wheel) to purge them actively.
+
+### LFU (least frequently used)
+
+LFU evicts the key with the **lowest access count**, breaking ties by least recent. O(1) design:
+
+- `Map<K, Node>` for values and counts.
+- `Map<Integer, LinkedHashSet<K>>` from frequency to keys in recency order.
+- `int minFreq`, the smallest frequency currently present.
+
+On access: remove the key from its frequency set, add it to `freq + 1`, and if the old set was `minFreq` and is now empty, increment `minFreq`. On insert of a new key, `minFreq = 1`. On eviction, remove the first key of the `minFreq` set.
+
+<Compare items={[
+  { title: 'LRU', tagline: 'Evict the oldest access', points: ['Simple, O(1) with map + list', 'Adapts fast to changing patterns', 'A one-off scan can flush hot keys', 'Default choice: Redis allkeys-lru, CPU caches'] },
+  { title: 'LFU', tagline: 'Evict the least used', points: ['Protects long-term hot keys', 'O(1) needs frequency buckets', 'Old popular keys can linger: add count decay', 'Redis allkeys-lfu uses a decaying counter'] },
+  { title: 'W-TinyLFU', tagline: 'Admission filter + LRU', points: ['Small LRU window plus frequency sketch decides admission', 'Scan resistant and adaptive', 'Used by Caffeine', 'Hard to write in an interview'] },
+]} />
+
+### More extensions
+
+- **Size-aware eviction**: capacity in bytes, each entry has a weight; evict until under the limit.
+- **Eviction listener**: notify on evict for write-back caches or metrics.
+- **Stats**: hit and miss counters with `LongAdder`.
+- **Distributed**: shard keys across nodes with consistent hashing; each node runs its own LRU.
+
+## Trade-offs
+
+| Choice | Benefit | Cost |
+| --- | --- | --- |
+| Manual map + list | Full control, shows understanding | More code, easy to get pointers wrong |
+| `LinkedHashMap` | Ten lines, battle tested | Not thread-safe; less control over TTL |
+| One global lock | Correct, simple | Throughput capped by one lock |
+| Striped segments | Scales with cores | LRU is only approximate across segments |
+| Caffeine | Best hit rate and throughput | Library dependency; nothing to show in an interview |
+
+## Analogy
+
+<Callout type="analogy">
+A **desk with room for three books**. Whenever you read a book you put it on top of the pile. When a fourth book arrives and the desk is full, the one at the bottom (untouched longest) goes back to the shelf. The index card box telling you exactly where each book sits in the pile is the hash map.
+</Callout>
+
+## Best practices
+
+<Callout type="tip">
+- Use **sentinel nodes**; they remove most edge-case bugs.
+- Store the **key in the node** so eviction can clean the map.
+- Treat `get` as a mutation when choosing locks.
+- Inject a **Clock** for TTL so tests do not sleep.
+- Test: capacity 1, updating an existing key, getting a missing key, eviction order after mixed gets and puts.
+</Callout>
+
+## Interview questions
+
+<QA q="Why do you need both a hash map and a doubly linked list?">
+The map gives O(1) lookup from key to node, but has no notion of order. The list keeps recency order and lets you move or remove a node in O(1), but finding a node in a list is O(n). Together: the map finds the node, the list reorders it. It must be **doubly** linked because unlinking a node needs its predecessor, and the node must store its **key** so evicting the tail can also delete the map entry.
+</QA>
+
+<QA q="Can you protect get with a read lock and put with a write lock?">
+No. In an LRU cache `get` **moves the node to the front**, which rewrites `prev` and `next` pointers. Two threads holding the read lock would modify the list concurrently and corrupt it. Both operations need exclusive access (a single lock), or you need a design where reads only record the access in a buffer and a single thread applies reorderings later, as Caffeine does.
+</QA>
+
+<QA q="How would you implement it with LinkedHashMap?">
+Extend `LinkedHashMap` and call the constructor with `accessOrder = true` so every `get` moves the entry to the end. Override `removeEldestEntry` to return `size() > capacity`; the map calls it after each `put` and removes the eldest entry when it returns true. It is about ten lines and has the same O(1) behaviour, but it is not thread-safe.
+</QA>
+
+<QA q="How would you add a TTL per entry?">
+Store `expiresAt` in each node and inject a `Clock`. On `get`, if the entry has expired, remove it from list and map and report a miss (lazy expiry). Because unread expired entries would otherwise occupy space, add active cleanup: a scheduled task that walks from the tail, or a min-heap or timer wheel keyed by expiry. Eviction still follows LRU when the cache is full of live entries.
+</QA>
+
+<QA q="How does LFU differ, and how do you make it O(1)?">
+LFU evicts the key with the fewest accesses instead of the oldest access. For O(1): a map from key to (value, frequency), a map from frequency to an insertion-ordered set of keys, and a `minFreq` variable. Access moves a key from bucket f to f + 1 and bumps `minFreq` if the old bucket was the minimum and became empty. A new key goes into bucket 1 and resets `minFreq` to 1. Evict the oldest key in the `minFreq` bucket. Mention **decay** or aging, otherwise once-popular keys never leave.
+</QA>
+
+<QA q="How would you scale this cache to many threads or many machines?">
+On one machine: **lock striping**. Split into N segments by key hash, each with its own LRU and lock; contention drops roughly N times, at the cost of LRU being per segment. Or use Caffeine, which buffers read events and gets near lock-free reads.
+
+Across machines: partition keys with **consistent hashing** so each node owns a slice and runs a local LRU (this is how Memcached clusters work), or use Redis with `maxmemory-policy allkeys-lru`. Add replication if losing a node's cache would overload the database.
+</QA>
+
+<QA q="What edge cases would you test?">
+- Capacity 1: every new key evicts the previous one.
+- `put` of an existing key updates the value, moves it to the front and does **not** evict.
+- `get` of a missing key returns empty and does not change order.
+- A `get` saves a key from eviction (get 1, then insert, then key 2 is evicted, not 1).
+- Null keys or values: reject or document.
+- Capacity zero or negative: constructor throws.
+</QA>
+
+<Callout type="key">
+LRU = **HashMap for lookup + doubly linked list for recency**, both O(1). Move to front on every access, evict from the tail, keep the key inside the node and use sentinels. Remember that `get` mutates, so it needs the same lock as `put`; mention `LinkedHashMap`, TTL with an injected clock, LFU with frequency buckets, and Caffeine for production.
+</Callout>

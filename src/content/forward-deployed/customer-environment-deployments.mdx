@@ -1,0 +1,537 @@
+export const meta = {
+  title: 'Deploying into Customer Environments',
+  summary: 'Deployment models from multi-tenant SaaS to air-gapped on-prem, private networking, SSO and SCIM, customer-managed keys, data residency, packaging with Helm and Terraform, version skew across many installs, consented telemetry, licence enforcement and break-glass support access.',
+  level: 'Advanced',
+  tags: ['BYOC', 'on-prem', 'air-gapped', 'single-tenant', 'PrivateLink', 'VPC peering', 'SAML', 'OIDC', 'SCIM', 'CMK', 'BYOK', 'data residency', 'Helm', 'Terraform', 'Replicated', 'licensing', 'break-glass'],
+  order: 6,
+};
+
+<Callout type="tldr">
+Enterprise customers often will not send their data to your multi-tenant cloud. They want your software in **their** environment: a dedicated tenant, their own cloud account (**BYOC**), their data centre, or a network with **no internet at all**. Shipping there means integrating with their **identity** (SAML or OIDC SSO, SCIM provisioning), their **network** (PrivateLink, peering, VPN, proxies), their **keys** (customer-managed encryption) and their **residency** rules, packaging the product as **Helm charts, Terraform modules or an installer**, and then operating **hundreds of installs at different versions** with consented telemetry, licence checks and audited **break-glass** support access.
+</Callout>
+
+## Definition
+
+- **Customer environment deployment**: running your product in infrastructure the customer controls or that is dedicated to them, instead of (or as well as) your shared SaaS.
+- **Control plane**: the parts of your product that manage installs, licences, updates and metadata. **Data plane**: the parts that touch customer data and do the work.
+- **BYOC** (bring your own cloud): your software runs in the customer's cloud account, usually in a VPC they own, often still managed by you remotely.
+- **Air-gapped**: the environment has no network path to the internet. Everything (images, models, updates, licences) arrives through an approved transfer process.
+- **Version skew**: different customers running different versions of your product at the same time.
+
+## Why it matters
+
+- **It unlocks the biggest deals.** Banks, insurers, healthcare, governments, defence and large manufacturers frequently require data to stay in their boundary. "SaaS only" can end the conversation.
+- **AI makes it more common.** Customers are cautious about sending documents and records to external model APIs, so they ask for models and agents to run inside their VPC (see [Self-Hosting Open Models](#/ai-llm/self-hosting-open-models)).
+- **It changes how you build.** Every assumption, such as "we can SSH in", "we can push a hotfix in ten minutes", "we can read logs", may be false.
+- **Forward deployed engineers live here.** Much of the job is getting software running inside a customer's network, passing their security review and keeping it healthy (see [Debugging Customer Environments](#/forward-deployed/debugging-customer-environments) and [Security, Compliance and Procurement](#/forward-deployed/security-compliance-procurement)).
+
+## Deployment models
+
+```mermaid
+flowchart LR
+  MT["Multi-tenant SaaS"] --> ST["Single-tenant SaaS"]
+  ST --> BYOC["Customer VPC or BYOC"]
+  BYOC --> ONP["On-prem connected"]
+  ONP --> AG["Air-gapped"]
+```
+
+Moving right: more customer control and isolation, less vendor visibility, slower updates, higher cost per customer.
+
+| Model | Who owns infra | Data location | Who operates | Update speed | Typical buyer |
+| --- | --- | --- | --- | --- | --- |
+| Multi-tenant SaaS | Vendor | Vendor cloud, shared | Vendor | Continuous | Most mid-market and many enterprises |
+| Single-tenant SaaS | Vendor | Vendor cloud, dedicated stack per customer | Vendor | Fast, per-tenant waves | Enterprises wanting isolation without running it |
+| Customer VPC, vendor managed (BYOC) | Customer cloud account | Customer account | Vendor via scoped cross-account role | Fast to medium | Regulated enterprises on AWS, Azure or GCP |
+| Customer VPC, self-managed | Customer | Customer account | Customer, vendor supports | Customer schedule | Enterprises with strong platform teams |
+| On-prem, connected | Customer data centre | Customer | Customer, vendor supports | Weeks to months | Banks, telcos, manufacturers |
+| Air-gapped | Customer, isolated network | Customer | Customer, vendor on site or via escorted sessions | Months | Defence, intelligence, critical infrastructure |
+
+### Hybrid control and data planes
+
+A popular middle ground is **split plane**: your **control plane** stays in your SaaS (UI for admins, licence service, update channel, fleet health), while the **data plane** runs in the customer's account and keeps data there. Data never leaves; only metadata and health signals do. Many data and AI infrastructure vendors use this pattern for BYOC offerings.
+
+```mermaid
+flowchart TB
+  subgraph Vendor["Vendor cloud"]
+    CP["Control plane API"]
+    REG["Image and chart registry"]
+    LIC["Licence service"]
+    FLEET["Fleet dashboard"]
+  end
+  subgraph Cust["Customer AWS account"]
+    subgraph VPC["Customer VPC"]
+      AGENT["Install agent"]
+      K8S["Product on EKS"]
+      DB[("Postgres and object storage")]
+      LLM["Self-hosted model"]
+    end
+    KMS["Customer KMS key"]
+    IDP["Customer IdP"]
+  end
+  AGENT -->|"outbound only, mTLS"| CP
+  AGENT --> REG
+  AGENT --> LIC
+  CP --> FLEET
+  AGENT --> K8S
+  K8S --> DB
+  K8S --> LLM
+  DB -.-> KMS
+  K8S -.-> IDP
+```
+
+Design rules for split plane:
+
+- **Outbound-only** connections from the customer side. Security teams strongly prefer no inbound ports; the agent polls or holds a long-lived outbound connection.
+- **Least-privilege cross-account role** for vendor operations, scoped to the product's resources, with every use logged in the customer's audit trail (for example CloudTrail).
+- **Data plane keeps working** if the control plane is down. A vendor outage must not stop the customer's production workloads.
+- **Clear data flow documentation**: exactly which fields leave the customer account, used in the security review.
+
+## Private networking
+
+Customers want traffic between them and you, or between their apps and your install, to avoid the public internet.
+
+- **PrivateLink-style endpoints** (AWS PrivateLink, Azure Private Link, GCP Private Service Connect): you expose a service behind a load balancer; the customer creates an endpoint in their VPC that appears as private IPs. One-directional, no route table merging, **overlapping CIDRs are fine**. Usually the preferred option for SaaS to customer connectivity.
+- **VPC peering**: joins two networks at the routing level. Simple, but CIDRs must not overlap, it is not transitive, and it exposes more of each network than needed. Often rejected by security teams for vendor connections.
+- **Transit gateways** or hub networks: the customer's central routing hub, sometimes where your attachment must go.
+- **Site-to-site VPN** or dedicated links (Direct Connect, ExpressRoute): for on-prem connectivity. See [NAT, VPN and Networking](#/traffic-edge/nat-vpn-networking).
+- **Egress controls**: enterprises force outbound traffic through **HTTP proxies** with allowlists and **TLS inspection**. Your software must honour `HTTPS_PROXY` and `NO_PROXY`, trust a **custom CA bundle**, and list every external domain it needs.
+- **Private DNS**: internal names for your endpoints; verify split-horizon DNS early, it is a common day-one blocker.
+
+```hcl
+# Terraform: customer side of a PrivateLink connection to the vendor service
+resource "aws_vpc_endpoint" "vendor" {
+  vpc_id              = var.vpc_id
+  service_name        = var.vendor_endpoint_service_name   # provided by the vendor
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = var.private_subnet_ids
+  security_group_ids  = [aws_security_group.vendor_endpoint.id]
+  private_dns_enabled = true
+}
+
+resource "aws_security_group" "vendor_endpoint" {
+  name   = "vendor-endpoint"
+  vpc_id = var.vpc_id
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = var.app_subnet_cidrs
+  }
+}
+```
+
+## Identity: SSO and SCIM
+
+No enterprise wants another set of passwords. Expect to integrate with their identity provider (Microsoft Entra ID, Okta, Ping, ADFS, Google Workspace). See [Authentication and Authorization](#/security/authn-authz).
+
+- **SAML 2.0**: XML assertions, the long-standing enterprise standard, browser-based. You configure the IdP's metadata (entity ID, SSO URL, signing certificate); the IdP sends signed assertions with the user's identity and attributes.
+- **OIDC**: built on OAuth 2.0 with JSON ID tokens (JWTs). Simpler for modern apps, works for APIs and mobile. Most IdPs support both.
+- **Group to role mapping**: map IdP groups (`fde-claims-admins`) to product roles. Make the mapping configurable per customer.
+- **JIT provisioning**: create the user on first SSO login. Convenient, but does not handle **deprovisioning**.
+- **SCIM 2.0**: a REST standard where the IdP pushes create, update and **deactivate** for users and groups to your `/scim/v2` endpoints. When someone leaves the company, they lose access to your product automatically. Security reviews often ask about this.
+- **Service accounts and API tokens** for integrations, scoped and rotated, ideally via workload identity rather than long-lived keys.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as Employee browser
+  participant A as Product in customer VPC
+  participant I as Customer IdP
+  participant S as SCIM endpoint
+  I->>S: POST /scim/v2/Users for new hire
+  S-->>I: 201 created, groups synced
+  U->>A: open app
+  A-->>U: redirect to IdP with OIDC auth request
+  U->>I: login with MFA
+  I-->>U: redirect back with authorization code
+  U->>A: callback with code
+  A->>I: exchange code for ID token
+  I-->>A: ID token with groups claim
+  A-->>U: session created, role claims-analyst
+  I->>S: PATCH user active false on leaver
+  S-->>I: 200, sessions revoked
+```
+
+Pitfalls: clock skew breaking SAML assertion validity windows, IdP certificate rotation breaking login on a Monday, groups claims too large for tokens (some IdPs send a reference instead), and forgetting to **revoke existing sessions** on SCIM deactivation.
+
+## Customer-managed keys and encryption
+
+- **Encryption at rest** with keys the **customer controls** (CMK, sometimes called BYOK or HYOK depending on where the key lives). Your service uses **envelope encryption**: data encrypted with data keys, data keys wrapped by the customer's key in their KMS or HSM.
+- **Revocation as a kill switch**: if the customer disables the key, your service can no longer decrypt their data. Design for it: fail clearly, alert, do not corrupt state.
+- **Rotation**: support key rotation without re-encrypting everything at once, by re-wrapping data keys.
+- **In transit**: TLS everywhere, often **mTLS** between components and to the control plane. Accept the customer's certificates and internal CA (see [Encryption, TLS and mTLS](#/security/encryption-tls-mtls)).
+- **Secrets** in the customer's secret store (Vault, AWS Secrets Manager, Azure Key Vault), not baked into images or values files (see [Secrets Management](#/security/secrets-management)).
+
+```python
+# Envelope encryption with a customer-managed KMS key
+import boto3, os
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+kms = boto3.client("kms")
+
+def encrypt_record(plaintext: bytes, customer_key_arn: str, context: dict) -> dict:
+    dk = kms.generate_data_key(KeyId=customer_key_arn, KeySpec="AES_256", EncryptionContext=context)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(dk["Plaintext"]).encrypt(nonce, plaintext, None)
+    return {"ct": ciphertext, "nonce": nonce, "wrapped_key": dk["CiphertextBlob"], "ctx": context}
+
+def decrypt_record(rec: dict) -> bytes:
+    # Fails with an access error if the customer has disabled or revoked their key
+    key = kms.decrypt(CiphertextBlob=rec["wrapped_key"], EncryptionContext=rec["ctx"])["Plaintext"]
+    return AESGCM(key).decrypt(rec["nonce"], rec["ct"], None)
+```
+
+## Data residency
+
+- **Residency**: data must be stored, and sometimes processed, in a specific country or region (EU, a single country, a government cloud).
+- It affects **every** component: databases, backups, logs, search indexes, caches, queues, model inference endpoints, support tooling and telemetry.
+- **Support access** across borders can itself count as a transfer; some customers require that only staff in a given country can access their environment.
+- **Sub-processors**: every third party that touches data (model APIs, email, error tracking) must be disclosed and region-compliant.
+- Practical approach: per-region stacks, region pinned in deploy config, CI checks that no resource is created outside allowed regions, and telemetry designed to exclude customer data. See [Privacy and Compliance](#/security/privacy-compliance) and [Multi-Region](#/architecture-ops/multi-region).
+
+## Packaging the product
+
+To install in many environments you need a **repeatable, parameterised package**, not a runbook.
+
+### Container images and registries
+
+- Publish **signed images** with **SBOMs** so customers can scan and verify them (see [Supply Chain Security](#/security/supply-chain-security)).
+- Support **mirroring to the customer's registry** (ECR, ACR, Artifactory, Harbor) and configurable image repositories; many environments cannot pull from public registries.
+- Minimise base images, pin by digest, and publish a vulnerability response policy. Customer scanners will find CVEs and you will be asked about each one.
+
+### Helm charts
+
+Kubernetes is the most common target (see [Kubernetes in Production](#/delivery/kubernetes-production)). A good chart exposes the things that differ between customers and hides everything else.
+
+```yaml
+# values.yaml exposed to customers (excerpt)
+global:
+  imageRegistry: registry.internal.customer.example/vendor   # mirror
+  imagePullSecrets: [vendor-pull]
+  storageClass: gp3
+  proxy:
+    httpsProxy: http://proxy.customer.example:3128
+    noProxy: ".svc,.cluster.local,10.0.0.0/8"
+  caBundleSecret: corp-root-ca
+auth:
+  mode: oidc
+  oidc:
+    issuer: https://login.microsoftonline.com/TENANT_ID/v2.0
+    clientIdSecret: app-oidc
+    groupsClaim: groups
+    roleMapping:
+      fde-claims-admins: admin
+      fde-claims-users: analyst
+database:
+  external: true                 # customer-managed Postgres
+  hostSecret: app-db
+encryption:
+  kmsKeyArn: arn:aws:kms:eu-central-1:111122223333:key/EXAMPLE
+telemetry:
+  enabled: true
+  level: health-only             # off | health-only | usage | debug
+llm:
+  provider: self-hosted
+  endpoint: http://vllm.ml.svc:8000/v1
+resources:
+  profile: medium                # small | medium | large sizing presets
+```
+
+Chart practices: validate values with a JSON schema, run preflight checks (Kubernetes version, storage class, DNS, outbound access, node resources) before install, avoid cluster-wide permissions unless needed, support running with restricted pod security settings, and ship database migrations as hooks or jobs that are safe to re-run.
+
+### Terraform modules
+
+For BYOC, customers often want to provision the surrounding infrastructure themselves: VPC, cluster, databases, buckets, IAM roles, KMS keys. A **Terraform module** (or OpenTofu, Pulumi, CloudFormation or Bicep for customers who standardise on those) makes it reviewable and repeatable (see [Infrastructure as Code](#/architecture-ops/infrastructure-as-code)).
+
+```hcl
+module "vendor_platform" {
+  source  = "app.terraform.io/vendor/platform/aws"
+  version = "~> 3.4"
+
+  name              = "claims-ai"
+  region            = "eu-central-1"
+  vpc_id            = data.aws_vpc.main.id
+  private_subnets   = data.aws_subnets.private.ids
+  kms_key_arn       = aws_kms_key.claims.arn
+  allowed_ingress   = ["10.20.0.0/16"]
+  vendor_access     = "break-glass-only"     # none | break-glass-only | managed
+  gpu_node_pool     = { instance_type = "g6.xlarge", min = 0, max = 4 }
+}
+```
+
+### Installers and appliance-style distribution
+
+Vendors that ship to many self-managed customers often use an **installer platform** (Replicated is a well-known example) that bundles charts and images, runs preflight checks, offers an admin console for configuration and upgrades, generates **support bundles**, handles licence files, and can produce **air-gap bundles**. Some also ship an embedded Kubernetes distribution for customers who do not have a cluster. Building the same capabilities in-house is possible but substantial work.
+
+### Air-gapped delivery
+
+- A **bundle** with all images, charts, models, dependencies and a signed manifest, transferred through the customer's approved process (secure file transfer, sometimes physical media).
+- **Offline licence** files and offline documentation.
+- **No runtime calls** to the internet: no telemetry, no model APIs, no font or CDN fetches in the UI, no package downloads during start-up. Test this by running in a network with egress blocked.
+- **Model weights** for AI features are often tens of gigabytes; plan transfer and storage.
+- **Updates** follow the same path, usually quarterly or less often, so each release must be well tested and include migrations from several older versions.
+
+## Updates and version skew
+
+With SaaS you run one version. With 200 customer installs you run perhaps 15 versions, some a year old. This changes how you release (see [Release Engineering](#/delivery/release-engineering)).
+
+- **Release trains and channels**: for example `stable` and `fast` channels, with long-term support versions for slow customers.
+- **Support window policy**: "we support the latest N minor versions" or "versions released in the last 12 months", written into the contract.
+- **Upgrade paths**: test upgrades from every supported version, not just the previous one. Database migrations must work across skipped versions, or you enforce stepping stones.
+- **Backward compatible APIs** between your control plane and old data planes. The control plane must speak every supported data plane version (see [API Versioning](#/communication/api-versioning)).
+- **Feature flags and entitlements** shipped in the binary, controlled by licence or config, so one build serves different customers (see [Feature Flags](#/architecture-ops/feature-flags)).
+- **Safe upgrade mechanics**: preflight checks, backups or snapshots before migration, health checks after, and a documented **rollback** (see [Zero-Downtime DB Migrations](#/delivery/zero-downtime-db-migrations)).
+- **Staged rollouts** for vendor-managed installs: internal, then design partners, then waves, watching fleet health (see [Progressive Delivery](#/delivery/progressive-delivery)).
+- **GitOps** for managed BYOC: each install's desired version and values in Git, reconciled by an agent such as Argo CD or Flux in the customer cluster (see [GitOps](#/delivery/gitops)).
+- **Security patches**: backport critical fixes to supported versions; this is the hidden cost of long support windows.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Available
+  Available --> Scheduled: customer picks window
+  Scheduled --> Preflight
+  Preflight --> Blocked: check fails
+  Blocked --> Scheduled: customer fixes prerequisite
+  Preflight --> Upgrading: checks pass, snapshot taken
+  Upgrading --> Verifying
+  Verifying --> Healthy: smoke tests pass
+  Verifying --> RolledBack: health checks fail
+  RolledBack --> Scheduled
+  Healthy --> [*]
+```
+
+## Telemetry with consent
+
+You need visibility to support and improve the product, but the customer owns their environment.
+
+- **Tiered telemetry**, configured by the customer: off, health only (version, uptime, error counts, resource usage), usage (feature-level counts), debug (temporary, time-boxed).
+- **Never customer data** in telemetry by default: no record contents, prompts, document text or user names. Hash or drop identifiers.
+- **Inspectable**: document every field, let customers see exactly what is sent, and route it through their proxy.
+- **Local first**: emit OpenTelemetry signals to the **customer's** observability stack so their team can see them, and optionally forward a filtered subset to you (see [Observability Pipelines](#/architecture-ops/observability-pipelines)).
+- **Support bundles** as the fallback: a command that collects logs, configs (with secrets redacted), versions and diagnostics into an archive the customer reviews and sends.
+- **Contract and DPA**: telemetry terms should be in the agreement, not a surprise in the security review.
+
+## Licence enforcement
+
+- **Signed licence files** (for example a JWT or a signed JSON document verified with your public key embedded in the product) containing customer ID, expiry, entitlements (features, seats, node or GPU counts) and install ID.
+- **Online check-in** where allowed, with generous grace periods; **offline licences** for air-gapped sites.
+- **Degrade gracefully**: on expiry show warnings, then restrict admin functions or new work, never delete data or stop a production workload abruptly. A licence bug that takes down a hospital system is far worse than a few weeks of unpaid use.
+- **Usage reporting** for consumption-based pricing, with customer-visible reports.
+- Remember the customer controls the machine: enforcement deters accidental overuse and supports honest customers; it will not stop a determined one, and contracts do most of the work.
+
+```go
+// Verify an offline licence signed by the vendor (Ed25519)
+type Licence struct {
+    CustomerID   string    `json:"customer_id"`
+    InstallID    string    `json:"install_id"`
+    ExpiresAt    time.Time `json:"expires_at"`
+    Entitlements []string  `json:"entitlements"`
+    MaxNodes     int       `json:"max_nodes"`
+}
+
+func VerifyLicence(raw, sig []byte, pub ed25519.PublicKey, now time.Time) (*Licence, string, error) {
+    if !ed25519.Verify(pub, raw, sig) {
+        return nil, "invalid", errors.New("licence signature invalid")
+    }
+    var l Licence
+    if err := json.Unmarshal(raw, &l); err != nil {
+        return nil, "invalid", err
+    }
+    switch {
+    case now.Before(l.ExpiresAt):
+        return &l, "active", nil
+    case now.Before(l.ExpiresAt.Add(30 * 24 * time.Hour)):
+        return &l, "grace", nil          // warn admins, keep running
+    default:
+        return &l, "expired", nil        // read-only mode, never delete data
+    }
+}
+```
+
+## Support access and break-glass
+
+When something breaks inside a customer's environment, you need access, and they need control.
+
+- **Default: no standing access.** Vendor staff have no persistent credentials into the customer environment.
+- **Escorted sessions**: screen share with the customer's operator running commands. Slow but common in regulated sites.
+- **Just-in-time, break-glass access**: an engineer requests access with a ticket and reason; the **customer approves**; a short-lived, scoped credential is issued (for example assuming a cross-account role for two hours, or a session through a bastion or privileged access tool); everything is **recorded**; access expires automatically.
+- **Scoped**: read-only by default, write needs separate approval, access to customer data needs a further level.
+- **Audit**: sessions and commands logged in the customer's systems, reviewed afterwards, and reported in the incident record (see [Incident Response](#/architecture-ops/incident-response)).
+- **Residency of support**: some customers require support from specific countries or cleared staff only.
+
+<Walkthrough
+  title="Break-glass support access for a BYOC install during an incident"
+  height={400}
+  nodes={[
+    { id: 'eng', label: 'Vendor engineer', sub: 'on call', x: 8, y: 50, kind: 'user' },
+    { id: 'tkt', label: 'Access broker', sub: 'requests and approvals', x: 32, y: 15, kind: 'service' },
+    { id: 'cust', label: 'Customer admin', sub: 'approver', x: 32, y: 85, kind: 'user' },
+    { id: 'iam', label: 'Customer IAM', sub: 'cross-account role', x: 60, y: 15, kind: 'external' },
+    { id: 'k8s', label: 'Product cluster', sub: 'customer VPC', x: 85, y: 50, kind: 'service' },
+    { id: 'log', label: 'Audit trail', sub: 'customer SIEM', x: 60, y: 85, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'eng', to: 'tkt', label: 'request read-only access, 2h, incident INC-2291', detail: 'The engineer has no standing access. The request names the incident, the scope (read-only, product namespace only) and the duration.' },
+    { from: 'tkt', to: 'cust', label: 'approval request', detail: 'The customer admin gets a notification with the reason and scope. Some customers require two approvers or approval only during business hours.' },
+    { from: 'cust', to: 'tkt', label: 'approved', tone: 'ok', detail: 'The approval is recorded on both sides. Without it nothing happens, which is the point.' },
+    { from: 'tkt', to: 'iam', label: 'enable trust for session, expiry 2h', detail: 'A time-bound policy lets the vendor engineer assume a read-only role scoped to the product resources.' },
+    { from: 'eng', to: 'k8s', label: 'kubectl get pods, logs via bastion', detail: 'Commands go through a recorded session. The engineer finds the ingestion worker crash-looping on an expired certificate in the customer CA bundle.' },
+    { from: 'k8s', to: 'log', label: 'session and commands logged', detail: 'Every API call lands in the customer audit trail and SIEM, tagged with the engineer identity and incident ID.' },
+    { from: 'eng', to: 'cust', label: 'fix requires write: rotate CA secret', tone: 'warn', detail: 'Write access is a separate approval. Often the customer applies the fix themselves while the vendor engineer guides them.' },
+    { from: 'iam', to: 'eng', label: 'access expires automatically', tone: 'ok', detail: 'At the end of the window the credential stops working. A summary of actions goes into the incident report for the customer security team.' },
+  ]}
+/>
+
+## Key numbers
+
+<KeyNumbers items={[
+  { value: '0', label: 'inbound ports most security teams want opened for a vendor' },
+  { value: '1-4 h', label: 'typical break-glass session length' },
+  { value: 'N-2', label: 'a common supported-versions policy for self-managed installs' },
+  { value: '30 days', label: 'reasonable licence grace period before restricting use' },
+  { value: 'Weeks', label: 'typical security review and network approval lead time' },
+  { value: 'Tens of GB', label: 'size of an air-gap bundle once model weights are included' },
+]} />
+
+These are typical planning values from practice, not standards.
+
+## Real-world examples
+
+<Callout type="example">
+- **Data and AI platforms** commonly offer BYOC or customer-VPC deployment where the data plane runs in the customer's cloud account and a vendor control plane manages it.
+- **Developer tools** such as GitLab and GitHub offer self-managed editions (GitLab Self-Managed, GitHub Enterprise Server) alongside SaaS, which means supporting many versions in the field.
+- **Cloud providers** run dedicated sovereign and government regions (for example AWS GovCloud and Azure Government) to meet residency and clearance requirements.
+- **Replicated** is a well-known vendor for packaging Kubernetes applications for self-managed and air-gapped installs, including preflight checks and support bundles.
+- **Palantir** has described Apollo, its system for continuously delivering software across many customer environments, including disconnected ones.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  prosTitle="Shipping into customer environments"
+  pros={[
+    'Meets data residency, sovereignty and security requirements that SaaS cannot',
+    'Unlocks regulated and high-value customers',
+    'Customer keeps control of data, keys and network',
+    'Lets AI features run next to sensitive data without external model calls',
+    'Can reuse customer infrastructure, discounts and committed cloud spend',
+  ]}
+  cons={[
+    'Many versions in the field, with backports and long support windows',
+    'Limited visibility makes debugging slow',
+    'Every environment differs: proxies, CAs, DNS, Kubernetes versions',
+    'Higher cost per customer and slower feature delivery',
+    'Licence enforcement and upgrades depend on customer cooperation',
+  ]}
+/>
+
+## When to use which model
+
+- **Multi-tenant SaaS** by default: cheapest, fastest to improve, easiest to operate.
+- **Single-tenant SaaS** when customers need isolation, dedicated keys or performance guarantees but are happy for you to run it.
+- **BYOC with split plane** when data must stay in the customer's cloud account but they want you to operate it.
+- **Self-managed or on-prem** when the customer insists on operating it, or the workload must live next to on-prem systems such as a mainframe.
+- **Air-gapped** only when the customer requires it; price it accordingly and staff for it.
+- Design the product so **one codebase** serves all models, with deployment differences in configuration, not forks.
+
+## Best practices
+
+- **Design for the hardest target** early: no internet, custom CA, proxy, external database, restricted permissions. If it runs air-gapped, it runs anywhere.
+- **Outbound-only, least-privilege** connections to your control plane.
+- **Integrate with customer identity** via SAML or OIDC and support SCIM deprovisioning.
+- **Customer-managed keys** with envelope encryption and clear behaviour on revocation.
+- **Package as code**: signed images, Helm charts with schemas, Terraform modules, preflight checks and support bundles.
+- **Publish a version support policy** and test upgrades from every supported version.
+- **Consent-based, inspectable telemetry** that never includes customer data by default.
+- **Licence checks that degrade gracefully**.
+- **Break-glass access** that is just-in-time, approved, scoped, recorded and expiring.
+- **Write the data flow diagram and security answers once**, and keep them current for every review.
+
+## Common pitfalls
+
+- **Hard-coded public endpoints** (container registries, package mirrors, model APIs, analytics scripts) that fail in locked-down networks.
+- **Ignoring the corporate proxy and CA**, causing TLS errors on every outbound call.
+- **Assuming cluster-admin** when the customer gives you one namespace.
+- **Forks per customer**, which make every upgrade a merge project.
+- **Migrations that only work from the previous version**, breaking customers who skip releases.
+- **Telemetry that leaks data** such as error messages containing record contents.
+- **Licence expiry that stops production** on a weekend.
+- **Standing vendor credentials** that fail the next security audit.
+- **Unplanned GPU and model logistics** for AI features in private environments.
+
+## What's new
+
+<Callout type="trend">
+- **BYOC is mainstream** for data and AI infrastructure vendors, usually as a split control and data plane with outbound-only connectivity.
+- **Private AI**: demand for running LLMs and agents inside customer VPCs is growing, with open-weight models served by engines such as vLLM, or cloud model services reached through private endpoints (see [Self-Hosting Open Models](#/ai-llm/self-hosting-open-models)).
+- **Sovereign cloud**: providers continue to launch region and country specific offerings with local operations staff to meet sovereignty demands, especially in Europe.
+- **Supply chain evidence**: customers increasingly ask for SBOMs, signed images and provenance attestations (for example with Sigstore and SLSA) as part of procurement.
+- **Fleet management**: GitOps agents and installer platforms make it practical to manage many customer installs as a fleet with staged rollouts.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Single-tenant SaaS', tagline: 'Dedicated stack in vendor cloud', points: ['Vendor operates everything', 'Strong isolation, fast updates', 'Data leaves customer boundary', 'Moderate cost per customer'] },
+  { title: 'BYOC split plane', tagline: 'Data plane in customer account', points: ['Data stays with customer', 'Vendor manages via scoped role', 'Outbound-only control channel', 'Updates still fairly fast'] },
+  { title: 'Air-gapped on-prem', tagline: 'Fully disconnected install', points: ['Maximum customer control', 'No telemetry or remote access', 'Bundled offline updates', 'Slowest and most expensive to support'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Multi-tenant SaaS is a **hotel**: you run the building and guests share it. Single-tenant is a **private villa you manage**. BYOC is being a **contractor who maintains equipment in the client's own building**: you bring the machines, but they own the keys, decide when you visit, and a security guard escorts you (break-glass). Air-gapped is **servicing equipment inside a secure facility**: you hand over parts at the gate, they install them, and you never see the room. Each step gives the client more control and makes your job harder.
+</Callout>
+
+## Interview questions
+
+<QA q="A large bank wants your AI product but will not let data leave its AWS account. How do you deploy it?">
+- **BYOC split plane**: data plane (APIs, workers, database, vector store, model serving) in the bank's VPC, deployed via a Terraform module and Helm chart they review; control plane (fleet health, licences, update channel) in our cloud.
+- **Connectivity**: outbound-only mTLS from an agent in their VPC, through their proxy with a documented allowlist, or PrivateLink to our control plane.
+- **Identity**: OIDC or SAML with their IdP, group to role mapping, SCIM deprovisioning.
+- **Encryption**: their KMS key for all storage, envelope encryption, TLS with their CA.
+- **AI**: self-hosted open-weight model or their cloud provider's model endpoint via private networking, so prompts stay in their boundary.
+- **Operations**: consented health telemetry only, support bundles, break-glass access with their approval, staged upgrades they schedule.
+</QA>
+
+<QA q="How do you manage upgrades across 300 customer installs running different versions?">
+Publish a **support policy** (for example latest three minor versions), release on **channels** with LTS versions, keep the control plane **backward compatible** with every supported data plane, test **upgrade paths from every supported version** in CI, ship idempotent migrations with preflight checks, snapshots and documented rollback, put entitlements and new features behind flags in one build, and roll out managed installs in **waves** with fleet health gates. Track version distribution in a fleet dashboard, nudge laggards, and budget engineering time for **security backports**.
+</QA>
+
+<QA q="What is the difference between SAML, OIDC and SCIM, and why do enterprises want all three?">
+SAML and OIDC are **authentication** protocols for SSO: the user logs in at the company IdP and the app receives a signed assertion (SAML, XML) or ID token (OIDC, JWT) with identity and group claims. OIDC is newer, JSON based and better for APIs and mobile; SAML is entrenched in enterprises. **SCIM** is a **provisioning** API: the IdP creates, updates and deactivates users and groups in the app. SSO controls how people log in; SCIM ensures that when someone leaves or changes role, their access in your app changes too, which auditors care about.
+</QA>
+
+<QA q="When would you choose PrivateLink over VPC peering for connecting a customer to your service?">
+Usually PrivateLink style endpoints. They expose a **single service** as private IPs in the customer VPC, traffic is one-directional (customer to service), **overlapping CIDRs** are fine, and neither side gains routing access to the other's network, which security teams like. VPC peering joins whole networks, requires non-overlapping address space, is not transitive and widens the blast radius. Peering can make sense for a dedicated single-tenant stack where you need bidirectional traffic, or when the provider's private endpoint service does not support the protocol.
+</QA>
+
+<QA q="How do customer-managed keys work and what must your service do when a customer revokes the key?">
+Data is encrypted with per-object or per-tenant **data keys**; those are wrapped by the **customer's key** in their KMS or HSM, and your service calls KMS to unwrap them when needed, under a key policy the customer controls. If the customer disables or revokes the key, unwrap calls fail, so data becomes unreadable. Your service must detect this, **fail clearly** (clear errors, alerts to both sides), stop background jobs that would retry endlessly, avoid writing new data it cannot later read, and recover cleanly when the key is re-enabled. Caching unwrapped keys must have short lifetimes so revocation takes effect.
+</QA>
+
+<QA q="How would you design telemetry for a product installed in customer environments?">
+Tiered levels the customer controls (off, health, usage, time-boxed debug), a documented schema of every field, **no customer data** by default and redaction of identifiers, emission via OpenTelemetry to the **customer's** own observability stack first with an optional filtered forward to us through their proxy, and support bundles with redaction as the offline fallback. Terms belong in the contract. Air-gapped installs get no telemetry, so the product must surface health clearly in its own admin UI.
+</QA>
+
+<QA q="How do you enforce licences in software the customer runs on their own machines?">
+Ship a **signed licence** (verified with an embedded public key) containing customer, install ID, expiry and entitlements; check it on start-up and periodically; support **offline licences** for disconnected sites; report usage where contracts are consumption based. On expiry, **degrade gracefully**: warnings, grace period, then restricted functions, never data deletion or sudden production outage. Accept that the customer controls the machine, so enforcement mainly prevents accidental overuse and the contract handles the rest.
+</QA>
+
+<QA q="Design break-glass support access for a regulated customer.">
+No standing access. An engineer files a request tied to a ticket with scope and duration; the **customer approves** (possibly two approvers); an access broker issues a **short-lived, scoped credential** such as a time-bound cross-account role or a session through the customer's privileged access tool; sessions are **recorded** and every action logged to the customer's SIEM; read and write are separate approvals; access to customer data is a further tier; access **expires automatically**; and a summary goes into the incident report. Include restrictions on which staff, from which countries, may be granted access if the customer requires it.
+</QA>
+
+<QA q="What breaks most often on day one of an on-prem or customer VPC install, and how do you prevent it?">
+- **Network**: blocked egress, proxy not honoured, TLS inspection with an untrusted CA, private DNS not resolving.
+- **Images**: cannot pull from public registries; mirror missing an image.
+- **Permissions**: no cluster-admin, restricted pod security, IAM roles missing actions.
+- **Storage**: wrong storage class, too little disk, no GPU nodes for model serving.
+- **Identity**: SAML clock skew or wrong redirect URL.
+
+Prevention: **preflight checks** that test all of these before install, a configurable registry, proxy and CA bundle, a minimal-permission install mode, a published network allowlist, and an install rehearsal in an environment that mimics the customer's restrictions.
+</QA>
+
+<Callout type="key">
+Deploying into customer environments means meeting enterprises where their data and controls are: pick the **deployment model** that fits (SaaS to air-gapped), use **private, outbound-only** networking, integrate with their **identity** (SSO plus SCIM) and **keys** (CMK), respect **residency**, ship **signed, parameterised packages** with preflight checks, manage **version skew** with support policies and tested upgrade paths, keep telemetry **consented and data-free**, enforce licences **gracefully**, and make support access **just-in-time, approved and audited**.
+</Callout>

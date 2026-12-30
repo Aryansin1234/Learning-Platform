@@ -1,0 +1,405 @@
+export const meta = {
+  title: 'SQL vs NoSQL',
+  summary: 'Relational tables with joins and transactions versus purpose-built stores that trade some of that for scale, flexible schemas or a better fit to the data.',
+  level: 'Core',
+  tags: ['relational', 'PostgreSQL', 'DynamoDB', 'MongoDB', 'Cassandra', 'ACID', 'denormalization', 'NewSQL', 'polyglot persistence'],
+  order: 7,
+};
+
+<Callout type="tldr">
+**SQL (relational)** databases store data in tables with a fixed schema, join them at query time and give you strong multi-row transactions. **NoSQL** is a family of non-relational stores (key-value, document, wide-column, graph and more) that usually design data around known access patterns and scale out by partitioning. Default to a relational database, and reach for NoSQL when a specific need (massive scale, very flexible data, a graph or search workload) justifies it.
+</Callout>
+
+## Definition
+
+A **relational (SQL) database** organises data into **tables** of rows and columns. Every table has a **schema** enforced on write, rows are linked by **keys**, and you query with **SQL**, which can **join** tables on the fly. Relational engines give you **ACID transactions** across any number of rows and tables. Examples: PostgreSQL, MySQL, SQL Server, Oracle, SQLite.
+
+**NoSQL** ("not only SQL") is an umbrella term for databases that do not use the relational table model. Each family picks a different data model, and most were built to **partition data across many machines** from day one, often relaxing joins, schema enforcement or cross-partition transactions to get there.
+
+The line has blurred: PostgreSQL stores and indexes JSON (`jsonb`), MongoDB has had multi-document ACID transactions since 4.0, DynamoDB has had transactions since 2018, and distributed SQL databases scale out like NoSQL while keeping SQL.
+
+```mermaid
+%% The two big camps and the NoSQL families
+flowchart TB
+  DB["Databases"] --> SQL["Relational (SQL)"]
+  DB --> NOSQL["Non-relational (NoSQL)"]
+  DB --> NEW["Distributed SQL (NewSQL)"]
+  SQL --> PG["PostgreSQL, MySQL, SQL Server"]
+  NEW --> SP["Spanner, CockroachDB, YugabyteDB, TiDB"]
+  NOSQL --> KV["Key-value: Redis, DynamoDB"]
+  NOSQL --> DOC["Document: MongoDB, Firestore"]
+  NOSQL --> WC["Wide-column: Cassandra, ScyllaDB, Bigtable"]
+  NOSQL --> GR["Graph: Neo4j, Neptune"]
+  NOSQL --> TS["Time-series: InfluxDB, Prometheus"]
+  NOSQL --> SE["Search: Elasticsearch, OpenSearch"]
+  NOSQL --> VEC["Vector: Pinecone, Milvus, Qdrant"]
+```
+
+## Why it matters
+
+The database is the hardest part of a system to change later. Picking a model decides:
+
+- **Which queries are cheap.** Relational databases answer new, unplanned questions with a join. Most NoSQL stores answer only the questions you designed the keys for.
+- **How you scale.** One relational primary scales up well, and out with effort (replicas, then sharding). Most NoSQL stores shard automatically.
+- **What correctness you get for free.** Foreign keys, constraints and multi-row transactions protect your data in SQL. In many NoSQL designs the application must take on that work.
+
+## The relational model
+
+Data is **normalised**: each fact is stored once, and tables reference each other.
+
+```sql
+CREATE TABLE users (
+  id     bigint PRIMARY KEY,
+  email  text UNIQUE NOT NULL,
+  name   text NOT NULL
+);
+
+CREATE TABLE orders (
+  id         bigint PRIMARY KEY,
+  user_id    bigint NOT NULL REFERENCES users(id),
+  status     text NOT NULL CHECK (status IN ('pending', 'paid', 'shipped')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE order_items (
+  order_id bigint REFERENCES orders(id),
+  sku      text   NOT NULL,
+  qty      int    NOT NULL CHECK (qty > 0),
+  PRIMARY KEY (order_id, sku)
+);
+
+-- Any question, answered with a join
+SELECT u.name, o.id, sum(i.qty)
+FROM users u
+JOIN orders o      ON o.user_id = u.id
+JOIN order_items i ON i.order_id = o.id
+WHERE o.created_at > now() - interval '7 days'
+GROUP BY u.name, o.id;
+```
+
+The schema, the `REFERENCES` foreign keys and the `CHECK` constraints are enforced by the database itself. Bad data is rejected before it lands.
+
+## NoSQL families
+
+| Family | Data model | Examples | Great at | Weak at |
+| --- | --- | --- | --- | --- |
+| Key-value | Opaque value looked up by key | Redis, Valkey, DynamoDB, etcd | Very fast get/put by key, sessions, caches, counters | Queries by anything other than the key |
+| Document | JSON-like documents, nested fields | MongoDB, Couchbase, Firestore | Objects that are read whole, evolving fields | Many-to-many relations, cross-document joins |
+| Wide-column | Partition key plus sorted clustering columns | Cassandra, ScyllaDB, HBase, Bigtable | Huge write volume, time-ordered data per key | Ad hoc queries, joins, aggregations |
+| Graph | Nodes and edges with properties | Neo4j, Amazon Neptune | Multi-hop relationship queries (friends of friends, fraud rings) | Bulk scans and simple tabular workloads |
+| Time-series | Timestamped points, tags, retention | InfluxDB, Prometheus, TimescaleDB (on Postgres) | Metrics, IoT, downsampling and rollups | General transactional data |
+| Search | Inverted index over text | Elasticsearch, OpenSearch, Solr | Full-text relevance, facets, typo tolerance | Being the source of truth, transactions |
+| Vector | High-dimensional embeddings, ANN index | Pinecone, Milvus, Qdrant, Weaviate, pgvector | Semantic similarity, RAG retrieval | Exact filters and joins (needs hybrid queries) |
+
+The same order, modelled two ways:
+
+```js
+// Document (MongoDB): embed what is read together
+{
+  _id: 9001,
+  user: { id: 42, name: "Asha" },          // copied, not joined
+  status: "paid",
+  items: [ { sku: "SKU-7", qty: 2, price: 499 } ]
+}
+```
+
+```sql
+-- Wide-column (Cassandra CQL): one table per query
+CREATE TABLE orders_by_user (
+  user_id    bigint,
+  created_at timestamp,
+  order_id   bigint,
+  status     text,
+  PRIMARY KEY ((user_id), created_at)
+) WITH CLUSTERING ORDER BY (created_at DESC);
+```
+
+## Schema-on-write vs schema-on-read
+
+<Compare items={[
+  { title: 'Schema-on-write', tagline: 'The database enforces structure', points: ['`CREATE TABLE` defines columns and types up front', 'Invalid rows are rejected at insert time', 'Changing structure needs a migration (`ALTER TABLE`)', 'Typical of SQL databases'] },
+  { title: 'Schema-on-read', tagline: 'The reader interprets structure', points: ['Documents can have different fields', 'New fields ship without a migration', 'Every reader must handle old and new shapes', 'Typical of document stores and data lakes'] },
+]} />
+
+"Schemaless" never really means no schema; it means the schema lives in **application code** instead of the database. Many teams add one back with MongoDB JSON Schema validation or typed models.
+
+## Joins vs denormalization
+
+Relational design starts from the **data** and normalises it. NoSQL design starts from the **access patterns** and stores data the way it will be read, duplicating it where needed.
+
+```mermaid
+%% Same data: joined at read time vs pre-joined at write time
+flowchart LR
+  subgraph N ["Normalised (SQL)"]
+    U["users"] --- O["orders"]
+    O --- I["order_items"]
+    I --- P["products"]
+  end
+  subgraph D ["Denormalised (NoSQL)"]
+    DOC["order document: user name, items, product names, prices"]
+  end
+  N -->|"read = join 4 tables"| R1(["Order page"])
+  D -->|"read = 1 key lookup"| R1
+```
+
+- **Join at read time** (SQL): flexible and no duplicates, but each read does more work, and joins across shards are expensive.
+- **Denormalise at write time** (NoSQL): reads are one lookup, but a changed product name must be updated in every copy, or you accept that old orders keep the old name (often the right business answer anyway).
+
+## Transactions and consistency
+
+| Database | Atomic unit | Multi-row / multi-item transactions |
+| --- | --- | --- |
+| PostgreSQL, MySQL | Any set of statements | Full ACID with isolation levels up to serializable |
+| MongoDB | One document is always atomic | Multi-document ACID on replica sets (4.0) and sharded clusters (4.2) |
+| DynamoDB | One item | `TransactWriteItems` / `TransactGetItems`, up to 100 items, within one region |
+| Cassandra | One partition write | Lightweight transactions (`IF` conditions, Paxos) on a single partition |
+| Redis | One command | `MULTI`/`EXEC` and Lua scripts run atomically, with no rollback |
+
+Many NoSQL systems default to **eventual or tunable consistency** (BASE: basically available, soft state, eventually consistent). DynamoDB reads are eventually consistent unless you ask for `ConsistentRead`; Cassandra lets you choose `ONE`, `QUORUM` or `ALL` per query.
+
+## How it works: the same order in two databases
+
+Placing an order must decrement stock and create the order together, or not at all. In PostgreSQL that is a normal transaction across three tables.
+
+<Walkthrough
+  title="Place order in PostgreSQL: one transaction, three tables"
+  height={280}
+  nodes={[
+    { id: 'client', label: 'Mobile app', sub: 'checkout', x: 10, y: 50, kind: 'client' },
+    { id: 'api', label: 'Order service', sub: 'Go · pgx', x: 42, y: 50, kind: 'service' },
+    { id: 'pg', label: 'PostgreSQL', sub: 'primary', x: 84, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'api', label: 'POST /orders', detail: 'The user buys two units of SKU-7.' },
+    { from: 'api', to: 'pg', label: 'BEGIN', detail: 'The service opens a transaction. Everything until COMMIT is all or nothing.' },
+    { from: 'api', to: 'pg', label: 'UPDATE inventory SET stock=stock-2 ...', detail: 'The full statement adds WHERE sku = SKU-7 AND stock >= 2. The row is now locked against other buyers until this transaction ends.' },
+    { from: 'pg', to: 'api', label: 'UPDATE 1', tone: 'ok', detail: 'One row changed, so there was enough stock. UPDATE 0 would mean sold out, and the service would ROLLBACK.' },
+    { from: 'api', to: 'pg', label: 'INSERT INTO orders ... RETURNING id', detail: 'The order row is created with user_id = 42, and the database returns the new id 9001.' },
+    { from: 'api', to: 'pg', label: 'INSERT INTO order_items (9001, SKU-7, 2)', detail: 'The foreign key to orders is checked inside the same transaction.' },
+    { from: 'api', to: 'pg', label: 'COMMIT', detail: 'The commit record is written to the WAL and flushed. Other sessions now see the order and the lower stock at the same moment.' },
+    { from: 'pg', to: 'api', label: 'COMMIT ok', tone: 'ok', detail: 'If the service crashed before this point, Postgres would roll everything back automatically.' },
+    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', detail: 'Later, any new report (orders by city, by hour) is just another SQL query with joins.' },
+  ]}
+/>
+
+In DynamoDB with **single-table design**, every entity lives in one table with generic `PK` and `SK` keys chosen for the access patterns, and the cross-item guarantee comes from `TransactWriteItems`.
+
+<Walkthrough
+  title="Place order in DynamoDB: single table, TransactWriteItems"
+  height={280}
+  nodes={[
+    { id: 'client', label: 'Mobile app', sub: 'checkout', x: 10, y: 50, kind: 'client' },
+    { id: 'api', label: 'Order service', sub: 'AWS SDK', x: 42, y: 50, kind: 'service' },
+    { id: 'ddb', label: 'DynamoDB', sub: 'table: shop', x: 84, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'api', label: 'POST /orders', detail: 'Same purchase: two units of SKU-7 for user 42.' },
+    { from: 'api', to: 'api', label: 'build 3 items for table shop', detail: 'Order: PK USER#42, SK ORDER#9001. Line item: PK ORDER#9001, SK ITEM#SKU-7. Stock: PK PRODUCT#SKU-7, SK STOCK. Keys are designed so each later read is one Query.' },
+    { from: 'api', to: 'ddb', label: 'TransactWriteItems (3 actions)', detail: 'An Update on the stock item with ConditionExpression stock >= 2, plus two Puts with attribute_not_exists(PK). A ClientRequestToken makes retries idempotent.' },
+    { from: 'ddb', to: 'ddb', label: 'check conditions, commit all', detail: 'DynamoDB coordinates the items, which may live on different partitions. Either all three writes apply or none do. Transactional writes cost twice the normal write capacity.' },
+    { from: 'ddb', to: 'api', label: '200 OK', tone: 'ok', detail: 'Had stock been below 2, the call would fail with TransactionCanceledException and reason ConditionalCheckFailed.' },
+    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', detail: 'The write path is done, with no joins and no single primary to outgrow.' },
+    { from: 'client', to: 'api', label: 'GET /users/42/orders', detail: 'Order history is a planned access pattern, so it was built into the keys.' },
+    { from: 'api', to: 'ddb', label: 'Query PK=USER#42, SK begins_with ORDER#', detail: 'One Query reads a contiguous, sorted range in a single partition. A question nobody planned for, like orders by city, would need a new GSI or a full Scan.' },
+    { from: 'ddb', to: 'api', label: 'Items: [ORDER#9001, ...]', tone: 'ok', detail: 'Single-digit millisecond reads at any scale, in exchange for designing access patterns up front.' },
+  ]}
+/>
+
+## Scaling
+
+```mermaid
+%% Typical scaling paths
+flowchart LR
+  subgraph S ["Relational"]
+    direction TB
+    S1["Bigger machine"] --> S2["Read replicas"] --> S3["Partition tables"] --> S4["Shard: Vitess, Citus or app-level"]
+  end
+  subgraph Q ["NoSQL (DynamoDB, Cassandra)"]
+    direction TB
+    Q1["Choose partition key"] --> Q2["Add nodes or capacity"] --> Q3["Data rebalances automatically"]
+  end
+```
+
+- A single modern PostgreSQL or MySQL primary handles a lot: terabytes of data and tens of thousands of transactions per second with good indexing. Most products never outgrow it.
+- Relational databases scale **reads** easily (replicas) but **writes** need sharding, which breaks cross-shard joins and transactions unless you use a distributed SQL engine.
+- Partitioned NoSQL stores scale writes nearly linearly, **as long as the partition key spreads load evenly**. A hot key still melts one partition.
+
+## Choosing: a decision flow
+
+```mermaid
+%% A practical default-first decision path
+flowchart TD
+  A["New service needs a database"] --> B{"Need multi-row transactions, joins or ad hoc queries?"}
+  B -->|Yes| C{"Fits on one primary plus replicas?"}
+  C -->|Yes| PG["Relational: PostgreSQL or MySQL"]
+  C -->|No| DS["Distributed SQL or sharded SQL"]
+  B -->|No| D{"Main shape of the workload?"}
+  D -->|"Get/put by key at huge scale"| KV["Key-value: DynamoDB, Redis"]
+  D -->|"Self-contained objects, changing fields"| DOC["Document: MongoDB"]
+  D -->|"Massive append writes per key"| WC["Wide-column: Cassandra, ScyllaDB"]
+  D -->|"Deep relationship traversal"| GR["Graph: Neo4j"]
+  D -->|"Text relevance or similarity"| SE["Search or vector index next to a primary DB"]
+```
+
+## NewSQL and distributed SQL
+
+**Distributed SQL** databases keep SQL, schemas and ACID transactions, but split data into ranges replicated with consensus (Raft or Paxos) across many nodes.
+
+<Compare items={[
+  { title: 'Classic SQL', tagline: 'One primary, replicas', points: ['Simplest to run and reason about', 'Writes limited to one node', 'PostgreSQL, MySQL, Aurora'] },
+  { title: 'Distributed SQL', tagline: 'SQL over a sharded, replicated store', points: ['Automatic sharding and rebalancing', 'Serializable transactions across shards', 'Higher write latency (consensus round trips)', 'Spanner, CockroachDB, YugabyteDB, TiDB, Aurora DSQL'] },
+  { title: 'NoSQL', tagline: 'Access-pattern-first, partitioned', points: ['Predictable latency at huge scale', 'Limited joins and transactions', 'DynamoDB, Cassandra, MongoDB'] },
+]} />
+
+Google Spanner uses TrueTime (GPS and atomic clocks) to order transactions globally; CockroachDB and YugabyteDB use hybrid logical clocks instead.
+
+## Polyglot persistence
+
+Large systems rarely use one database. Each workload gets the store that fits it, and **change data capture** keeps the derived stores in sync with the source of truth.
+
+```mermaid
+%% One source of truth, several purpose-built views
+flowchart LR
+  API["Services"] -->|"orders, payments"| PG[("PostgreSQL")]
+  API -->|"sessions, carts"| RD[("Redis")]
+  API -->|"product images"| S3[("S3")]
+  PG -->|"CDC (Debezium)"| K[["Kafka"]]
+  K --> ES[("Elasticsearch: product search")]
+  K --> WH[("Warehouse: analytics")]
+  K --> VEC[("Vector index: recommendations")]
+```
+
+The cost is operational: more systems to run, monitor, secure and keep consistent. Add a store only when the primary database genuinely cannot serve the workload.
+
+## Advantages and disadvantages
+
+### Relational
+
+<ProsCons
+  pros={[
+    'ACID transactions across any rows and tables',
+    'Flexible ad hoc queries and joins for questions you did not plan for',
+    'Constraints and foreign keys keep data clean',
+    'Mature tooling, SQL skills are everywhere',
+  ]}
+  cons={[
+    'Horizontal write scaling needs sharding or a distributed SQL engine',
+    'Schema migrations on huge tables need care',
+    'Object-to-table mapping can be awkward for nested data',
+  ]}
+/>
+
+### NoSQL
+
+<ProsCons
+  pros={[
+    'Built-in partitioning: scale out writes and storage by adding nodes',
+    'Predictable low latency for known access patterns',
+    'Flexible or nested data models that match the application objects',
+    'Specialised models (graph, search, vector, time-series) do one job very well',
+  ]}
+  cons={[
+    'Access patterns must be designed up front; new queries can mean new tables or indexes',
+    'Duplicated data must be kept in sync by the application',
+    'Weaker or narrower transactions and consistency by default',
+    'Each product has its own query language and operational model',
+  ]}
+/>
+
+## Best practices
+
+- **Start with PostgreSQL or MySQL** unless you can name the requirement it cannot meet.
+- For NoSQL, **write down every access pattern first**, then design keys and indexes from them.
+- Choose a **partition key with high cardinality and even traffic** (user ID, order ID), never a status or a date alone.
+- Keep **one source of truth** and derive search, cache and analytics copies from it via CDC rather than dual writes.
+- Use `jsonb` in Postgres for genuinely flexible attributes before adding a separate document store.
+- Treat "schemaless" data as versioned: add a `schemaVersion` field and handle old shapes on read.
+
+## Real-world examples
+
+<Callout type="example">
+- **Discord** moved message storage from MongoDB to Cassandra, then to ScyllaDB, as it grew to trillions of messages.
+- **Amazon** retail runs heavily on DynamoDB; during Prime Day peaks DynamoDB serves over 100 million requests per second.
+- **Notion** and **Figma** stayed on PostgreSQL and sharded it horizontally rather than switching models.
+- **Instagram** keeps core data in sharded PostgreSQL and uses Cassandra for high-volume feeds and inbox data.
+- **LinkedIn** built graph services for its connection graph alongside relational and key-value stores.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Postgres keeps absorbing workloads**: pgvector for embeddings, `jsonb` for documents, and PostgreSQL 18 (September 2025) added asynchronous I/O and a built-in `uuidv7()` function. Databricks bought Neon and Snowflake bought Crunchy Data in 2025 to offer managed Postgres.
+- **Serverless distributed SQL**: Amazon Aurora DSQL was announced at re:Invent 2024 and became generally available in 2025, with active-active multi-region writes and PostgreSQL compatibility.
+- **DynamoDB global tables** gained a multi-region strong consistency option, announced in late 2024 and generally available in 2025.
+- **Redis license changes** led to the Linux Foundation fork **Valkey** in 2024; Redis 8 (2025) added an AGPL open-source option again.
+- **Vector search everywhere**: MongoDB Atlas, Elasticsearch, OpenSearch, Redis and Postgres all ship vector indexes, so a separate vector database is no longer the automatic choice.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A relational database is a **well-run library catalogue**: every book has one card, cross-references point between cards, and a librarian can answer any question by combining them, though it takes a moment. A NoSQL store is a set of **pre-packed lunch boxes**: each box holds exactly what one person needs, so handing it out is instant, but if the menu changes you must repack every box, and asking "which boxes contain cheese?" means opening all of them.
+</Callout>
+
+## Interview questions
+
+<QA q="When would you choose NoSQL over SQL?">
+When a concrete requirement favours it:
+
+- **Scale beyond one primary** for writes or storage, with simple key-based access (DynamoDB, Cassandra).
+- **Flexible, nested, fast-changing data** read as whole objects (MongoDB).
+- **A specialised query shape**: deep graph traversals (Neo4j), full-text relevance (Elasticsearch), similarity search (vector DB), high-rate metrics (time-series DB).
+- **Predictable single-digit millisecond latency** at any scale for known access patterns.
+
+If the workload needs ad hoc queries, joins and multi-row transactions and fits on one primary plus replicas, a relational database is the safer default.
+</QA>
+
+<QA q="What does single-table design in DynamoDB mean and why do people use it?">
+All entity types (users, orders, line items) share one table with generic keys like `PK` and `SK`. Keys are chosen so that each access pattern is one `Query` over one partition: for example `PK = USER#42` with `SK` values `PROFILE`, `ORDER#9001`, `ORDER#9002` returns a user and their orders in one call, sorted.
+
+It replaces joins with **pre-joined item collections**, reduces round trips and keeps latency flat at scale. The downside: it is hard to read, hard to change when new access patterns appear, and needs GSIs for alternative lookups.
+</QA>
+
+<QA q="Can NoSQL databases do transactions?">
+Many can, with limits. MongoDB supports multi-document ACID transactions (replica sets since 4.0, sharded clusters since 4.2). DynamoDB has `TransactWriteItems` and `TransactGetItems` for up to 100 items in one region. Cassandra offers lightweight transactions on a single partition using Paxos. Redis has `MULTI`/`EXEC` and Lua scripts.
+
+They are usually more expensive than normal operations (DynamoDB charges double capacity) and narrower than a relational database, so the data model should keep most writes inside one item or partition.
+</QA>
+
+<QA q="What are the trade-offs of denormalization?">
+Pros: reads become a single lookup with no joins, which is fast and works well across partitions.
+
+Cons: the same fact lives in several places, so updates must touch every copy (often asynchronously through events or streams), storage grows, and copies can drift. It works best for data that rarely changes after it is written, or where an old copy is acceptable, like the product name on a past order.
+</QA>
+
+<QA q="How do you scale a relational database when writes outgrow one machine?">
+1. First tune: indexes, query fixes, connection pooling, bigger hardware.
+2. Move read traffic to **replicas** and cache hot reads.
+3. **Partition** large tables to keep indexes and maintenance manageable.
+4. **Functional partitioning** (federation): split unrelated domains into separate databases.
+5. **Shard** by a key such as tenant or user ID, with Vitess (MySQL) or Citus (Postgres), or move to **distributed SQL** (CockroachDB, Spanner, YugabyteDB, Aurora DSQL).
+
+Each step adds complexity, so do them in this order.
+</QA>
+
+<QA q="What is NewSQL or distributed SQL and how is it different from NoSQL?">
+Distributed SQL keeps the relational model, SQL and ACID transactions, but stores data as ranges replicated with consensus across many nodes, so it scales out automatically. NoSQL usually gives up joins or general transactions to get scale.
+
+The price of distributed SQL is higher write latency (each commit needs a consensus round trip, more across regions) and more complex operations or higher cost. Examples: Google Spanner, CockroachDB, YugabyteDB, TiDB, Amazon Aurora DSQL.
+</QA>
+
+<QA q="What is polyglot persistence and what are its risks?">
+Using different databases for different workloads in one system: Postgres for orders, Redis for sessions, Elasticsearch for search, S3 for files, a warehouse for analytics.
+
+Risks: more systems to operate and secure, more skills needed, and keeping copies consistent. Mitigate with one clear source of truth per piece of data and **CDC** (Debezium plus Kafka) to update derived stores, instead of the application writing to several databases at once.
+</QA>
+
+<QA q="Is MongoDB schemaless? What does schema-on-read mean in practice?">
+Not really. MongoDB does not force a schema, so the schema moves into the application. Every reader must handle documents written by older code, which is schema-on-read.
+
+In practice teams add structure back: JSON Schema validators on collections, typed models in code, and a version field on documents with migration-on-read or background backfills.
+</QA>
+
+<Callout type="key">
+SQL vs NoSQL is a choice of **data model and trade-offs**, not old versus new. Relational gives you joins, constraints and transactions; NoSQL gives you access-pattern-driven speed and easy horizontal scale. In interviews, start from the access patterns and consistency needs, default to a relational database, and justify each specialised store you add.
+</Callout>

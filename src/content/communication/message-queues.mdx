@@ -1,0 +1,319 @@
+export const meta = {
+  title: 'Message Queues',
+  summary: 'A durable buffer between services: producers drop messages in, consumers process them later, and neither has to wait for the other.',
+  level: 'Core',
+  tags: ['Kafka', 'RabbitMQ', 'SQS', 'pub/sub', 'DLQ', 'delivery guarantees', 'outbox', 'consumer groups'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A message queue lets a **producer** hand off work to a **consumer** without waiting for it. The queue stores messages durably until someone processes and acknowledges them. That buys you **decoupling**, **spike absorption** and **reliable retries**, at the cost of eventual consistency and more moving parts.
+</Callout>
+
+## Definition
+
+A **message queue** is a communication mechanism where **producers** send messages, the **queue** buffers them, and **consumers** process them **asynchronously**. Producer and consumer never talk directly, so each can be deployed, scaled or restarted on its own.
+
+```mermaid
+%% The queue sits between producer and consumer, so neither waits on the other
+flowchart LR
+  P1[Order service] -->|publish| Q[("Queue / broker")]
+  P2[Checkout API] -->|publish| Q
+  Q -->|deliver| C1[Worker 1]
+  Q -->|deliver| C2[Worker 2]
+  C1 -. ack .-> Q
+  C2 -. ack .-> Q
+  Q -->|"after N failures"| DLQ[("Dead letter queue")]
+```
+
+## Why it matters
+
+- **Decoupling**: the producer does not need to know who consumes, how many consumers exist, or whether they are up right now.
+- **Smooth traffic spikes**: a flash sale produces 50k orders per second; the queue absorbs them and workers drain at their own pace (load levelling).
+- **Reliability**: messages are persisted, so a crashed consumer does not lose work.
+- **Asynchronous processing**: the user gets a fast response while slow work (emails, encoding, reports) runs in the background.
+- **Fault tolerance**: retries, acknowledgements and dead letter queues (DLQ) handle failures without custom plumbing.
+
+## How it works
+
+The basic lifecycle is **produce → durable store → consume → ack → delete** (or, in a log, advance the offset).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as Producer
+  participant B as Broker
+  participant C as Consumer
+  P->>B: Publish message
+  Note over B: Persist to disk and replicate
+  B-->>P: Publish confirm
+  B->>C: Deliver message
+  Note over B: Message invisible / unacked while in flight
+  C->>C: Process
+  C->>B: Ack
+  Note over B: Delete message (queue) or commit offset (log)
+  Note over B,C: No ack before timeout = redeliver, after N tries = DLQ
+```
+
+1. The **producer** publishes a message to a queue or topic.
+2. The **broker** writes it to durable storage (often replicated across nodes) and confirms.
+3. A **consumer** receives it. While in flight, it is hidden from other consumers (SQS visibility timeout, RabbitMQ unacked state).
+4. After processing, the consumer **acks**. The broker deletes the message, or in Kafka the consumer commits its offset.
+5. If no ack arrives in time, the message is **redelivered**. After too many failures it goes to the **DLQ** for inspection.
+
+## Types of messaging
+
+| Model | How it delivers | Systems | Typical use |
+| --- | --- | --- | --- |
+| Point-to-point | Each message goes to exactly one consumer from a pool | RabbitMQ, ActiveMQ, SQS | Order processing, background jobs |
+| Publish/subscribe | Each message is copied to every subscriber | Kafka, Google Pub/Sub, SNS | Logging, notifications, event fan-out |
+| Hybrid / streaming | Durable replayable log; consumer groups give queue semantics, many groups give pub/sub | Kafka, Pulsar | Event streaming, analytics, event sourcing |
+
+### Queue vs log
+
+<Compare items={[
+  { title: 'Queue (broker)', tagline: 'RabbitMQ, SQS, ActiveMQ', points: ['Message is deleted once acked', 'Broker tracks per-message state and routing', 'Flexible routing: exchanges, topics, priorities, delays', 'Scale consumers freely, any consumer takes any message', 'Best for task queues and work distribution'] },
+  { title: 'Log (stream)', tagline: 'Kafka, Pulsar, Kinesis, Redpanda', points: ['Messages are kept for a retention period, then expire', 'Consumers track their own offset and can replay', 'Order is guaranteed inside a partition', 'Parallelism is capped by partition count', 'Best for event streaming, analytics, many independent readers'] },
+]} />
+
+### Kafka anatomy
+
+```mermaid
+%% A topic is split into partitions; each partition is consumed by one member of a group
+flowchart LR
+  subgraph T ["Topic: orders"]
+    P0["Partition 0 · offsets 0..812"]
+    P1["Partition 1 · offsets 0..790"]
+    P2["Partition 2 · offsets 0..845"]
+  end
+  subgraph G1 ["Consumer group: billing"]
+    B1[Consumer A]
+    B2[Consumer B]
+  end
+  subgraph G2 ["Consumer group: analytics"]
+    A1[Consumer X]
+  end
+  Prod[Producer] -->|"key = orderId, hash(key) picks partition"| T
+  P0 --> B1
+  P1 --> B1
+  P2 --> B2
+  P0 --> A1
+  P1 --> A1
+  P2 --> A1
+```
+
+- A **topic** is split into **partitions**, each an append-only log replicated across **brokers**.
+- Each message has an **offset**, its position in the partition.
+- Inside one **consumer group**, each partition is assigned to exactly one consumer. Different groups read the same data independently.
+- More consumers than partitions means idle consumers, so partition count sets the maximum parallelism.
+
+## Key features
+
+- **Durability**: messages are written to disk and replicated (Kafka `acks=all`, RabbitMQ quorum queues).
+- **Ordering**: guaranteed only within a partition (Kafka) or FIFO queue / message group (SQS FIFO). Use a **partition key** such as `orderId` so all events for one entity stay in order.
+- **Acknowledgements**: the consumer confirms success; no ack means redelivery.
+- **Retry and DLQ**: failed messages are retried with backoff, then parked in a dead letter queue.
+- **Scalability**: add partitions, consumers and brokers.
+- **Security**: TLS in transit, SASL / IAM authentication, ACLs per topic or queue, encryption at rest.
+
+## Delivery guarantees
+
+| Guarantee | Meaning | How | Risk |
+| --- | --- | --- | --- |
+| At-most-once | Delivered zero or one time | Ack (or commit offset) before processing | Message loss on crash |
+| At-least-once | Delivered one or more times | Ack after processing, retry on failure | Duplicates, so consumers must be idempotent |
+| Exactly-once | Effect happens once | Kafka idempotent producer + transactions (read-process-write inside Kafka) | Only holds inside the system; side effects outside need idempotency |
+
+At-least-once plus an **idempotent consumer** is the practical default almost everywhere.
+
+### Idempotent consumer and outbox pattern
+
+Two classic problems: a consumer sees a duplicate, and a service must update its database **and** publish an event without one succeeding while the other fails (the dual-write problem).
+
+```mermaid
+%% Outbox: one local transaction, a relay publishes later, consumer dedupes
+flowchart LR
+  subgraph S ["Order service"]
+    API[Handler] -->|"single DB transaction"| DB[("orders + outbox tables")]
+  end
+  DB -->|"poll or CDC (Debezium)"| R[Outbox relay]
+  R -->|publish| K[("Kafka topic")]
+  K --> C[Payment consumer]
+  C -->|"seen messageId?"| D[("Processed IDs table")]
+  D -->|new| W[Charge card]
+  D -->|duplicate| X[Skip and ack]
+```
+
+- **Transactional outbox**: write the business row and an `outbox` row in the same local transaction. A relay (polling or change data capture like Debezium) publishes outbox rows to the broker. No lost events, no phantom events.
+- **Idempotent consumer**: store processed message IDs (or use natural keys and upserts) so a redelivered message has no extra effect.
+
+Here is the whole path end to end, with an Amazon SQS queue whose redrive policy sends a message to a DLQ after three failed receives:
+
+<Walkthrough
+  title="Order placed, outbox relay, retries and the dead letter queue"
+  height={360}
+  nodes={[
+    { id: 'user', label: 'Checkout UI', sub: 'browser', x: 9, y: 22, kind: 'client' },
+    { id: 'api', label: 'Order service', sub: 'POST handler', x: 32, y: 22, kind: 'service' },
+    { id: 'db', label: 'PostgreSQL', sub: 'orders + outbox', x: 32, y: 80, kind: 'db' },
+    { id: 'relay', label: 'Outbox relay', sub: 'polls every 500 ms', x: 58, y: 80, kind: 'worker' },
+    { id: 'queue', label: 'SQS queue', sub: 'maxReceiveCount=3', x: 62, y: 22, kind: 'queue' },
+    { id: 'worker', label: 'Payment worker', sub: 'consumer', x: 89, y: 22, kind: 'worker' },
+    { id: 'dlq', label: 'Dead letter queue', sub: 'orders-dlq', x: 89, y: 80, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'user', to: 'api', label: 'POST /orders', detail: 'The customer clicks Place order. The service must save the order and announce it, without risking one happening without the other.' },
+    { from: 'api', to: 'db', label: 'BEGIN; INSERT orders, outbox; COMMIT', detail: 'The order row and an OrderPlaced outbox row are written in one local transaction. Either both exist or neither does.' },
+    { from: 'api', to: 'user', label: '201 Created', tone: 'ok', detail: 'The user gets an answer right away. Payment happens asynchronously.' },
+    { from: 'relay', to: 'db', label: 'SELECT unsent FROM outbox', detail: 'The relay picks up new outbox rows. With CDC (Debezium) it would read the database log instead of polling.' },
+    { from: 'relay', to: 'queue', label: 'SendMessage OrderPlaced id=evt_91', detail: 'The relay publishes the event, then marks the outbox row as sent. If it crashes in between, it sends again later, so consumers must dedupe by id.' },
+    { from: 'queue', to: 'worker', label: 'ReceiveMessage (receive count 1)', detail: 'The worker receives the message. SQS hides it from other consumers for the visibility timeout.' },
+    { from: 'worker', to: 'worker', label: 'charge card: 503 from gateway', tone: 'bad', detail: 'The payment provider is down. The worker does not delete the message, so it is not acknowledged.' },
+    { from: 'queue', to: 'worker', label: 'redeliver (receive count 2, 3)', tone: 'warn', detail: 'After each visibility timeout the message becomes visible again and is retried. Both retries fail the same way.' },
+    { from: 'queue', to: 'dlq', label: 'receive count > 3: move to DLQ', tone: 'bad', detail: 'The redrive policy moves the message to orders-dlq instead of retrying forever, so it stops blocking the main queue.' },
+    { from: 'dlq', to: 'dlq', label: 'alarm: DLQ depth > 0', tone: 'warn', detail: 'An alert fires. After the provider recovers, an engineer redrives the message back to the main queue and it is processed once, thanks to the idempotent consumer.' },
+  ]}
+/>
+
+### Backpressure and consumer lag
+
+- **Consumer lag** is how far consumers are behind the newest message (Kafka: latest offset minus committed offset; SQS: `ApproximateAgeOfOldestMessage`). It is the main health metric for a queue.
+- Growing lag means consumers cannot keep up: scale consumers (up to partition count), add partitions, speed up processing or batch.
+- **Backpressure**: bounded queues, prefetch limits (RabbitMQ `basic.qos`), and `max.poll.records` stop a slow consumer from being flooded and stop memory blow-ups.
+- Alert on lag and on oldest-message age, not just on queue depth.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Loose coupling: services evolve and deploy independently',
+    'Absorbs traffic spikes and protects slow downstream systems',
+    'Reliable delivery with persistence, retries and DLQ',
+    'Easy horizontal scaling of consumers',
+    'Fan-out: one event feeds many independent consumers',
+  ]}
+  cons={[
+    'More infrastructure to run, monitor and secure',
+    'Eventual consistency: results are not immediate',
+    'Duplicates and out-of-order messages must be handled in code',
+    'Harder debugging: a request becomes a chain of async hops',
+    'Extra latency compared with a direct call',
+  ]}
+/>
+
+## Best practices
+
+- Default to **at-least-once delivery with idempotent consumers**.
+- Choose a **partition key** that keeps related events ordered and spreads load evenly; avoid hot keys.
+- Always configure a **DLQ** with alerting, and a way to replay from it.
+- Use **exponential backoff with jitter** on retries; do not hot-loop on a poison message.
+- Use the **outbox pattern** instead of writing to the DB and the broker separately.
+- Keep messages small; put large payloads in object storage and send a reference.
+- Version message schemas (Avro, Protobuf, JSON Schema with a schema registry).
+- Monitor **consumer lag**, oldest message age, DLQ size and redelivery rate.
+
+## Real-world examples
+
+<Callout type="example">
+- **E-commerce**: an order service publishes `OrderPlaced`; payment, inventory and notification services each consume it independently.
+- **Log pipeline**: application logs → Kafka → Logstash → Elasticsearch/Kibana (ELK).
+- **IoT**: millions of sensors publish over MQTT to a broker; backends subscribe to topics per device type.
+- **Video platform**: an upload drops a job into a queue; encoding workers transcode into multiple resolutions in parallel.
+</Callout>
+
+### Popular systems
+
+| System | Model | Notes |
+| --- | --- | --- |
+| RabbitMQ | Broker, AMQP | Rich routing (exchanges), quorum queues, streams |
+| Apache Kafka | Distributed log | High throughput, replay, stream processing |
+| Amazon SQS | Managed queue | Standard (at-least-once) and FIFO queues, zero ops |
+| Google Pub/Sub | Managed pub/sub | Global, push or pull subscriptions |
+| Azure Service Bus | Managed broker | Sessions, transactions, enterprise features |
+| ActiveMQ | Broker, JMS | Classic Java enterprise messaging |
+| NATS | Lightweight pub/sub | Very low latency; JetStream adds persistence |
+| Apache Pulsar | Log + queue | Separate compute and storage (BookKeeper), multi-tenant |
+
+## What's new
+
+<Callout type="trend">
+- **Kafka 4.0 (March 2025)** removed ZooKeeper entirely; clusters run in **KRaft** mode only. It also shipped early access to **Queues for Kafka (KIP-932, share groups)**, letting many consumers share one partition with per-message acks, so Kafka can act like a traditional work queue. It reached preview in Kafka 4.1 and became production-ready in Kafka 4.2 (2026).
+- **Diskless, object-storage Kafka**: Confluent acquired **WarpStream** in 2024 (Kafka-compatible, data stored directly in S3). **AutoMQ** and others take a similar approach, and **KIP-1150 (Diskless Topics)** proposes bringing this into Apache Kafka itself. The aim is to cut cross-zone replication cost.
+- **Redpanda** offers a Kafka-API-compatible broker written in C++ with no JVM, popular where low latency and simple ops matter.
+- **NATS JetStream** has grown as a lightweight option for persistence, key-value and streaming at the edge.
+</Callout>
+
+## Comparison with related concepts
+
+| | Message queue | Direct REST/gRPC call | Event stream |
+| --- | --- | --- | --- |
+| Coupling | Loose | Tight (caller waits) | Loose |
+| Response | Async, no immediate result | Sync, immediate result | Async |
+| Message lifetime | Until acked | None | Retention period, replayable |
+| Consumers per message | One (P2P) or many (pub/sub) | One | Many groups |
+| Best for | Background work, load levelling | Queries, user-facing reads | Analytics, event sourcing, fan-out |
+
+## Analogy
+
+<Callout type="analogy">
+A **post office**: you drop a letter (message) in the box and walk away. The post office (broker) stores and routes it. The recipient (consumer) picks it up when ready. A signed delivery receipt is the ack, and undeliverable letters go to the dead letter office, which is literally where the DLQ name comes from.
+</Callout>
+
+## Interview questions
+
+<QA q="What is a message queue and why would you use one?">
+A message queue is a durable buffer that lets producers send messages that consumers process asynchronously. You use one to **decouple** services, **absorb traffic spikes** (load levelling), make work **reliable** (persistence, retries, DLQ) and move slow work **off the request path** so users get fast responses.
+</QA>
+
+<QA q="Kafka vs RabbitMQ: how do they differ and when do you pick each?">
+- **Kafka** is a distributed **log**. Messages are retained for a period, consumers track offsets and can replay, ordering is per partition, and throughput is very high. Pick it for **event streaming**, analytics pipelines, event sourcing and many independent consumers of the same data.
+- **RabbitMQ** is a **message broker**. Messages are deleted after ack, it has flexible routing (direct, topic, fanout exchanges), priorities and per-message acks. Pick it for **task queues**, RPC-style work distribution and complex routing.
+
+Short version: Kafka for streams of events, RabbitMQ for jobs to be done. Kafka 4.x share groups narrow the gap somewhat.
+</QA>
+
+<QA q="Explain at-most-once, at-least-once and exactly-once delivery.">
+- **At-most-once**: ack before processing. Fast, but a crash loses the message.
+- **At-least-once**: ack after processing. Nothing is lost, but retries cause duplicates, so consumers must be idempotent.
+- **Exactly-once**: the effect happens once. Kafka achieves it inside Kafka with an **idempotent producer** (dedupes retries by producer ID and sequence number) and **transactions** (atomic read-process-write across topics and offsets). Once a side effect leaves Kafka (charging a card, sending an email) you need idempotency on that side too.
+</QA>
+
+<QA q="How do you make message processing reliable?">
+1. **Durable, replicated** storage on the broker (`acks=all`, quorum queues).
+2. **Publisher confirms** so the producer knows the write landed.
+3. **Ack after processing**, never before.
+4. **Retries with backoff**, then a **DLQ** for poison messages.
+5. **Idempotent consumers** to make duplicates harmless.
+6. **Outbox pattern** so DB writes and event publishing cannot diverge.
+7. Monitor lag, DLQ size and redelivery rates.
+</QA>
+
+<QA q="What is a dead letter queue and how should you handle it?">
+A DLQ is a separate queue where messages go after they fail processing a set number of times, or expire, or are rejected. It stops one **poison message** from blocking or endlessly looping in the main queue.
+
+Handle it by alerting on DLQ growth, logging the failure reason with the message, fixing the bug or bad data, and having a **redrive** tool to replay messages back into the main queue.
+</QA>
+
+<QA q="How do you scale a message queue system?">
+- **Partitions**: more partitions means more parallel consumers (Kafka, Kinesis shards).
+- **Consumer groups**: add consumers up to the partition count; each partition goes to one consumer in the group.
+- **Brokers**: add brokers and rebalance partitions to spread storage and network load.
+- **Batching and compression** on producers and consumers.
+- Choose keys that spread load evenly; one hot key pins everything to one partition.
+- For RabbitMQ: shard across queues, use quorum queues or streams, and tune prefetch.
+</QA>
+
+<QA q="How do you keep messages in order?">
+Global ordering does not scale, so order **per key**. Use the entity ID (for example `orderId`) as the partition key: all events for that order land in one partition and are consumed in sequence by one consumer. In SQS FIFO use a `MessageGroupId`. Beware that retries can reorder messages unless the producer is idempotent (Kafka `enable.idempotence=true` keeps order during retries).
+</QA>
+
+<QA q="When should you not use a message queue?">
+- When the caller needs an **immediate answer** (login, reading a product page).
+- Simple systems where a direct call is enough and the extra infrastructure adds only cost.
+- When **strong consistency** across steps is required and eventual consistency is unacceptable.
+- Very low-latency paths where an extra hop and persistence cost too much.
+</QA>
+
+<Callout type="key">
+Message queue = **durable async buffer between services**. In interviews, cover queue vs log (RabbitMQ vs Kafka), delivery guarantees with idempotent consumers, ordering by partition key, DLQ and retries, the outbox pattern, and scaling through partitions and consumer groups while watching consumer lag.
+</Callout>

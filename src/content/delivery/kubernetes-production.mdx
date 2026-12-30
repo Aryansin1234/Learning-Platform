@@ -1,0 +1,550 @@
+export const meta = {
+  title: 'Running Kubernetes in Production',
+  summary: 'Requests, limits and QoS, HPA, VPA, cluster autoscaling and KEDA, PodDisruptionBudgets, topology spread and multi-AZ, Helm vs Kustomize, multi-tenancy and network policies, zero-downtime cluster upgrades, cost, observability and a production-ready Deployment.',
+  level: 'Advanced',
+  tags: ['Kubernetes', 'QoS', 'HPA', 'VPA', 'Cluster Autoscaler', 'Karpenter', 'KEDA', 'PodDisruptionBudget', 'topology spread', 'Helm', 'Kustomize', 'NetworkPolicy', 'multi-tenancy', 'cluster upgrades'],
+  order: 11,
+};
+
+<Callout type="tldr">
+Getting a Deployment running on Kubernetes takes an afternoon. Keeping it **available, secure and affordable** takes deliberate settings: honest **requests and limits** (they decide scheduling, QoS and eviction), **autoscaling at two levels** (pods with HPA, VPA or KEDA, and nodes with Cluster Autoscaler or Karpenter), **PodDisruptionBudgets** and **topology spread** across zones so maintenance and zone failures do not take the service down, **namespaces, RBAC, quotas and network policies** for multi-tenancy, a repeatable way to **package** config (Helm or Kustomize), and a **zero-downtime upgrade** process for the cluster itself. The defaults are not production defaults.
+</Callout>
+
+## Definition
+
+**Running Kubernetes in production** means operating clusters so that workloads meet their SLOs through normal events: deploys, traffic spikes, node failures, zone outages, cluster upgrades and noisy neighbours, at an acceptable cost.
+
+Kubernetes fundamentals (architecture, Pods, Deployments, Services, probes, the basics of requests and autoscaling) are covered in [Containers & Kubernetes](#/architecture-ops/containers-kubernetes). This page goes deeper on the production concerns interviewers and on-call engineers care about.
+
+## Why it matters
+
+- **Most outages are self-inflicted**: a node drain evicting every replica at once, a pod OOM-killed because limits were guessed, a rollout that removed old pods before new ones were ready.
+- **Disruptions are constant**: autoscalers remove nodes, upgrades replace nodes, spot instances are reclaimed. Workloads must expect to be moved.
+- **Shared clusters need isolation**: without quotas and network policies, one team's bug can starve or reach another team's services.
+- **Cost scales with mistakes**: inflated requests leave nodes mostly idle while the bill grows.
+
+## Resources: requests, limits and QoS
+
+- **Request**: what the scheduler reserves on a node. A pod is placed only on a node with enough unreserved capacity. It is a guarantee under contention.
+- **Limit**: a hard cap enforced at runtime. Exceeding the **memory** limit gets the container **OOM-killed**. Exceeding the **CPU** limit gets it **throttled** (it is not killed).
+
+Requests and limits determine the pod's **Quality of Service class**, which decides who is evicted first when a node runs low on memory:
+
+| QoS class | Rule | Eviction priority | Use for |
+| --- | --- | --- | --- |
+| Guaranteed | Every container has requests equal to limits for both CPU and memory | Evicted last | Latency-critical services, databases |
+| Burstable | At least one request or limit set, but not Guaranteed | Middle, ranked by usage above request | Most stateless services |
+| BestEffort | No requests or limits at all | Evicted first | Never in production, except truly disposable jobs |
+
+Practical guidance that most production teams converge on:
+
+- **Always set memory requests and limits**, usually equal or close. Memory is not compressible; overcommitting it leads to OOM kills and evictions.
+- **Always set CPU requests.** They drive scheduling and the CPU share under contention.
+- **Be careful with CPU limits.** CFS throttling works in short periods, so a multi-threaded service can be throttled and see latency spikes even when average CPU use is low. Many teams omit CPU limits for latency-sensitive services, or set them well above requests, and enforce fairness with requests and quotas instead. Others keep them for predictability in multi-tenant clusters. Know the trade-off.
+- **Size from data**, not guesses: start from observed usage percentiles (VPA in recommendation mode is useful), then revisit.
+- **Language runtimes must respect limits**: modern JVMs read container memory limits, but heap settings (for example `MaxRAMPercentage`) still need headroom for off-heap memory. Go services may benefit from setting `GOMEMLIMIT` and aligning `GOMAXPROCS` with the CPU allotment.
+- **Use PriorityClasses** so critical workloads preempt less important ones when capacity is short.
+
+## Autoscaling at two levels
+
+```mermaid
+flowchart TB
+  subgraph Pods["Pod-level autoscaling"]
+    HPA["HPA · replicas from CPU, memory, custom metrics"]
+    KEDA["KEDA · replicas from queue lag, events, scale to zero"]
+    VPA["VPA · right-size requests"]
+  end
+  subgraph Nodes["Node-level autoscaling"]
+    CA["Cluster Autoscaler · node groups"]
+    KAR["Karpenter · provisions fitting nodes"]
+  end
+  MS["metrics-server / Prometheus adapter"] --> HPA
+  SRC["Kafka, SQS, Redis, cron, HTTP"] --> KEDA
+  KEDA -->|"drives"| HPA
+  HPA -->|"more pods"| PEND["Pending pods"]
+  PEND --> CA
+  PEND --> KAR
+  CA -->|"add or remove nodes"| CL["Cluster capacity"]
+  KAR -->|"add or consolidate nodes"| CL
+```
+
+### Horizontal Pod Autoscaler (HPA)
+
+HPA adjusts replica count so a metric approaches a target: `desired = ceil(current * currentMetric / targetMetric)`. Metrics can be resource (CPU, memory relative to **requests**), custom (requests per second from Prometheus via an adapter) or external.
+
+- CPU utilisation is measured **against requests**, so wrong requests make HPA wrong too.
+- Use the `behavior` field to scale up fast and scale down slowly, avoiding flapping.
+- HPA reacts to load; it does not anticipate it. For predictable peaks, schedule a higher `minReplicas` ahead of time.
+- Memory is a poor HPA signal for most runtimes, since memory rarely drops when load does.
+
+### Vertical Pod Autoscaler (VPA)
+
+VPA recommends or applies new requests based on observed usage. Modes range from recommendation only to automatically updating pods. Historically, applying a new size meant **recreating the pod**; Kubernetes has been adding **in-place pod resize** in recent releases, which reduces that disruption. Do not let VPA and HPA both act on the **same** resource metric for the same workload; a common pattern is HPA on CPU or custom metrics and VPA in recommendation mode for sizing.
+
+### Event-driven autoscaling with KEDA
+
+KEDA (a CNCF graduated project) scales workloads from external event sources: Kafka consumer lag, queue length in SQS or RabbitMQ, Redis lists, Prometheus queries, cron schedules and many more. It manages an HPA under the hood and adds **scale to zero** and back. It is the usual choice for queue consumers, where CPU says little about backlog.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: order-consumer
+spec:
+  scaleTargetRef:
+    name: order-consumer
+  minReplicaCount: 0
+  maxReplicaCount: 50
+  triggers:
+    - type: kafka
+      metadata:
+        bootstrapServers: kafka:9092
+        consumerGroup: order-consumer
+        topic: orders
+        lagThreshold: "500"
+```
+
+Note that useful consumer parallelism is capped by the number of partitions (see [Kafka Deep Dive](#/communication/kafka-deep-dive)).
+
+### Node autoscaling
+
+- **Cluster Autoscaler** watches for pods that are **Pending** because nothing fits, and grows a matching node group. It removes nodes whose pods can be moved elsewhere. It works with predefined node groups.
+- **Karpenter** (originally from AWS, now also used on other clouds) provisions nodes directly, choosing instance types that fit the pending pods, and **consolidates** by replacing underused nodes with cheaper ones. It handles mixed spot and on-demand capacity well.
+- Both **respect PodDisruptionBudgets** when removing nodes, which is one more reason to set them.
+- Node scale-up takes minutes. For bursty traffic, keep headroom: slightly higher HPA targets, or low-priority **placeholder pods** that are preempted to make room instantly.
+
+<KeyNumbers items={[
+  { value: '15 s', label: 'Default HPA sync period for evaluating metrics' },
+  { value: 'minutes', label: 'Typical time for a new node to join and become Ready' },
+  { value: '3', label: 'Minimum replicas for a multi-AZ service that should survive a zone loss' },
+  { value: '~14 months', label: 'Approximate support window for each Kubernetes minor release upstream' },
+]} />
+
+## Surviving disruptions
+
+### PodDisruptionBudgets
+
+A **PodDisruptionBudget (PDB)** limits **voluntary** disruptions: node drains, autoscaler scale-down, upgrades. The eviction API refuses to evict a pod if that would violate the budget, so a drain waits.
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkout
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: checkout
+```
+
+- Prefer `maxUnavailable: 1` (or a percentage) over `minAvailable` equal to the replica count, which blocks drains forever and stalls upgrades.
+- PDBs do **not** protect against involuntary disruptions (node crash, kernel panic, zone outage). Replicas and spreading do.
+- A PDB with a single-replica Deployment either blocks all drains or protects nothing. Run at least two replicas.
+- Consider `unhealthyPodEvictionPolicy: AlwaysAllow` so already broken pods do not block a drain.
+
+### Topology spread and anti-affinity
+
+Three replicas on the same node or zone is a single point of failure. Use **topology spread constraints** to distribute replicas across zones and nodes:
+
+- `topologyKey: topology.kubernetes.io/zone` spreads across availability zones.
+- `topologyKey: kubernetes.io/hostname` spreads across nodes.
+- `maxSkew` sets the allowed imbalance; `whenUnsatisfiable: DoNotSchedule` makes it a hard rule, `ScheduleAnyway` a preference.
+
+**Pod anti-affinity** is the older tool ("do not put two of these on the same node"). It works but scales poorly in large clusters and is all-or-nothing; topology spread is generally preferred for even distribution. Node **affinity**, **taints and tolerations** steer pods to specific hardware (GPU nodes, spot pools) and keep others off it.
+
+### Multi-AZ design
+
+- Run node pools in **at least three zones** so a zone loss removes a third of capacity, not half.
+- **Spread replicas** across zones and size so the remaining zones can carry the load: if each zone runs a third of the pods, the others need headroom to absorb the lost third (or the autoscaler must be able to add it fast, which may fail during a regional capacity crunch).
+- **Stateful workloads**: block volumes are usually zonal, so a pod with a volume can only reschedule in its zone. Use replicated data stores across zones instead of relying on one volume. Use `WaitForFirstConsumer` volume binding so volumes are created in the zone where the pod lands.
+- **Cross-zone traffic costs money** on most clouds. Topology-aware routing for Services can prefer same-zone endpoints when traffic is balanced across zones.
+- For multi-region, run separate clusters per region with global traffic management; one cluster stretched across regions is fragile. See [Multi-Region](#/architecture-ops/multi-region).
+
+## A production-ready Deployment
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: payments
+  labels:
+    app: checkout
+spec:
+  replicas: 3                      # HPA owns this after creation
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0            # never drop below desired capacity during rollout
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      serviceAccountName: checkout
+      automountServiceAccountToken: false
+      priorityClassName: business-critical
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: checkout
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: checkout
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          image: registry.example.com/checkout@sha256:5d1e...   # pinned by digest
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              memory: 512Mi        # no CPU limit to avoid throttling, fairness via requests
+          env:
+            - name: GOMEMLIMIT
+              value: "450MiB"
+          envFrom:
+            - secretRef:
+                name: checkout-secrets
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "10"]   # let endpoints and load balancers deregister
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+```
+
+Why each part is there:
+
+- **maxUnavailable: 0 with surge**: rollouts add new pods before removing old ones, so capacity never drops.
+- **Digest-pinned image**: the exact bytes that passed CI run in production (see [Supply Chain Security](#/security/supply-chain-security)).
+- **Three probes with different jobs**: startup protects slow boots, readiness gates traffic, liveness restarts only truly stuck processes. Liveness must not check dependencies, or a database blip restarts the whole fleet.
+- **preStop sleep plus grace period**: endpoint removal propagates asynchronously, so the pod keeps serving briefly while load balancers stop sending to it, then drains in-flight requests on SIGTERM. See [Graceful Shutdown](#/delivery/graceful-shutdown).
+- **Spread across zones and nodes**, a **PDB** (above), and a **PriorityClass**.
+- **Security context**: non-root, read-only filesystem, no capabilities, default seccomp, no auto-mounted token unless needed.
+- **HPA owns replicas**: pair the Deployment with an HPA (minReplicas 3, scale up fast, scale down after a stabilization window); when HPA manages a Deployment, avoid re-applying a fixed `replicas` from GitOps on every sync; many teams omit the field after creation.
+
+## Packaging: Helm vs Kustomize
+
+| Aspect | Helm | Kustomize |
+| --- | --- | --- |
+| Model | Templates plus values, packaged as charts | Plain YAML base plus overlays and patches |
+| Logic | Go templating, conditionals, loops | No templating, declarative patches |
+| Distribution | Chart repositories and OCI registries, versioned releases | Directories in Git |
+| Lifecycle | Install, upgrade, rollback, hooks | None itself; relies on kubectl or GitOps |
+| Strength | Reusable third-party software, many configurable options | Readable environment differences for your own apps |
+| Weakness | Templates get hard to read, YAML-in-strings errors | Repetitive for highly parameterised apps |
+
+Common practice: install **third-party** components (ingress controllers, cert-manager, Prometheus) from **Helm charts**, and manage **your own services** with Kustomize overlays (base, staging, production) or a small internal Helm chart. GitOps tools such as Argo CD and Flux render either and apply the result (see [GitOps](#/delivery/gitops)). Whatever you choose, **render and diff** in CI so reviewers see the actual manifests that will change.
+
+## Namespaces and multi-tenancy
+
+```mermaid
+flowchart TB
+  subgraph Cluster["Shared cluster"]
+    subgraph NSA["namespace: payments"]
+      QA1["ResourceQuota + LimitRange"]
+      RA["RBAC: payments-team"]
+      PA["Pods"]
+    end
+    subgraph NSB["namespace: search"]
+      QB["ResourceQuota + LimitRange"]
+      RB["RBAC: search-team"]
+      PB["Pods"]
+    end
+    NP["NetworkPolicies · default deny"]
+    ADM["Admission policy · Pod Security, Kyverno or Gatekeeper"]
+  end
+  NP --- NSA
+  NP --- NSB
+  ADM --- NSA
+  ADM --- NSB
+```
+
+Namespaces are the unit of soft multi-tenancy. On their own they isolate nothing; you add controls per namespace:
+
+- **RBAC**: teams get roles scoped to their namespaces; cluster-wide permissions are rare and audited.
+- **ResourceQuota**: caps total CPU, memory, pods, load balancers and storage per namespace, so one team cannot consume the cluster.
+- **LimitRange**: default and maximum requests and limits per container, so pods without resources do not slip in as BestEffort.
+- **Pod Security Admission**: enforce the `restricted` or `baseline` standard per namespace (no privileged containers, no host networking).
+- **Policy engines** such as Kyverno or OPA Gatekeeper enforce organisation rules: required labels, image registries allow-list, digest pinning, mandatory probes and PDBs.
+- **Node isolation** for sensitive tenants with taints, tolerations and dedicated node pools.
+
+Namespaces share the kernel, control plane and CRDs. For **hostile** tenants (customer code, different security domains) use **separate clusters**, or stronger isolation such as sandboxed runtimes (gVisor, Kata Containers) or virtual control planes (for example vcluster). Many organisations choose a middle path: a few clusters per environment and business area, many namespaces inside. See [Platform Engineering](#/architecture-ops/platform-engineering).
+
+## Network policies
+
+By default every pod can talk to every pod in the cluster. A **NetworkPolicy** selects pods and allows specific ingress and egress; once a pod is selected by any policy for a direction, everything not allowed is denied. Policies are enforced by the CNI plugin (for example Calico or Cilium), so check that yours supports them.
+
+```yaml
+# 1. Default deny for the namespace
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+# 2. Allow checkout to receive from the gateway and reach its DB and DNS
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: checkout
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels: { app: checkout }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: gateway }
+      ports: [{ port: 8080 }]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app: payments-db }
+      ports: [{ port: 5432 }]
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+```
+
+Forgetting the **DNS egress rule** is the classic mistake after enabling default deny. NetworkPolicy works at layers 3 and 4; for identity-based authorisation and mTLS between services, add a service mesh or Cilium's layer 7 policies (see [Service Mesh](#/architecture-ops/service-mesh) and [Zero Trust](#/security/zero-trust)).
+
+## Zero-downtime cluster upgrades
+
+Kubernetes releases several minor versions a year and each is supported upstream for a limited time, so upgrades are routine, not rare. The order matters: **control plane first, then nodes**, one minor version at a time, because kubelets may lag the API server by a limited number of minor versions but never be newer.
+
+Before an upgrade:
+
+- **Check deprecated and removed APIs** in your manifests and charts (tools such as Pluto or kubent scan for them), and read the release notes.
+- **Upgrade add-ons** (CNI, CSI drivers, ingress controllers, autoscalers) to versions compatible with the target.
+- **Rehearse on a staging cluster** with the same add-ons.
+- Make sure every workload has **multiple replicas, PDBs, readiness probes and graceful shutdown**, because node upgrades are a fleet-wide drain.
+
+Node upgrade strategies:
+
+- **Surge upgrade in place**: the managed node group adds a new node at the new version, cordons and drains an old one, and repeats. Control speed with max surge and max unavailable settings.
+- **Blue-green node pools**: create a new node pool at the new version, cordon the old pool, drain it gradually, and delete it once empty. Easy rollback (uncordon the old pool) at the cost of temporary double capacity.
+- **Blue-green clusters**: build an entirely new cluster and shift traffic at the load balancer or DNS. Most expensive but safest for big jumps, and also a test of your disaster recovery.
+
+<Walkthrough
+  title="Upgrading a node pool with zero downtime"
+  height={420}
+  nodes={[
+    { id: 'op', label: 'Platform engineer', sub: 'upgrade runbook', x: 10, y: 14, kind: 'user' },
+    { id: 'cp', label: 'Control plane', sub: 'upgraded first', x: 45, y: 14, kind: 'service' },
+    { id: 'old', label: 'Old node pool', sub: 'previous version', x: 20, y: 60, kind: 'worker' },
+    { id: 'new', label: 'New node pool', sub: 'target version', x: 72, y: 60, kind: 'worker' },
+    { id: 'pdb', label: 'PDB checkout', sub: 'maxUnavailable 1', x: 45, y: 92, kind: 'db' },
+    { id: 'lb', label: 'Load balancer', sub: 'ready endpoints only', x: 88, y: 20, kind: 'lb' },
+  ]}
+  steps={[
+    { from: 'op', to: 'cp', label: 'upgrade control plane one minor', detail: 'Deprecated APIs were removed from manifests beforehand. Existing kubelets keep working because they are within the supported version skew.' },
+    { from: 'op', to: 'new', label: 'create new pool at target version', detail: 'Same labels and taints as the old pool, spread across three zones. Capacity is added before any pod moves.' },
+    { from: 'op', to: 'old', label: 'cordon all old nodes', tone: 'warn', detail: 'Cordoning stops new pods landing on old nodes, but running pods are untouched.' },
+    { from: 'old', to: 'pdb', label: 'drain node 1: evict checkout pod', detail: 'The eviction API checks the PDB. Two of three checkout pods remain ready, so one eviction is allowed.' },
+    { from: 'old', to: 'pdb', label: 'second eviction refused', tone: 'bad', detail: 'Another checkout pod is on node 1 too. The PDB would be violated, so the drain waits instead of dropping capacity.' },
+    { from: 'new', to: 'lb', label: 'replacement pod ready', tone: 'ok', detail: 'The new pod passes readiness on the new pool and is added to endpoints. The PDB budget frees up and the drain continues.' },
+    { from: 'old', to: 'old', label: 'preStop, SIGTERM, drain requests', detail: 'Evicted pods stop receiving traffic, finish in-flight requests within the grace period and exit cleanly.' },
+    { from: 'op', to: 'old', label: 'delete empty old pool', tone: 'ok', detail: 'After all nodes drain and error rates stayed flat, the old pool is deleted. Rollback until now was uncordoning it.' },
+  ]}
+/>
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant D as kubectl drain
+  participant API as API server
+  participant P as Pod
+  participant EP as Endpoints controller
+  participant LB as Load balancer
+  D->>API: cordon node
+  D->>API: evict pod, PDB allows
+  API->>P: set deletionTimestamp
+  API->>EP: pod terminating, remove endpoint
+  EP->>LB: update targets
+  P->>P: preStop sleep 10s
+  P->>P: SIGTERM, finish in-flight requests
+  P-->>API: exit 0
+  API->>API: ReplicaSet creates replacement elsewhere
+```
+
+## Cost
+
+- **Requests drive cost**: nodes are sized for the sum of requests, not actual usage. Inflated requests are the biggest source of waste. Track the gap between requested and used per namespace.
+- **Right-size** with VPA recommendations or tools that analyse usage, and review regularly.
+- **Bin packing and consolidation**: Karpenter consolidation or Cluster Autoscaler scale-down removes underused nodes; PDBs that are too strict block it.
+- **Spot or preemptible nodes** for stateless, fault-tolerant workloads, with diverse instance types and graceful handling of termination notices.
+- **Scale to zero** non-production environments and event-driven consumers (KEDA) when idle.
+- **Watch hidden costs**: cross-zone data transfer, load balancers per Service, persistent volumes left behind, oversized logs.
+- **Showback**: allocate cost per namespace or team with tools such as OpenCost or Kubecost, so owners see what they spend. See [FinOps & Cost](#/architecture-ops/finops-cost).
+
+## Observability
+
+- **Cluster metrics**: kube-state-metrics (desired vs actual state, pending pods, restarts) plus node exporter and cAdvisor metrics, scraped by Prometheus or a managed equivalent.
+- **Golden signals per service**: latency, traffic, errors, saturation, tied to SLOs (see [SLOs & Error Budgets](#/architecture-ops/slo-error-budgets)).
+- **Alerts that matter**: pods restarting or OOM-killed, CPU throttling ratio, Pending pods, HPA at max replicas, PDBs with zero allowed disruptions for a long time, certificate expiry, node NotReady.
+- **Logs**: collected by a node agent (Fluent Bit, Vector or the OpenTelemetry Collector) and shipped with Kubernetes metadata.
+- **Traces**: OpenTelemetry instrumentation with resource attributes for namespace, pod and deployment version.
+- **Events and audit logs**: Kubernetes events expire quickly, so export them; API audit logs show who changed what. See [Monitoring](#/architecture-ops/monitoring) and [Observability Pipelines](#/architecture-ops/observability-pipelines).
+
+## Real-world examples
+
+<Callout type="example">
+- **Managed Kubernetes** services (Amazon EKS, Google GKE, Azure AKS) run the control plane for you and offer node pool surge upgrades, but node configuration, add-ons, workloads and upgrade timing remain your job.
+- **Karpenter** was open-sourced by AWS and is widely used for fast, cost-aware node provisioning and consolidation.
+- **KEDA** began as a collaboration between Microsoft and Red Hat and is now a CNCF graduated project used for queue-driven scaling.
+- **Policy engines** such as Kyverno and OPA Gatekeeper are commonly used to enforce production standards like required probes, resource requests and approved registries.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Self-healing, rolling updates and autoscaling built into the platform',
+    'Declarative config enables GitOps, review and reproducible environments',
+    'PDBs and topology spread make maintenance and zone failures non-events',
+    'Good bin packing and spot usage can cut compute cost significantly',
+    'One platform for services, jobs, consumers and GPU workloads',
+  ]}
+  cons={[
+    'Many settings are unsafe by default and must be added deliberately',
+    'Frequent upgrades and add-on compatibility are ongoing work',
+    'Namespaces give only soft isolation, hard multi-tenancy needs more',
+    'Misconfigured requests and limits cause OOM kills, throttling or waste',
+    'Large surface area: networking, storage, security and observability each need expertise',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use** when you run many services, need consistent deploys and autoscaling across teams, want portability, or need long-running processes, GPUs and custom networking.
+- **Use** with a platform team, or with a managed service and a paved-road template.
+- **Avoid** for a handful of simple services or a small team without platform capacity; serverless or managed containers may be cheaper in total effort (see [Deploying to Edge & Serverless Platforms](#/delivery/edge-serverless-deployment)).
+- **Avoid** stretching one cluster across regions; use one cluster per region.
+
+## Best practices
+
+- **Set requests for everything**, memory limits always, CPU limits deliberately.
+- **At least three replicas across three zones** for anything user-facing, with a PDB of `maxUnavailable: 1`.
+- **Rollouts with surge and maxUnavailable 0**, readiness gates, graceful shutdown.
+- **Default-deny network policies** and Pod Security `restricted` where possible.
+- **Render and diff manifests in CI**; deploy through GitOps.
+- **Upgrade regularly**, one minor version at a time, rehearsed in staging.
+
+## Common pitfalls
+
+- **No requests**, so pods are BestEffort and evicted first under pressure.
+- **Tight CPU limits** causing throttling and tail latency spikes while average CPU looks fine.
+- **PDB equal to replica count**, blocking every drain and stalling upgrades.
+- **Liveness probes that call the database**, causing cascading restarts during a database blip.
+- **No preStop delay**, so pods exit before load balancers stop sending traffic, producing 502s during every rollout.
+- **Default deny without DNS egress**, breaking every service at once.
+- **Skipping upgrades** until a version is out of support, then facing several jumps at once.
+
+## What's new
+
+<Callout type="trend">
+- **In-place pod resource resize** has been maturing in recent Kubernetes releases, making vertical scaling less disruptive.
+- **Gateway API** is the successor to Ingress for traffic routing, with role-oriented resources and built-in support for weighted traffic splitting.
+- **Sidecar containers** are now a native concept (init containers with a restart policy), fixing long-standing ordering problems for proxies and log agents at startup and shutdown.
+- **Dynamic Resource Allocation (DRA)** improves how GPUs and other accelerators are requested and shared, important for AI workloads.
+- **Karpenter-style provisioning** and **automatic modes** in managed services take more of node management off teams' hands.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Helm', tagline: 'Templates plus values', points: ['Best for third-party software', 'Install, upgrade and rollback lifecycle', 'Powerful but templates get complex', 'Distributed as versioned charts'] },
+  { title: 'Kustomize', tagline: 'Base plus overlays', points: ['Plain YAML, no templating', 'Clear diffs between environments', 'Built into kubectl', 'Repetitive for many parameters'] },
+  { title: 'HPA vs VPA vs KEDA', tagline: 'Three pod autoscalers', points: ['HPA: more replicas from metrics', 'VPA: right-size requests per pod', 'KEDA: event-driven, scale to zero', 'Node autoscaler adds capacity for all three'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A production cluster is like **running an airport**. Requests are reserved gates: the scheduler will not send a plane to a gate that is already booked. Limits are the weight limit on the runway: exceed memory and you are towed off (OOM kill). Autoscaling is opening more gates (HPA) and building more terminal space (node autoscaler). A PodDisruptionBudget is the rule that only one gate per airline closes for maintenance at a time. Topology spread is making sure an airline's flights use several terminals, so one terminal fire does not ground them all. Network policies are security checkpoints between terminals, and upgrades are renovating terminals one at a time while flights keep running.
+</Callout>
+
+## Interview questions
+
+<QA q="Explain requests, limits and QoS classes, and how they affect scheduling and eviction.">
+Requests are reservations used by the scheduler: a pod only lands on a node with enough unreserved capacity. Limits are runtime caps: exceeding memory gets the container OOM-killed, exceeding CPU gets it throttled. QoS is derived from them: **Guaranteed** (requests equal limits for CPU and memory in all containers), **Burstable** (some set), **BestEffort** (none). Under node memory pressure the kubelet evicts BestEffort first, then Burstable pods using the most above their requests, and Guaranteed last. HPA CPU utilisation is also measured relative to requests, so bad requests break autoscaling too.
+</QA>
+
+<QA q="Why might you not set CPU limits on a latency-sensitive service?">
+CPU limits are enforced by CFS quota over short periods (100 ms by default). A multi-threaded process can use its whole quota early in a period and then be throttled for the rest, adding latency spikes even when average utilisation is low. Without a limit the container can use idle CPU on the node, while its **request** still guarantees its share under contention. The trade-off is less predictability and potential noisy-neighbour effects, so teams that drop CPU limits still set accurate requests, use quotas per namespace, and monitor throttling and node saturation. Memory limits should still be set.
+</QA>
+
+<QA q="How do HPA, VPA, KEDA and the cluster autoscaler work together?">
+HPA changes replica counts from metrics such as CPU relative to requests or requests per second. KEDA feeds external event metrics (queue lag, stream lag, cron) into an HPA and adds scale to zero. VPA adjusts the requests of each pod, usually in recommendation mode alongside HPA, and should not act on the same metric HPA uses. When new pods cannot fit, they go Pending, and the node autoscaler (Cluster Autoscaler or Karpenter) adds nodes; when nodes are underused it drains and removes them, respecting PDBs. Pod scaling is seconds, node scaling is minutes, so keep headroom for bursts.
+</QA>
+
+<QA q="What is a PodDisruptionBudget and what does it not protect against?">
+A PDB limits how many pods of a set can be down due to **voluntary** disruptions at once: drains, autoscaler scale-down, upgrades. Evictions that would violate it are refused and retried, so maintenance proceeds slowly instead of taking the service down. It does not protect against **involuntary** disruptions such as node crashes, hardware failure or zone outages, and it does not stop direct pod deletes or a Deployment rollout. Those are handled by replica count, topology spread and rollout settings. A PDB that allows zero disruptions blocks upgrades indefinitely.
+</QA>
+
+<QA q="How would you make a service survive the loss of an availability zone?">
+Node pools in at least three zones, at least three replicas with a topology spread constraint on the zone key so replicas are balanced, and enough capacity in the remaining zones to absorb a third of the load (either headroom or an autoscaler that can get nodes during a zonal event, which is not guaranteed). Dependencies must also be multi-AZ: databases with replicas in other zones, zonal volumes avoided for critical state. Load balancers must health check and stop routing to the failed zone. Test it by cordoning and draining a whole zone in a game day.
+</QA>
+
+<QA q="Walk through upgrading a production cluster with zero downtime.">
+Read release notes and scan for removed APIs, fix manifests and charts. Upgrade add-ons to compatible versions. Rehearse in staging. Upgrade the control plane one minor version. Then nodes, either with surge upgrades in the existing pool or a **blue-green node pool**: create the new pool, cordon old nodes, drain them gradually. Drains respect PDBs; pods with readiness probes, preStop hooks and graceful shutdown hand traffic over cleanly; spread constraints keep replicas across zones. Monitor SLOs throughout, keep the old pool for rollback until done, then delete it. Repeat per minor version.
+</QA>
+
+<QA q="Helm or Kustomize: which would you choose and why?">
+For **third-party** components, Helm, because vendors publish charts with tested options and upgrade paths. For **your own** services, Kustomize overlays are often clearer: a plain base plus small patches per environment, no templating language, easy diffs. Helm suits your own services when many teams consume a shared chart with many parameters, such as a platform's standard service chart. In both cases render manifests in CI, validate them with schema checks and policies, show the diff in the PR, and deploy through GitOps.
+</QA>
+
+<QA q="How do you implement multi-tenancy in a shared cluster?">
+Namespace per team or tenant, with RBAC scoped to it, ResourceQuotas and LimitRanges for fair capacity, Pod Security Admission at baseline or restricted, default-deny NetworkPolicies with explicit allows, and an admission policy engine for organisation rules (registries, labels, probes). Dedicated node pools with taints for sensitive or noisy tenants. Cost showback per namespace. For untrusted or hostile tenants, namespaces are not enough because the kernel and control plane are shared; use separate clusters, sandboxed runtimes or virtual clusters.
+</QA>
+
+<QA q="Your pods return 502s for a few seconds during every rollout. What is wrong?">
+Usually termination ordering. When a pod is deleted, removing it from endpoints and load balancer targets happens asynchronously, while the container gets SIGTERM at roughly the same time. If the app exits immediately, traffic still routed to it fails. Fix: a **preStop** sleep of a few seconds so deregistration propagates, then handle SIGTERM by stopping new connections and draining in-flight requests, with `terminationGracePeriodSeconds` longer than the total. Also check readiness probes so new pods only receive traffic when actually ready, `maxUnavailable: 0` with surge, and connection keep-alive behaviour at the load balancer.
+</QA>
+
+<Callout type="key">
+Production Kubernetes is about **honest resources** (requests always, memory limits always, CPU limits deliberately), **two-level autoscaling** (HPA, VPA or KEDA for pods, Cluster Autoscaler or Karpenter for nodes), **disruption tolerance** (PDBs with room to drain, topology spread across three zones, surge rollouts, graceful shutdown), **isolation** (namespaces with RBAC, quotas, Pod Security and default-deny network policies), **reviewed packaging** (Helm or Kustomize rendered and diffed in CI), and **routine upgrades** done control plane first, nodes by surge or blue-green pools. Watch requested vs used for cost and alert on throttling, OOMs, Pending pods and stuck PDBs.
+</Callout>

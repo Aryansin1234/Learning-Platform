@@ -1,0 +1,304 @@
+export const meta = {
+  title: 'Content Delivery Networks (CDN)',
+  summary: 'A worldwide network of edge servers that caches your content close to users, cutting latency and shielding the origin.',
+  level: 'Core',
+  tags: ['edge', 'PoP', 'caching', 'TTL', 'purge', 'anycast', 'Cloudflare', 'CloudFront', 'Akamai', 'Fastly'],
+  order: 2,
+};
+
+<Callout type="tldr">
+A CDN is a set of servers spread across the world (points of presence, or PoPs) that keep copies of your content near users. A request is answered by the closest edge server; only cache misses travel back to your origin. You get **lower latency**, **less origin bandwidth**, **easy scale** for traffic spikes and a **shield against DDoS**.
+</Callout>
+
+## Definition
+
+A **Content Delivery Network (CDN)** is a geographically distributed network of **edge servers**, grouped into **points of presence (PoPs)**, that cache and serve content from locations close to end users instead of from a single central origin server.
+
+The **origin** is your own server or storage bucket (for example S3) that holds the source of truth. The CDN sits in front of it and answers most requests itself.
+
+```mermaid
+%% Users talk to the nearest edge; the origin only sees cache misses
+flowchart LR
+  U1([User in Delhi]) --> E1["Edge PoP · Mumbai"]
+  U2([User in Paris]) --> E2["Edge PoP · Frankfurt"]
+  U3([User in Seattle]) --> E3["Edge PoP · Seattle"]
+  E1 -. cache miss .-> O[("Origin · us-east-1")]
+  E2 -. cache miss .-> O
+  E3 -. cache miss .-> O
+```
+
+## Why it matters
+
+- **Lower latency**: data travels a few hundred kilometres instead of across an ocean. Fewer round trips for TCP and TLS handshakes, too.
+- **Bandwidth savings**: the origin serves each object once per PoP (or once per shield), not once per user. Egress bills drop.
+- **Scalability**: a viral launch or a live sports stream is absorbed by thousands of edge servers, not your app servers.
+- **High availability**: if one PoP fails, traffic shifts to the next nearest one. Some CDNs can keep serving stale content while the origin is down.
+- **Security**: the CDN's huge capacity absorbs DDoS floods, and a WAF at the edge blocks bad requests before they reach you.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant D as DNS / anycast
+  participant E as Edge PoP
+  participant O as Origin
+  U->>D: Resolve cdn.example.com
+  D-->>U: IP of nearest PoP
+  U->>E: GET /img/logo.png
+  alt Cache hit
+    E-->>U: 200 from cache (fast)
+  else Cache miss
+    E->>O: GET /img/logo.png
+    O-->>E: 200 + Cache-Control
+    Note over E: Store copy for TTL
+    E-->>U: 200 response
+  end
+```
+
+1. The user requests `https://cdn.example.com/img/logo.png`.
+2. **DNS** (GeoDNS) or **anycast** routing sends the user to the nearest healthy PoP.
+3. **Cache hit**: the edge has a fresh copy and returns it immediately.
+4. **Cache miss**: the edge fetches the object from the origin, returns it to the user and stores it for later requests, according to its TTL.
+
+### Anycast vs DNS-based routing
+
+- **DNS-based (GeoDNS)**: the CDN's DNS answers with a different IP depending on where the resolver is. Simple, but depends on resolver location and DNS caching.
+- **Anycast**: every PoP announces the **same IP address** over BGP, and the internet's routing naturally delivers packets to the nearest one. Failover is fast because a dead PoP just stops announcing. Cloudflare and Google Cloud CDN rely heavily on anycast.
+
+### Origin shield and tiered caching
+
+With hundreds of PoPs, a popular object that expires could trigger hundreds of simultaneous origin fetches. A **shield** (also called a mid-tier or regional cache) sits between the edges and the origin so that misses are collapsed into one request.
+
+```mermaid
+%% Tiered caching: edges miss to a shield, only the shield talks to origin
+flowchart TB
+  subgraph Edge [Edge tier]
+    E1[PoP Tokyo]
+    E2[PoP Singapore]
+    E3[PoP Sydney]
+  end
+  E1 -->|miss| S{{"Origin shield · regional tier"}}
+  E2 -->|miss| S
+  E3 -->|miss| S
+  S -->|"miss (one request)"| O[(Origin)]
+```
+
+Benefits: higher overall hit ratio, far fewer origin requests, and protection for a small origin during cache expiry or a purge. CloudFront calls this Origin Shield, Cloudflare calls it Tiered Cache, Fastly calls it shielding.
+
+Here is the full path on CloudFront with Origin Shield enabled: the first user pays for the miss through both tiers, the next user nearby gets a hit straight from the edge.
+
+<Walkthrough
+  title="Cache miss through origin shield, then a hit"
+  height={340}
+  nodes={[
+    { id: 'u1', label: 'User A', sub: 'Tokyo', x: 9, y: 22, kind: 'user' },
+    { id: 'u2', label: 'User B', sub: 'Tokyo, later', x: 9, y: 80, kind: 'user' },
+    { id: 'edge', label: 'Edge PoP', sub: 'CloudFront NRT', x: 38, y: 50, kind: 'edge' },
+    { id: 'shield', label: 'Origin Shield', sub: 'ap-northeast-1', x: 64, y: 20, kind: 'cache' },
+    { id: 'origin', label: 'Origin', sub: 'S3 / ALB us-east-1', x: 88, y: 66, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'u1', to: 'edge', label: 'GET /img/hero.jpg', detail: 'DNS sent User A to the nearest PoP. The edge builds the cache key from host and path.' },
+    { from: 'edge', to: 'edge', label: 'cache lookup: MISS', tone: 'warn', detail: 'No copy at this PoP yet (or it expired). The edge does not go to the origin directly; it asks the shield.' },
+    { from: 'edge', to: 'shield', label: 'GET /img/hero.jpg', detail: 'All edges in the region miss to the same shield, so concurrent misses collapse into one request.' },
+    { from: 'shield', to: 'origin', label: 'GET /img/hero.jpg', tone: 'warn', detail: 'The shield has no copy either. This is the only request the origin sees for this object.' },
+    { from: 'origin', to: 'shield', label: '200 OK · Cache-Control: max-age=86400', detail: 'The origin returns the image and says it may be cached for one day.' },
+    { from: 'shield', to: 'edge', label: '200 OK (stored at shield)', detail: 'The shield keeps a copy, so other edges that miss later are served from here.' },
+    { from: 'edge', to: 'u1', label: '200 · X-Cache: Miss from cloudfront', detail: 'The edge stores its own copy and answers. User A paid the full round trip to us-east-1.' },
+    { from: 'u2', to: 'edge', label: 'GET /img/hero.jpg', detail: 'A few minutes later another user in the same area requests the same object.' },
+    { from: 'edge', to: 'u2', label: '200 · X-Cache: Hit from cloudfront', tone: 'ok', detail: 'Served from the PoP in a few milliseconds. The Age header shows how long the copy has been cached.' },
+  ]}
+/>
+
+## What content can be cached
+
+| Content | Examples | How the CDN helps |
+| --- | --- | --- |
+| Static | Images, CSS, JS bundles, fonts, downloads | Cached for hours to a year, ideal case |
+| Video | VOD segments (HLS/DASH), live stream chunks | Segments cached at edge; huge bandwidth savings |
+| Dynamic | API responses, HTML pages, search results | Short TTLs, or no caching but faster routing over the CDN's backbone and reused origin connections |
+| Personalised | Cart, account page, logged-in feed | Usually bypassed, or split: cache the shell, fetch the personal parts separately, or render at the edge |
+
+Even uncached dynamic traffic benefits: TLS terminates near the user, and the CDN keeps warm, optimised connections back to the origin.
+
+## Push vs pull CDN
+
+<Compare items={[
+  { title: 'Pull CDN', tagline: 'Edge fetches from origin on first miss', points: ['Zero upload step: point the CDN at your origin', 'First user per PoP pays the miss latency', 'Content stays fresh via TTL and purge', 'Default for websites and APIs (CloudFront, Cloudflare)'] },
+  { title: 'Push CDN', tagline: 'You upload content to the CDN ahead of time', points: ['No cold misses: content is pre-positioned', 'You manage uploads, updates and storage', 'Good for large, rarely changing files', 'Examples: video libraries, game patches, Netflix Open Connect fills'] },
+]} />
+
+## Key features
+
+- **TTL (time to live)**: how long an edge may serve a copy before revalidating. Controlled by `Cache-Control` headers from the origin or by CDN rules.
+- **Invalidation / purge**: remove objects from every PoP before their TTL runs out, by URL, prefix, tag or everything.
+- **Cache keys**: what makes two requests "the same" object: host + path, optionally query string, headers (`Accept-Encoding`), cookies or device type. A sloppy cache key kills the hit ratio.
+- **Geo-routing and load balancing**: route users to the nearest healthy PoP and spread load across origins.
+- **DDoS protection and WAF**: absorb volumetric attacks, filter malicious requests, bot management.
+- **TLS at the edge**: certificates managed by the CDN, HTTP/2 and HTTP/3 to users.
+- **Edge computing**: run code at the PoP for redirects, A/B tests, auth checks, header rewrites or full apps: **Cloudflare Workers**, **AWS Lambda@Edge** and **CloudFront Functions**, **Fastly Compute**, **Akamai EdgeWorkers**.
+
+### Cache-Control headers
+
+The origin tells the CDN and the browser how to cache each response:
+
+```http
+# Fingerprinted asset: cache for a year, never revalidate
+Cache-Control: public, max-age=31536000, immutable
+
+# HTML page: browser revalidates, CDN keeps 5 minutes, serve stale while refreshing
+Cache-Control: public, max-age=0, s-maxage=300, stale-while-revalidate=60
+
+# Personal data: never store in shared caches
+Cache-Control: private, no-store
+
+# Validators let caches revalidate cheaply (304 Not Modified)
+ETag: "a1b2c3"
+Last-Modified: Tue, 01 Dec 2026 10:00:00 GMT
+```
+
+- `max-age` applies to every cache; `s-maxage` applies only to shared caches such as the CDN.
+- `stale-while-revalidate` and `stale-if-error` let the edge serve a slightly old copy while it refreshes, or while the origin is down.
+- `Vary` tells caches which request headers change the response; varying on too many headers fragments the cache.
+
+### Cache invalidation strategies
+
+```mermaid
+%% Three ways to get new content to users
+flowchart LR
+  D[New deploy] --> Q{"How is the asset named?"}
+  Q -->|"Versioned: app.v2.js"| V["New URL, no purge needed"]
+  Q -->|"Same URL: /index.html"| P["Purge via API in CI/CD"]
+  Q -->|"Short TTL"| T["Expires on its own"]
+```
+
+- **TTL expiry**: simplest; content is stale for at most the TTL.
+- **Purge / invalidation API**: explicit and immediate (seconds on modern CDNs), but you must remember to call it and some providers charge per invalidation.
+- **Versioned (fingerprinted) assets**: `app.v2.js` or `app.3f9a1c.js`. The URL changes when content changes, so old and new never collide. Give these a one-year TTL and only purge the HTML that references them.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Much lower latency and faster page loads worldwide',
+    'Large cut in origin load and egress bandwidth cost',
+    'Absorbs traffic spikes and DDoS attacks',
+    'Higher availability: PoP failover and serve-stale when origin is down',
+    'Edge features: TLS, WAF, compression, edge compute',
+  ]}
+  cons={[
+    'Cost: bandwidth and request fees at high volume, extra for WAF and edge compute',
+    'Cache invalidation is hard: stale content and purge timing bugs',
+    'Personalised and real-time content caches poorly',
+    'Debugging is harder: is the bug at the edge, the shield or the origin?',
+    'Vendor lock-in for edge code and config; data residency questions',
+  ]}
+/>
+
+## Best practices
+
+- **Fingerprint static assets** and cache them for a year with `immutable`; keep HTML short-lived.
+- **Purge on deploy** as a CI/CD step (for example `aws cloudfront create-invalidation` or the Cloudflare purge API) for anything not versioned.
+- **Design the cache key**: strip tracking query parameters, avoid varying on cookies unless needed.
+- **Enable an origin shield** to protect the origin during expiries and purges.
+- **Never cache personal data** in shared caches: use `private` or `no-store` and test it.
+- **Lock down the origin** so it only accepts traffic from the CDN (IP allowlist, secret header or origin access control), otherwise attackers bypass the CDN.
+- **Watch the metrics**: hit ratio, origin offload, edge 4xx/5xx and latency per region; ship **CDN logs** to your log pipeline for debugging and security analysis.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix Open Connect**: Netflix built its own CDN. Open Connect Appliances (storage servers) sit inside ISP networks and internet exchanges, are filled with popular titles during off-peak hours, and serve the vast majority of Netflix video from within the viewer's ISP.
+- **YouTube**: Google's edge network and Google Global Cache nodes inside ISPs serve video segments close to viewers.
+- **Amazon / Flipkart**: product images, JS and CSS come from CDNs so pages load fast even during big sales.
+- **News sites**: breaking news causes huge spikes; short TTLs plus serve-stale let the CDN absorb millions of readers while the origin serves only a trickle.
+</Callout>
+
+## Providers
+
+| Provider | Notes |
+| --- | --- |
+| Cloudflare | Anycast network, generous free tier, Workers edge compute, strong DDoS/WAF |
+| Akamai | Oldest large CDN, very wide footprint, enterprise and media focus |
+| Amazon CloudFront | Tight integration with S3, ALB, Lambda@Edge and AWS Shield |
+| Fastly | Fast purges (around a second), VCL and Compute for edge logic |
+| Google Cloud CDN | Uses Google's global anycast load balancer and backbone |
+| Azure CDN / Front Door | Microsoft's edge, Front Door combines CDN, global LB and WAF |
+
+## What's new
+
+<Callout type="trend">
+- **HTTP/3 and QUIC by default**: major CDNs (Cloudflare, CloudFront, Fastly, Akamai) now serve HTTP/3 to clients, reducing handshake latency and head-of-line blocking on lossy mobile networks.
+- **103 Early Hints**: the edge can send an early `103` response with `Link: rel=preload` headers while the origin is still generating the page, so browsers start fetching CSS and fonts sooner. Supported by Chrome and by Cloudflare, Fastly and Akamai.
+- **Edge compute platforms have matured**: Cloudflare Workers, Fastly Compute, Akamai EdgeWorkers, CloudFront Functions and Vercel/Netlify edge functions run logic at the PoP, often with edge key-value stores and databases next to them.
+- **Compression Dictionary Transport (shared dictionaries)**: browsers (Chrome first) can reuse a previously downloaded resource as a Brotli or Zstandard dictionary, so a new version of `app.js` ships as a tiny diff. The mechanism has been standardised at the IETF and CDNs are adding support.
+- **Edge AI inference**: CDNs now run ML models on GPUs in their PoPs (for example Cloudflare Workers AI), and AI gateways at the edge cache and rate-limit LLM calls.
+</Callout>
+
+## Comparison with related concepts
+
+| | CDN | Load balancer | Reverse proxy cache (Varnish, Nginx) |
+| --- | --- | --- | --- |
+| Location | Hundreds of PoPs worldwide | Inside your region or data centre | In front of your servers |
+| Main job | Cache and serve content near users | Spread traffic across healthy servers | Cache and forward for your servers |
+| Operated by | Usually a third-party provider | You or your cloud | You |
+| Protects against | Latency, spikes, DDoS | Server failure, overload | Repeated work on the origin |
+
+A typical stack uses all of them: CDN → load balancer → app servers, with the CDN's origin pointing at the load balancer.
+
+## Analogy
+
+<Callout type="analogy">
+A **central warehouse vs local grocery stores**. Without a CDN, every customer drives to the one warehouse (origin) across the country. With a CDN, popular items are stocked in local stores (PoPs) in every town. If a store runs out (cache miss), it reorders from a regional distribution centre (origin shield), which reorders from the warehouse only if it is out too.
+</Callout>
+
+## Interview questions
+
+<QA q="What is a CDN and why would you use one?">
+A CDN is a geographically distributed network of edge servers (PoPs) that cache content close to users. You use it to **reduce latency** (shorter distance, fewer round trips), **offload the origin** (bandwidth and compute), **absorb spikes**, **improve availability** (PoP failover, serve stale) and **add security** (DDoS absorption, WAF).
+</QA>
+
+<QA q="What types of content can a CDN serve?">
+- **Static**: images, CSS, JS, fonts, downloads. Long TTLs, ideal.
+- **Video**: HLS/DASH segments for on-demand and live streaming.
+- **Dynamic**: API responses and HTML with short TTLs, or uncached but accelerated through the CDN's network (edge TLS, persistent origin connections, optimised routing).
+- **Personalised**: usually bypassed, or handled with edge compute and by caching only the shared parts.
+</QA>
+
+<QA q="What happens on a cache miss?">
+The edge does not have a fresh copy, so it fetches the object from the **origin** (or from an **origin shield** first), returns it to the user and stores it according to `Cache-Control` / TTL. The first user pays extra latency; later users get a hit. If the object exists but is expired, the edge can **revalidate** with `If-None-Match` and get a cheap `304 Not Modified`. Request collapsing ensures many concurrent misses for the same object cause only one origin fetch.
+</QA>
+
+<QA q="How does a CDN reduce latency?">
+- **Shorter distance**: the PoP is close, so round-trip time drops from maybe 200 ms to 10-20 ms.
+- **Faster handshakes**: TCP and TLS terminate at the edge; HTTP/3 cuts round trips further.
+- **Cache hits** skip origin processing completely.
+- **Optimised origin path** for misses and dynamic content: warm connections and the CDN's private backbone.
+- **Edge optimisations**: compression (Brotli), image resizing, Early Hints.
+</QA>
+
+<QA q="How do you handle cache invalidation in a CDN?">
+1. **TTL**: content expires on its own; choose TTLs per content type.
+2. **Purge / invalidation API**: remove by URL, prefix or cache tag. Automate it in CI/CD after deploys.
+3. **Versioned assets**: `app.v2.js` or a content hash in the filename. New content gets a new URL, so you never purge it and can cache it for a year. Only the HTML that references it needs a short TTL or a purge.
+
+In practice combine them: fingerprinted assets with long TTLs, short-TTL HTML, purge for emergencies, and `stale-while-revalidate` to hide refresh latency.
+</QA>
+
+<QA q="CDN vs load balancer: what is the difference?">
+A **load balancer** distributes requests across a pool of your servers, usually within a region, using health checks. A **CDN** is a globally distributed caching layer that answers requests near users and only forwards misses to the origin. The CDN reduces how many requests reach you; the LB decides which server handles the ones that do. They are complementary: the CDN's origin is typically your load balancer.
+</QA>
+
+<QA q="How does a CDN protect against DDoS attacks?">
+- **Capacity**: the CDN's total bandwidth across all PoPs dwarfs any single origin, so volumetric floods are absorbed.
+- **Anycast** spreads attack traffic across many PoPs instead of concentrating it.
+- **L3/L4 filtering** drops SYN floods and UDP amplification at the edge.
+- **L7 protection**: WAF rules, rate limiting, bot detection and challenges stop application-layer floods.
+- **Origin hiding**: the origin only accepts traffic from the CDN, so attackers cannot go around it.
+</QA>
+
+<Callout type="key">
+CDN = **cache at the edge, close to users**. In interviews mention hit vs miss flow, anycast or GeoDNS routing, TTLs and `Cache-Control`, invalidation via versioned assets plus purge, origin shield, and that personalised content needs special handling.
+</Callout>

@@ -1,0 +1,440 @@
+export const meta = {
+  title: 'Supply-chain Security (SLSA, SBOM)',
+  summary: 'Protect everything between a developer and production: source, dependencies, build systems and artifacts. Know what you ship, prove how it was built, verify before you run it.',
+  level: 'Advanced',
+  tags: ['SLSA', 'SBOM', 'SPDX', 'CycloneDX', 'Sigstore', 'cosign', 'in-toto', 'provenance', 'VEX', 'dependency confusion'],
+  order: 8,
+};
+
+<Callout type="tldr">
+Your software is mostly **other people's code** built by **machines you rarely look at**. Supply-chain attacks target that path: a malicious package, a hijacked maintainer account, a compromised CI runner, a swapped artifact. The defense has three pillars: **know what is inside** (an **SBOM** in SPDX or CycloneDX), **prove how it was built** (signed **provenance**, graded by **SLSA** levels), and **verify before running** (check signatures and policy at deploy time, for example with **Sigstore cosign** and a Kubernetes admission controller). Add dependency hygiene: pinning, lockfiles, private registries, scanning and fast patching.
+</Callout>
+
+## Definition
+
+**Software supply-chain security** is the practice of protecting the integrity, provenance and known contents of software from the moment code is written to the moment it runs. The supply chain includes:
+
+- **Source**: repositories, branches, commits, code review.
+- **Dependencies**: open-source packages, base images, SDKs, CI plugins and actions.
+- **Build**: CI/CD systems, runners, build scripts, secrets they hold.
+- **Artifacts**: packages, container images, binaries, and the registries that store them.
+- **Distribution and deployment**: update channels, deploy pipelines, admission into clusters.
+
+Two key standards:
+
+- **SLSA** (Supply-chain Levels for Software Artifacts, said "salsa"): an OpenSSF framework of incremental levels describing how trustworthy an artifact's **build provenance** is.
+- **SBOM** (Software Bill of Materials): a machine-readable inventory of every component inside a piece of software, with versions and identifiers. Main formats: **SPDX** and **CycloneDX**.
+
+## Why it matters
+
+Attackers have learned that compromising one widely used component or build system reaches thousands of victims at once.
+
+<KeyNumbers items={[
+  { value: '18,000', label: 'Organizations that received the backdoored SolarWinds Orion update (2020)' },
+  { value: '70-90%', label: 'Typical share of a modern application made of open-source components' },
+  { value: 'hours', label: 'Time from Log4Shell disclosure to mass exploitation (Dec 2021)' },
+  { value: '~2 years', label: 'Patient social engineering behind the xz-utils backdoor (2024)' },
+  { value: 'L0-L3', label: 'SLSA v1.0 Build track levels' },
+]} />
+
+When **Log4Shell** was disclosed, the first question every company asked was "where do we run Log4j?". Organizations with SBOMs answered in minutes with a query; others spent weeks scanning servers and asking teams.
+
+## Threats along the chain
+
+```mermaid
+%% Where attacks enter the software supply chain, in the style of the SLSA threat model
+flowchart LR
+  DEV["Developer"] -->|"A: compromised account, bad commit"| SRC[("Source repo")]
+  SRC -->|"B: tampered source on the way to build"| BUILD["CI build"]
+  DEP[("Package registries")] -->|"C: malicious or typosquatted dependency"| BUILD
+  BUILD -->|"D: compromised runner or build script"| ART[("Artifact registry")]
+  ART -->|"E: swapped or unsigned artifact"| DEPLOY["Deploy / cluster"]
+  DEPLOY --> PROD["Production"]
+```
+
+| Threat | Example | Primary defense |
+| --- | --- | --- |
+| Compromised developer account | Stolen token pushes a malicious commit or package version | MFA, short-lived tokens, branch protection, required review |
+| Malicious maintainer or takeover | xz-utils backdoor (2024), event-stream (2018) | Vet critical dependencies, monitor changes, reproducible builds |
+| Typosquatting | `reqeusts` instead of `requests` | Lockfiles, allowlists, registry scanning |
+| Dependency confusion | Public package with the same name as an internal one wins resolution | Scoped names, a private registry proxy, explicit source pinning |
+| Compromised build system | SolarWinds (2020): build injected a backdoor | Isolated, ephemeral, hardened builds; SLSA provenance |
+| Compromised CI component | tj-actions/changed-files (2025) leaked secrets from many repos | Pin actions by commit SHA, least-privilege tokens |
+| Compromised build script fetched at runtime | Codecov Bash uploader (2021) | Verify checksums and signatures of tools you download |
+| Artifact substitution | Registry push credentials stolen, image retagged | Sign artifacts, verify digest and signature at deploy |
+| Vulnerable dependency | Log4Shell (2021) | SBOM plus vulnerability scanning plus fast patching |
+
+## SBOM: know what you ship
+
+An SBOM lists components, versions, suppliers, licenses, hashes and **package URLs** (purl, such as `pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1`), plus dependency relationships.
+
+### Formats
+
+| | SPDX | CycloneDX |
+| --- | --- | --- |
+| Steward | Linux Foundation | OWASP |
+| Standardization | ISO/IEC 5962:2021 (SPDX 2.2.1) | Ecma International ECMA-424 |
+| Origin focus | License compliance, then security | Security and vulnerability management |
+| Serializations | JSON, YAML, tag-value, RDF, spreadsheet | JSON, XML, Protobuf |
+| Extras | Files, snippets, relationships, newer versions add security and AI profiles | VEX, services, hardware, ML models (ML-BOM), cryptography (CBOM) |
+
+Either is accepted by most tools and regulations. Pick one per organization and stay consistent.
+
+### Minimum elements
+
+The US NTIA "minimum elements" for an SBOM (2021) are a common baseline: **supplier name, component name, version, other unique identifiers, dependency relationship, author of the SBOM data, and timestamp**, generated automatically and in a machine-readable format.
+
+### Generating and using SBOMs
+
+```bash
+# Generate an SBOM for a container image (CycloneDX JSON)
+syft registry.example.com/shop/api@sha256:4f2a... -o cyclonedx-json > sbom.cdx.json
+
+# Scan the SBOM for known vulnerabilities
+grype sbom:./sbom.cdx.json --fail-on high
+
+# Or with Trivy
+trivy image --format spdx-json --output sbom.spdx.json registry.example.com/shop/api:1.8.0
+trivy sbom sbom.spdx.json
+```
+
+A small CycloneDX fragment:
+
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "metadata": { "component": { "type": "application", "name": "shop-api", "version": "1.8.0" } },
+  "components": [
+    {
+      "type": "library",
+      "name": "log4j-core",
+      "version": "2.17.2",
+      "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.17.2",
+      "hashes": [{ "alg": "SHA-256", "content": "5f8a..." }],
+      "licenses": [{ "license": { "id": "Apache-2.0" } }]
+    }
+  ]
+}
+```
+
+Best results come from generating the SBOM **during the build** (from the lockfile and build graph), not by scanning the final binary afterwards, and from storing it **next to the artifact**, ideally as a signed attestation.
+
+### VEX: is it actually exploitable?
+
+An SBOM plus a vulnerability database produces many alerts, most of which are not reachable. **VEX** (Vulnerability Exploitability eXchange) lets a supplier state, per CVE and product: `not_affected` (with a justification such as "vulnerable code not in execute path"), `affected`, `fixed` or `under_investigation`. Formats include CycloneDX VEX, CSAF VEX and OpenVEX. Scanners such as Trivy and Grype can consume VEX to suppress false positives.
+
+## SLSA: prove how it was built
+
+SLSA defines **tracks** with **levels**. Version 1.0 (2023) specifies the **Build track**; later revisions extend the framework to other parts of the chain, such as source.
+
+| Level | Requirement in short | What it protects against |
+| --- | --- | --- |
+| Build L0 | Nothing | None |
+| Build L1 | Provenance exists: the build platform records how the artifact was built | Mistakes, lets consumers see what was built from what |
+| Build L2 | Hosted build platform generates and **signs** the provenance | Tampering after the build, forged provenance by individuals |
+| Build L3 | Hardened build platform: builds isolated from each other, signing keys inaccessible to user-defined build steps | Compromised build steps or other tenants forging provenance, cross-build contamination |
+
+### Provenance
+
+Provenance is a signed statement: "this artifact with digest X was built by builder B, from source repo R at commit C, using build definition D, with these parameters." SLSA provenance is expressed as an **in-toto attestation**:
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [{ "name": "registry.example.com/shop/api", "digest": { "sha256": "4f2a..." } }],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://actions.github.io/buildtypes/workflow/v1",
+      "externalParameters": { "workflow": { "repository": "https://github.com/example/shop", "ref": "refs/tags/v1.8.0", "path": ".github/workflows/release.yml" } },
+      "resolvedDependencies": [{ "uri": "git+https://github.com/example/shop", "digest": { "gitCommit": "9c1e..." } }]
+    },
+    "runDetails": { "builder": { "id": "https://github.com/actions/runner/github-hosted" } }
+  }
+}
+```
+
+The consumer verifies the signature, then checks the claims against **policy**: "only accept images built by our release workflow from the `main` branch of `example/shop`."
+
+## Signing and verification with Sigstore
+
+Traditional signing means managing long-lived private keys, which leak or are never rotated. **Sigstore** (OpenSSF) offers **keyless** signing:
+
+- **Fulcio**: a certificate authority that issues a **short-lived certificate** (minutes) bound to an **OIDC identity**, such as a GitHub Actions workflow or a developer's email.
+- **Rekor**: a public, append-only **transparency log** recording every signature, so signing events are auditable and cannot be quietly hidden.
+- **cosign**: the CLI to sign and verify container images, blobs and attestations.
+
+```mermaid
+%% Keyless signing in CI and verification at deploy time
+sequenceDiagram
+  autonumber
+  participant CI as CI workflow
+  participant IDP as OIDC issuer
+  participant F as Fulcio CA
+  participant R as Rekor log
+  participant REG as Registry
+  participant K as Cluster admission
+  CI->>IDP: request OIDC token for this workflow
+  IDP-->>CI: token with repo, ref, workflow claims
+  CI->>F: ephemeral public key + token
+  F-->>CI: short-lived cert binding key to identity
+  CI->>REG: push image, signature, SBOM and provenance attestations
+  CI->>R: record signature entry
+  R-->>CI: inclusion proof
+  K->>REG: pull signature and attestations for digest
+  K->>K: verify cert chain, identity, Rekor proof, policy
+  Note over K: admit only if identity and provenance match policy
+```
+
+```bash
+# In CI (keyless, identity comes from the workflow's OIDC token)
+cosign sign --yes registry.example.com/shop/api@sha256:4f2a...
+cosign attest --yes --type cyclonedx --predicate sbom.cdx.json registry.example.com/shop/api@sha256:4f2a...
+
+# At deploy time, or in an admission controller
+cosign verify registry.example.com/shop/api@sha256:4f2a... \
+  --certificate-identity-regexp '^https://github.com/example/shop/.github/workflows/release.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Always sign and deploy by **digest** (`@sha256:...`), never by a mutable tag like `latest`.
+
+## A secure pipeline end to end
+
+<Walkthrough
+  title="From commit to admitted pod with provenance and SBOM"
+  height={340}
+  nodes={[
+    { id: 'dev', label: 'Developer', sub: 'signed commit', x: 8, y: 50, kind: 'user' },
+    { id: 'repo', label: 'Git repo', sub: 'protected main', x: 28, y: 18, kind: 'db' },
+    { id: 'ci', label: 'CI builder', sub: 'ephemeral runner', x: 50, y: 50, kind: 'worker' },
+    { id: 'proxy', label: 'Package proxy', sub: 'Artifactory / Nexus', x: 28, y: 82, kind: 'external' },
+    { id: 'reg', label: 'Image registry', sub: 'OCI', x: 72, y: 18, kind: 'db' },
+    { id: 'k8s', label: 'Kubernetes', sub: 'admission policy', x: 92, y: 50, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'dev', to: 'repo', label: 'PR merged after 2 reviews', detail: 'Branch protection requires review, passing checks and signed commits. A single stolen developer token cannot push straight to main.' },
+    { from: 'repo', to: 'ci', label: 'tag v1.8.0 triggers release', detail: 'The release workflow runs on a fresh, ephemeral runner. All third-party actions are pinned by full commit SHA, and the job token has only the permissions it needs.' },
+    { from: 'ci', to: 'proxy', label: 'install from lockfile', detail: 'Dependencies resolve through an internal proxy with exact versions and hashes from the lockfile. The proxy blocks packages that are brand new, flagged malicious or shadow internal names.' },
+    { from: 'ci', to: 'ci', label: 'build, SBOM, scan', detail: 'The image is built, an SBOM is generated from the build graph, and a vulnerability scan fails the build on critical issues without a VEX exemption.' },
+    { from: 'ci', to: 'reg', label: 'push by digest + sign + attest', tone: 'ok', detail: 'The image is pushed, signed keylessly with the workflow identity, and the SBOM and SLSA provenance are attached as signed attestations. Entries are recorded in the transparency log.' },
+    { from: 'k8s', to: 'reg', label: 'fetch signature + attestations', detail: 'When a deployment references the image digest, the admission controller (Kyverno, Sigstore policy-controller or a cloud equivalent) retrieves the signature and attestations.' },
+    { from: 'k8s', to: 'k8s', label: 'policy: builder, repo, branch', tone: 'ok', detail: 'The policy checks that the signer is the release workflow of example/shop, that provenance says it was built from a tag on main, and that the SBOM attestation exists. All match, so the pod is admitted.' },
+    { from: 'dev', to: 'k8s', label: 'kubectl apply unsigned image', tone: 'bad', detail: 'Someone tries to deploy an image built on a laptop. It has no valid signature or provenance, so admission rejects it with a clear error and the attempt is logged.' },
+  ]}
+/>
+
+### Artifact lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Built
+  Built --> Signed: sign + attach SBOM and provenance
+  Signed --> Verified: admission checks pass
+  Signed --> Rejected: policy mismatch
+  Verified --> Running
+  Running --> Vulnerable: new CVE matches SBOM
+  Vulnerable --> Running: VEX says not affected
+  Vulnerable --> Rebuilt: patch dependency
+  Rebuilt --> Signed
+  Running --> Retired
+  Rejected --> [*]
+  Retired --> [*]
+```
+
+## Dependency hygiene
+
+- **Lockfiles with hashes** (`package-lock.json`, `poetry.lock`, `go.sum`, `pip install --require-hashes`), committed and enforced in CI with `npm ci` or equivalent.
+- **Pin by digest** for base images and by **commit SHA** for CI actions, and let a bot (Dependabot, Renovate) propose updates as reviewed PRs.
+- **Private registry proxy** as the only source, which caches, scans and can block packages.
+- **Prevent dependency confusion**: use scoped or namespaced internal packages, reserve your names on public registries, and configure resolvers so internal names never fall through to public.
+- **Delay brand-new versions**: many attacks are caught within days, so a short cooldown before adopting a new release reduces risk.
+- **Disable or restrict install scripts** where practical (for example `npm` lifecycle scripts), since they run arbitrary code on install.
+- **Evaluate critical dependencies** with **OpenSSF Scorecard** (branch protection, maintained, signed releases, and more).
+- **Reduce the count**: fewer dependencies mean a smaller attack surface; minimal or distroless base images help.
+
+```yaml
+# GitHub Actions: pin third-party actions by full commit SHA, least-privilege token
+permissions:
+  contents: read
+  id-token: write   # needed for keyless signing
+  packages: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<full-40-char-commit-sha>   # v4
+      - uses: sigstore/cosign-installer@<full-commit-sha>
+      - run: npm ci --ignore-scripts
+```
+
+## Securing the build platform
+
+- **Ephemeral, isolated runners**: a fresh VM or container per job, no state carried between builds.
+- **Least-privilege credentials**: short-lived OIDC federation to cloud accounts instead of stored long-lived keys. See [Secrets management](#/security/secrets-management).
+- **Separate untrusted from trusted workflows**: pull requests from forks must not get release secrets.
+- **Build definitions in version control**, reviewed like code.
+- **Hermetic builds**: all inputs declared and fetched up front, no network during the build.
+- **Reproducible builds**: independent rebuilds produce bit-for-bit identical output, so anyone can check a binary matches its source.
+- Treat CI as **production infrastructure**, with monitoring, patching and access reviews, consistent with [Zero Trust](#/security/zero-trust).
+
+## Real-world examples
+
+<Callout type="example">
+- **SolarWinds (2020)**: attackers compromised the Orion build environment and injected the SUNBURST backdoor into signed updates. The source repo looked clean; only the build was tampered with, the exact scenario SLSA build integrity targets.
+- **Codecov (2021)**: a modified Bash uploader script, downloaded by customers' CI jobs, exfiltrated environment variables including credentials.
+- **Dependency confusion (2021)**: security researcher Alex Birsan published packages with the names of internal packages used by large companies to public registries and showed that build systems installed them.
+- **xz-utils (CVE-2024-3094, 2024)**: a contributor who gained maintainer trust over about two years hid a backdoor targeting SSH in release tarballs. It was discovered by Andres Freund, who noticed unusual SSH latency, before it reached most stable distributions.
+- **tj-actions/changed-files (2025)**: a popular GitHub Action was compromised and its tags repointed to malicious code that printed CI secrets into logs, affecting repositories that referenced it by tag rather than commit SHA.
+- **npm worm attacks (2025)**: phished maintainer accounts led to malicious versions of widely used packages, and a self-spreading worm (named Shai-Hulud) used stolen tokens to publish infected versions of further packages.
+- **Google**: internally uses Binary Authorization for Borg, which inspired SLSA; on Google Cloud, Binary Authorization enforces signed images for GKE and Cloud Run.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Answer "are we affected?" in minutes when a new CVE drops',
+    'Stops unsigned or tampered artifacts from reaching production',
+    'Provenance makes build compromise much harder to hide',
+    'Satisfies customer and regulatory demands for SBOMs and secure development',
+    'Keyless signing removes long-lived signing keys from the picture',
+  ]}
+  cons={[
+    'Significant pipeline work and new tooling to run',
+    'SBOM quality varies; inaccurate SBOMs give false confidence',
+    'Vulnerability alert fatigue without VEX and prioritization',
+    'Strict admission policies can block urgent deploys if misconfigured',
+    'Does not stop a trusted maintainer from shipping malicious code that builds correctly',
+  ]}
+/>
+
+## When to invest and how much
+
+- **Every team**: lockfiles, automated dependency updates, vulnerability scanning, MFA on registry and repo accounts, pinned CI actions.
+- **Teams shipping to customers or regulated markets**: SBOM per release, signed artifacts, SLSA Build L2 or higher with hosted CI.
+- **Platform teams and critical infrastructure**: Build L3, admission policies requiring provenance, hermetic and reproducible builds, private registry with blocking policies, VEX publication.
+- **Small internal scripts**: keep it proportional; scanning and lockfiles are usually enough.
+
+## Best practices
+
+- Generate an **SBOM for every release artifact**, during the build, and store it as a signed attestation.
+- Produce **SLSA provenance** from a **hosted, hardened** build platform; aim for Build L3 for critical artifacts.
+- **Sign by digest**, verify at **deploy time** with policy on identity and provenance, not just "has a signature".
+- **Pin everything**: dependencies via lockfiles with hashes, base images by digest, CI actions by commit SHA.
+- **Use a private registry proxy** and protect against typosquatting and dependency confusion.
+- **Short-lived credentials** everywhere: OIDC federation from CI to cloud and registries.
+- **Continuously match SBOMs against new CVEs**, not only at build time, and use VEX to cut noise.
+- **Protect source**: branch protection, required reviews, MFA, CODEOWNERS for build files.
+- Integrate with [infrastructure as code](#/architecture-ops/infrastructure-as-code), [containers and Kubernetes](#/architecture-ops/containers-kubernetes) and [deployment strategies](#/architecture-ops/deployment-strategies) so the policy covers every path to production.
+
+### Common pitfalls
+
+- Generating SBOMs nobody stores, queries or keeps current.
+- Signing images but never verifying signatures at deploy.
+- Verifying that a signature exists but not **who** signed it.
+- Deploying by mutable tag, so the verified image is not the one that runs.
+- Referencing CI actions by tag, which the action owner (or an attacker) can move.
+- Giving pull-request workflows access to release secrets.
+- Treating scanner output as the whole program while ignoring build integrity.
+
+## What's new
+
+<Callout type="trend">
+- **Regulation**: US Executive Order 14028 (2021) drove SBOM and secure development attestation requirements for software sold to the federal government. The **EU Cyber Resilience Act** entered into force in December 2024, with vulnerability reporting obligations applying from September 2026 and the main obligations, including documenting components, from December 2027.
+- **Registry provenance**: npm supports publishing packages with Sigstore-backed provenance, PyPI offers **trusted publishing** via OIDC and digital attestations, and GitHub offers **artifact attestations** for builds on Actions.
+- **Standards maturing**: CycloneDX is standardized as **ECMA-424**, SPDX 3.0 introduced profiles including security and AI, and SBOM concepts are extending to AI models and datasets (AI-BOM, ML-BOM).
+- **Registry hardening after 2025 attacks**: following large npm compromises, registries are moving toward stronger publishing controls such as mandatory 2FA, shorter-lived tokens and trusted publishing.
+- **Source track**: work on SLSA beyond the Build track, starting with source integrity, extends the framework toward the start of the chain.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'SBOM', tagline: 'What is inside', points: ['Inventory of components and versions', 'Enables vulnerability and license management', 'Formats: SPDX, CycloneDX', 'Says nothing about whether the build was tampered with'] },
+  { title: 'SLSA provenance', tagline: 'How it was built', points: ['Signed record of builder, source and inputs', 'Levels grade build integrity', 'Expressed as in-toto attestations', 'Says nothing about whether components are vulnerable'] },
+  { title: 'Signing (Sigstore)', tagline: 'Who vouches for it', points: ['Binds an artifact digest to an identity', 'Keyless with short-lived certs and a transparency log', 'Verified at deploy by policy', 'Carries SBOM and provenance as attestations'] },
+  { title: 'SCA scanning', tagline: 'Is any of it known-bad', points: ['Matches components to vulnerability databases', 'Runs in CI and continuously', 'Dependabot, Renovate, Snyk, Grype, Trivy, OSV-Scanner', 'Needs VEX and prioritization to avoid noise'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Think of **food safety**. The **SBOM** is the ingredients label: you can instantly check whether a recalled ingredient is in your product. **SLSA provenance** is the factory's signed production record: which plant, which line, which batch of raw materials. **Signing** is the tamper-evident seal on the jar. And **verification at deploy** is the supermarket refusing any delivery whose seal is broken or whose paperwork does not match the approved supplier.
+</Callout>
+
+## Interview questions
+
+<QA q="What is a software supply-chain attack? Give examples.">
+An attack that compromises software through something it depends on or the process that produces it, rather than attacking the running application directly. Because one component reaches many victims, impact is broad.
+
+Examples: **SolarWinds** (build system injected a backdoor into signed updates), **Codecov** (CI script tampered to steal secrets), **xz-utils** (a maintainer-level backdoor in release tarballs), **dependency confusion** (public packages shadowing internal names), **typosquatting**, the **tj-actions** compromise (a CI action repointed to leak secrets), and hijacked npm maintainer accounts publishing malicious versions.
+</QA>
+
+<QA q="What is an SBOM and how would you use it in an incident like Log4Shell?">
+A Software Bill of Materials is a machine-readable list of every component in an artifact: names, versions, identifiers like purl, hashes, licenses and dependency relationships, usually in SPDX or CycloneDX.
+
+In a Log4Shell-style incident, if every release artifact has an SBOM stored centrally (for example in Dependency-Track or a registry as attestations), you query for `log4j-core` versions in the affected range and get the list of services, versions and where they run within minutes. Then prioritize by exposure, patch, rebuild and verify the new SBOMs. Without SBOMs, teams scan filesystems and ask around for weeks. Pair SBOMs with VEX so you can state which products are not affected.
+</QA>
+
+<QA q="Explain the SLSA build levels.">
+SLSA v1.0 Build track:
+
+- **L0**: no guarantees.
+- **L1**: provenance exists, describing how the artifact was built. Helps with mistakes and visibility, easy to forge.
+- **L2**: builds run on a hosted platform that generates and signs the provenance itself, so tampering after the build is detectable and individuals cannot easily forge it.
+- **L3**: the build platform is hardened: builds are isolated from each other and the signing material is not accessible to user-defined build steps, so even a malicious build script cannot forge provenance for another build.
+
+Consumers verify provenance against expectations: correct builder, source repo and branch, build definition.
+</QA>
+
+<QA q="How does Sigstore keyless signing work, and why is it better than long-lived keys?">
+The signer (for example a CI workflow) obtains an **OIDC token** proving its identity, generates an ephemeral key pair, and asks **Fulcio** for a short-lived certificate binding the public key to that identity. It signs the artifact, records the signature in the **Rekor** transparency log, and discards the private key.
+
+Verifiers check the certificate chain, that the signature was logged while the certificate was valid, and that the **identity** (such as a specific repo and workflow) matches policy. Benefits: no long-lived private keys to store, leak or rotate; identity is meaningful (who built it, not just which key); and the transparency log makes unexpected signatures visible.
+</QA>
+
+<QA q="What is dependency confusion and how do you prevent it?">
+Package managers configured with both a private and a public registry may choose the package with the **highest version** or the first match. An attacker publishes a public package with the same name as an internal one and a higher version, and builds install it, running the attacker's code.
+
+Prevention: use **scoped or namespaced** names (`@company/pkg`) bound to the private registry; route all installs through a **single proxy** that resolves internal names only internally; **register your internal names** publicly as placeholders; use **lockfiles with hashes**; and alert on new public packages that match internal names.
+</QA>
+
+<QA q="Signing an image is not enough. What else must be verified at deploy time?">
+A signature only proves someone with access to a signing identity signed the digest. You must also verify:
+
+- **Who** signed: the expected identity and issuer (for example the release workflow of a specific repo), not any valid Sigstore identity.
+- **Provenance claims**: built by the trusted builder, from the expected repo, branch or tag, with the expected build definition.
+- **Digest**: deploy by digest so the verified image is exactly the one that runs.
+- Optionally **SBOM attestation** present and **vulnerability policy** satisfied.
+
+Enforce this in an admission controller so no path to the cluster bypasses it, with a documented break-glass process.
+</QA>
+
+<QA q="How would you secure a CI/CD pipeline against supply-chain attacks?">
+- **Ephemeral, isolated runners** per job; no shared state.
+- **Least-privilege tokens**: explicit `permissions`, OIDC federation to cloud instead of stored keys, secrets scoped to protected branches and environments.
+- **No secrets for untrusted code**: fork pull requests run without release credentials.
+- **Pin** third-party actions by commit SHA and dependencies by lockfile hashes; route installs through a private proxy.
+- **Build definitions reviewed** like code, with CODEOWNERS on workflow files.
+- **Generate SBOM and provenance**, sign artifacts keylessly, push by digest.
+- **Verify at deploy** with admission policies.
+- **Monitor** the CI system: audit logs, unusual network egress, unexpected workflow changes.
+</QA>
+
+<QA q="What is VEX and why does it matter?">
+VEX (Vulnerability Exploitability eXchange) is a machine-readable statement from a supplier about whether a product is affected by a specific vulnerability: not affected (with a justification such as the vulnerable function is never called), affected, fixed, or under investigation.
+
+It matters because SBOM-based scanning produces many findings that are not exploitable in context. Without VEX, teams drown in alerts and customers demand patches for irrelevant CVEs. With VEX, scanners can suppress non-applicable findings, and teams focus on what is really exploitable. Formats include CycloneDX VEX, CSAF VEX and OpenVEX.
+</QA>
+
+<QA q="Can SLSA and SBOMs stop an attack like the xz-utils backdoor?">
+Only partly. In the xz case the malicious code came from a trusted maintainer and was hidden in release tarballs that differed from the git repository. Provenance tied to the source repository would have shown that the release artifact was not built from the public source, and **reproducible builds** from source would have produced different output from the tarball. An SBOM would let you find affected systems quickly once it was disclosed.
+
+But a malicious change committed openly by a trusted maintainer and built correctly would pass provenance checks. That needs other controls: reviewing critical dependencies, monitoring maintainer changes, OpenSSF Scorecard signals, sandboxing and least privilege at runtime, and supporting maintainers of critical projects.
+</QA>
+
+<Callout type="key">
+Supply-chain security = **know what you ship (SBOM), prove how it was built (SLSA provenance), verify before you run (signatures plus policy at admission)**, with hygiene throughout: lockfiles with hashes, pinned actions and images, private registry proxy, short-lived CI credentials and continuous vulnerability matching with VEX. In interviews, walk the chain from commit to cluster and name the defense at each hop.
+</Callout>

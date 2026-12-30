@@ -1,0 +1,490 @@
+export const meta = {
+  title: 'Design Patterns',
+  summary: 'The Gang of Four patterns that show up most in interviews and real code: what each solves, when to use it, and compact Java examples.',
+  level: 'Intermediate',
+  tags: ['GoF', 'Singleton', 'Builder', 'Factory', 'Strategy', 'Observer', 'Decorator', 'State', 'Chain of Responsibility'],
+  order: 2,
+};
+
+<Callout type="tldr">
+Design patterns are **named, reusable solutions to recurring design problems**. They fall into three families: **creational** (how objects are made), **structural** (how objects are composed) and **behavioral** (how objects collaborate). In interviews, the winners are Strategy, Observer, Factory, Builder, Singleton, Decorator, State and Chain of Responsibility. Always start from the problem, then name the pattern.
+</Callout>
+
+## Definition
+
+A **design pattern** is a general, reusable solution to a commonly occurring problem in software design. It is a template for structuring classes and objects, not finished code. The 23 classic patterns were catalogued in *Design Patterns* (1994) by Gamma, Helm, Johnson and Vlissides, the "Gang of Four" (GoF).
+
+```mermaid
+%% The three GoF families and the patterns covered here
+flowchart TB
+  DP([Design patterns]) --> C[Creational]
+  DP --> S[Structural]
+  DP --> B[Behavioral]
+  C --> C1["Singleton · Factory Method · Abstract Factory · Builder"]
+  S --> S1["Adapter · Decorator · Facade · Proxy · Composite"]
+  B --> B1["Strategy · Observer · Command · State · Chain of Responsibility · Template Method · Iterator"]
+```
+
+## Creational patterns
+
+| Pattern | Intent | Use when |
+| --- | --- | --- |
+| Singleton | Exactly one instance with a global access point | Shared resource such as config, a registry or a connection pool (use sparingly) |
+| Factory Method | Let subclasses or a method decide which concrete class to create | Callers should not know concrete types; creation logic varies |
+| Abstract Factory | Create **families** of related objects without naming concrete classes | Swappable product families: UI themes, cloud providers, DB drivers |
+| Builder | Construct a complex object step by step | Many optional parameters; immutable objects; avoid telescoping constructors |
+
+### Singleton (thread-safe)
+
+```java
+// Option 1: initialization-on-demand holder. Lazy and thread-safe via class loading, no locks.
+public final class Config {
+    private Config() { }
+    private static class Holder { static final Config INSTANCE = new Config(); }
+    public static Config getInstance() { return Holder.INSTANCE; }
+}
+
+// Option 2: enum singleton. Also safe against reflection and serialization attacks.
+public enum IdGenerator {
+    INSTANCE;
+    private final AtomicLong next = new AtomicLong();
+    public long nextId() { return next.incrementAndGet(); }
+}
+```
+
+Double-checked locking also works, but only with a `volatile` field; the holder idiom or enum is simpler.
+
+### Factory Method
+
+```java
+interface Notification { void send(String msg); }
+class EmailNotification implements Notification { public void send(String m) { } }
+class SmsNotification   implements Notification { public void send(String m) { } }
+
+class NotificationFactory {
+    static Notification create(Channel channel) {
+        return switch (channel) {
+            case EMAIL -> new EmailNotification();
+            case SMS   -> new SmsNotification();
+        };
+    }
+}
+```
+
+Strictly, the GoF Factory Method uses a subclass overriding a creation method; the static version above is often called a **simple factory**. Both hide concrete classes from callers.
+
+### Abstract Factory
+
+An interface with several creation methods that return related products: `GuiFactory` with `createButton()` and `createCheckbox()`, implemented by `MacFactory` and `WindowsFactory`. Switching the factory switches the whole family consistently.
+
+### Builder
+
+```java
+public final class HttpRequest {
+    private final String url, method;
+    private final Map<String, String> headers;
+    private final Duration timeout;
+
+    private HttpRequest(Builder b) {
+        url = b.url; method = b.method; headers = Map.copyOf(b.headers); timeout = b.timeout;
+    }
+    public static Builder builder(String url) { return new Builder(url); }
+
+    public static final class Builder {
+        private final String url;
+        private String method = "GET";
+        private final Map<String, String> headers = new HashMap<>();
+        private Duration timeout = Duration.ofSeconds(10);
+
+        private Builder(String url) { this.url = Objects.requireNonNull(url); }
+        public Builder method(String m)              { this.method = m; return this; }
+        public Builder header(String k, String v)    { headers.put(k, v); return this; }
+        public Builder timeout(Duration t)           { this.timeout = t; return this; }
+        public HttpRequest build()                   { return new HttpRequest(this); }
+    }
+}
+
+HttpRequest req = HttpRequest.builder("https://api.example.com")
+    .method("POST").header("Auth", "token").timeout(Duration.ofSeconds(2)).build();
+```
+
+## Structural patterns
+
+| Pattern | Intent | Use when | Real example |
+| --- | --- | --- | --- |
+| Adapter | Convert one interface into another that clients expect | Integrating a third-party or legacy API | `InputStreamReader` adapts bytes to chars |
+| Decorator | Add behaviour by wrapping an object with the same interface | Optional, stackable features without subclass explosion | `BufferedInputStream(new FileInputStream(...))` |
+| Facade | Provide one simple interface over a complex subsystem | Hide many classes behind one entry point | `OrderFacade.placeOrder()` calling inventory, payment, shipping |
+| Proxy | A stand-in that controls access to the real object | Lazy loading, access control, caching, remote calls | Spring AOP proxies, Hibernate lazy entities |
+| Composite | Treat individual objects and groups uniformly as a tree | Part-whole hierarchies | File system folders and files, UI component trees |
+
+### Decorator
+
+```java
+interface DataSource { String read(); }
+
+class FileDataSource implements DataSource {
+    public String read() { return "raw data"; }
+}
+
+abstract class DataSourceDecorator implements DataSource {
+    protected final DataSource inner;
+    DataSourceDecorator(DataSource inner) { this.inner = inner; }
+}
+
+class DecryptingSource extends DataSourceDecorator {
+    DecryptingSource(DataSource d) { super(d); }
+    public String read() { return decrypt(inner.read()); }
+    private String decrypt(String s) { return s; }
+}
+
+class DecompressingSource extends DataSourceDecorator {
+    DecompressingSource(DataSource d) { super(d); }
+    public String read() { return decompress(inner.read()); }
+    private String decompress(String s) { return s; }
+}
+
+// Stack behaviours at runtime, in any order
+DataSource src = new DecompressingSource(new DecryptingSource(new FileDataSource()));
+```
+
+Decorator vs Proxy: same structure (wrap and delegate), different intent. Decorator **adds** behaviour chosen by the client; Proxy **controls access** to the real object, usually transparently.
+
+## Behavioral patterns
+
+| Pattern | Intent | Use when |
+| --- | --- | --- |
+| Strategy | Encapsulate interchangeable algorithms behind one interface | Pricing rules, sorting, routing, payment methods |
+| Observer | Notify many dependents when one object's state changes | Event listeners, UI updates, domain events |
+| Command | Turn a request into an object | Undo/redo, queues of jobs, macro recording |
+| State | Change an object's behaviour when its internal state changes | Order lifecycle, vending machine, TCP connection |
+| Chain of Responsibility | Pass a request along handlers until one handles it | Middleware, logging levels, approval workflows, validation |
+| Template Method | Fix an algorithm's skeleton; let subclasses fill in steps | Frameworks with hooks (`AbstractList`, JUnit lifecycle) |
+| Iterator | Traverse a collection without exposing its internals | Any custom collection (`Iterable`, `Iterator`) |
+
+### Strategy
+
+```java
+interface PricingStrategy { double price(double base); }
+
+class RegularPricing implements PricingStrategy { public double price(double b) { return b; } }
+class SalePricing implements PricingStrategy {
+    private final double discount;
+    SalePricing(double discount) { this.discount = discount; }
+    public double price(double b) { return b * (1 - discount); }
+}
+
+class Checkout {
+    private PricingStrategy strategy;
+    Checkout(PricingStrategy s) { this.strategy = s; }
+    void setStrategy(PricingStrategy s) { this.strategy = s; }
+    double total(double base) { return strategy.price(base); }
+}
+
+// With lambdas, simple strategies need no class at all
+PricingStrategy blackFriday = b -> b * 0.5;
+```
+
+```mermaid
+%% Strategy: the context holds a reference to an interchangeable algorithm
+classDiagram
+  class Checkout {
+    -PricingStrategy strategy
+    +setStrategy(PricingStrategy)
+    +total(double) double
+  }
+  class PricingStrategy {
+    <<interface>>
+    +price(double) double
+  }
+  class RegularPricing
+  class SalePricing {
+    -double discount
+  }
+  class MemberPricing
+  Checkout o-- PricingStrategy
+  PricingStrategy <|.. RegularPricing
+  PricingStrategy <|.. SalePricing
+  PricingStrategy <|.. MemberPricing
+```
+
+### Observer
+
+```java
+interface OrderListener { void onOrderPlaced(Order order); }
+
+class OrderService {
+    private final List<OrderListener> listeners = new CopyOnWriteArrayList<>();
+    void subscribe(OrderListener l)   { listeners.add(l); }
+    void unsubscribe(OrderListener l) { listeners.remove(l); }
+
+    void place(Order order) {
+        // ... persist order ...
+        listeners.forEach(l -> l.onOrderPlaced(order));
+    }
+}
+
+orderService.subscribe(order -> emailService.sendConfirmation(order));
+orderService.subscribe(order -> analytics.track("order_placed", order.id()));
+```
+
+`CopyOnWriteArrayList` lets listeners be added or removed safely while notifications are in progress.
+
+```mermaid
+%% Observer: the subject knows only the listener interface, not concrete observers
+classDiagram
+  class OrderService {
+    -List~OrderListener~ listeners
+    +subscribe(OrderListener)
+    +unsubscribe(OrderListener)
+    +place(Order)
+  }
+  class OrderListener {
+    <<interface>>
+    +onOrderPlaced(Order)
+  }
+  class EmailNotifier
+  class AnalyticsTracker
+  class InventoryUpdater
+  OrderService "1" o-- "many" OrderListener
+  OrderListener <|.. EmailNotifier
+  OrderListener <|.. AnalyticsTracker
+  OrderListener <|.. InventoryUpdater
+```
+
+Follow one `place(order)` call to see how a single event fans out to every subscribed listener without the subject knowing who they are.
+
+<Walkthrough
+  title="Observer: one order event, three listeners"
+  height={360}
+  nodes={[
+    { id: 'api', label: 'OrderController', sub: 'POST /orders', x: 10, y: 50, kind: 'client' },
+    { id: 'svc', label: 'OrderService', sub: 'subject', x: 40, y: 50, kind: 'service' },
+    { id: 'email', label: 'EmailNotifier', sub: 'listener', x: 82, y: 15, kind: 'worker' },
+    { id: 'analytics', label: 'AnalyticsTracker', sub: 'listener', x: 82, y: 50, kind: 'worker' },
+    { id: 'inv', label: 'InventoryUpdater', sub: 'listener', x: 82, y: 85, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'api', to: 'svc', label: 'place(order #812)', detail: 'The controller calls the subject. It does not know any listeners exist.' },
+    { from: 'svc', to: 'svc', label: 'repo.save(order)', detail: 'The subject does its own job first: persist the order.' },
+    { from: 'svc', to: 'email', label: 'onOrderPlaced(order)', detail: 'The subject loops over its CopyOnWriteArrayList of OrderListener and calls each one.' },
+    { from: 'email', to: 'email', label: 'sendConfirmation(order)', tone: 'ok', detail: 'The email listener sends the receipt.' },
+    { from: 'svc', to: 'analytics', label: 'onOrderPlaced(order)', detail: 'Same call, same interface, different behaviour.' },
+    { from: 'analytics', to: 'analytics', label: 'track(order_placed, 812)', tone: 'ok', detail: 'Analytics records the event.' },
+    { from: 'svc', to: 'inv', label: 'onOrderPlaced(order)', detail: 'Inventory listener reserves stock. Adding a fourth listener needs only a new subscribe call.' },
+    { from: 'inv', to: 'svc', label: 'throws StockException', tone: 'bad', detail: 'A failing listener must not break the others or the order. Wrap each call in try/catch, or dispatch asynchronously.' },
+    { from: 'svc', to: 'api', label: '201 Created', tone: 'ok', detail: 'The order is placed. For durable, cross-service listeners, publish to Kafka instead of calling in-process.' },
+  ]}
+/>
+
+### State
+
+```java
+interface OrderState {
+    OrderState pay(Order o);
+    OrderState ship(Order o);
+    OrderState cancel(Order o);
+}
+
+class Created implements OrderState {
+    public OrderState pay(Order o)    { return new Paid(); }
+    public OrderState ship(Order o)   { throw new IllegalStateException("Pay first"); }
+    public OrderState cancel(Order o) { return new Cancelled(); }
+}
+class Paid implements OrderState {
+    public OrderState pay(Order o)    { throw new IllegalStateException("Already paid"); }
+    public OrderState ship(Order o)   { return new Shipped(); }
+    public OrderState cancel(Order o) { o.refund(); return new Cancelled(); }
+}
+// Shipped and Cancelled reject further transitions in the same way
+
+class Order {
+    private OrderState state = new Created();
+    void pay()    { state = state.pay(this); }
+    void ship()   { state = state.ship(this); }
+    void cancel() { state = state.cancel(this); }
+    void refund() { }
+}
+```
+
+```mermaid
+%% The order lifecycle the State pattern encodes
+stateDiagram-v2
+  [*] --> Created
+  Created --> Paid: pay
+  Created --> Cancelled: cancel
+  Paid --> Shipped: ship
+  Paid --> Cancelled: cancel and refund
+  Shipped --> [*]
+  Cancelled --> [*]
+```
+
+### Chain of Responsibility
+
+```java
+abstract class Handler {
+    private Handler next;
+    Handler linkWith(Handler next) { this.next = next; return next; }
+
+    boolean handle(Request req) {
+        return next == null || next.handle(req);   // pass along by default
+    }
+}
+
+class AuthHandler extends Handler {
+    @Override boolean handle(Request r) {
+        if (r.token() == null) return false;        // stop the chain
+        return super.handle(r);
+    }
+}
+class RateLimitHandler extends Handler {
+    @Override boolean handle(Request r) {
+        if (!limiter.tryAcquire(r.clientId())) return false;
+        return super.handle(r);
+    }
+}
+
+Handler chain = new AuthHandler();
+chain.linkWith(new RateLimitHandler()).linkWith(new ValidationHandler());
+boolean ok = chain.handle(request);
+```
+
+This is exactly how servlet filters, Spring Security's filter chain and Express or Netty pipelines work.
+
+### Command, Template Method and Iterator in one line each
+
+- **Command**: `interface Command { void execute(); void undo(); }`; an editor pushes executed commands on a stack to support undo.
+- **Template Method**: an abstract `DataImporter.importFile()` calls `read()`, `parse()`, `save()` in fixed order; subclasses override `parse()` for CSV or JSON.
+- **Iterator**: implement `Iterable<T>` and return an `Iterator<T>` so callers can use for-each without knowing your internal structure.
+
+## Problem to pattern cheat sheet
+
+| Problem | Pattern |
+| --- | --- |
+| Algorithm or rule varies (pricing, routing, spot allocation) | Strategy |
+| Behaviour depends on lifecycle status | State |
+| Many components must react to an event | Observer |
+| Object has many optional parameters | Builder |
+| Hide which concrete class gets created | Factory Method |
+| Create consistent families of objects | Abstract Factory |
+| Exactly one shared instance | Singleton (or one instance managed by DI) |
+| Add features to an object at runtime, stackable | Decorator |
+| Make an incompatible interface fit | Adapter |
+| Simplify a complex subsystem | Facade |
+| Lazy load, cache or guard access to an object | Proxy |
+| Tree of items where leaves and groups behave alike | Composite |
+| Request passes through a series of checks | Chain of Responsibility |
+| Undo/redo or queue requests | Command |
+| Fixed steps with customisable parts | Template Method |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Proven solutions to common problems; fewer design mistakes',
+    'Shared vocabulary: saying Strategy explains a design in one word',
+    'Encourage OCP and loose coupling through interfaces and composition',
+    'Make extension points explicit',
+  ]}
+  cons={[
+    'Overuse adds layers and indirection for problems you do not have',
+    'Some patterns work around missing language features (lambdas, sealed types)',
+    'Singleton and heavy inheritance-based patterns can hurt testability',
+    'Learning the name is easy; knowing when not to use it is the hard part',
+  ]}
+/>
+
+## Best practices
+
+- Start from the **problem and the axis of change**, then pick the pattern; never the other way round.
+- Prefer **composition-based patterns** (Strategy, Decorator) over inheritance-based ones (Template Method) when either fits.
+- Use **lambdas** for single-method strategies, commands and observers.
+- Replace hand-rolled Singletons with a **single instance managed by your DI container**.
+- Keep observers **fast or asynchronous**; a slow listener blocks the subject.
+
+## Real-world examples
+
+<Callout type="example">
+- **Java I/O** streams are Decorators: `new BufferedReader(new InputStreamReader(new FileInputStream(f)))`.
+- **`java.util.Comparator`** is a Strategy passed to `Collections.sort` and `List.sort`.
+- **Spring**: beans are singletons by default (container-managed), `@Transactional` works through Proxies, `JdbcTemplate` is a Template Method, `ApplicationEventPublisher` is Observer.
+- **Servlet filters and Spring Security** form a Chain of Responsibility.
+- **Lombok `@Builder`** and Java's `HttpClient.newBuilder()` and `HttpRequest.newBuilder()` are Builders.
+- **Kafka and other pub/sub systems** are the Observer idea distributed across a network.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Records** (Java 16) make immutable value classes trivial; a Builder is now mostly needed only for many optional fields.
+- **Sealed interfaces** (Java 17) with **pattern matching for switch and record patterns** (Java 21) give exhaustive, type-safe dispatch over a closed set of types. This replaces many uses of the **Visitor** pattern, and the compiler warns when a case is missing.
+- **Virtual threads** (Java 21) make blocking code cheap, reducing the need for callback-heavy async patterns and complex thread-pool juggling. Note that pinning while holding a `synchronized` lock was largely removed in Java 24.
+- **Lambdas and functional interfaces** have turned Strategy, Command and Observer into one-liners in most modern codebases.
+</Callout>
+
+## Comparison with related concepts
+
+| | Strategy | State | Decorator | Proxy |
+| --- | --- | --- | --- | --- |
+| Who chooses the behaviour | The client | The object itself, as it transitions | The client, by wrapping | The proxy, transparently |
+| Objects know each other | Strategies are independent | States know the next state | Wraps one inner object | Wraps one real subject |
+| Typical purpose | Swap algorithm | Model lifecycle | Add responsibilities | Control access |
+
+## Analogy
+
+<Callout type="analogy">
+A **coffee shop**. **Builder**: you order step by step: large, oat milk, extra shot, then "build". **Decorator**: each add-on wraps the coffee and adds to the price. **Strategy**: the cashier applies a regular, student or happy-hour pricing rule. **Observer**: your buzzer goes off when the order is ready. **State**: the order moves from placed to brewing to ready, and what you can do (cancel, pick up) depends on where it is. **Chain of Responsibility**: a complaint goes to the barista, then the manager, then head office, until someone resolves it.
+</Callout>
+
+## Interview questions
+
+<QA q="Strategy vs State: they look the same, so what is the difference?">
+Both have a context delegating to an interface with several implementations. The difference is **who switches** and **why**:
+
+- **Strategy**: the **client** picks the algorithm (pricing rule, sort order). Strategies are independent and usually do not know about each other.
+- **State**: the **object transitions itself** as events happen. Each state knows which state comes next (Created → Paid → Shipped) and what actions are legal.
+
+Strategy is about choosing *how* to do something; State is about behaviour changing with *where the object is in its lifecycle*.
+</QA>
+
+<QA q="Why use Decorator instead of inheritance?">
+With inheritance, every combination of features needs its own subclass: `EncryptedCompressedFile`, `BufferedEncryptedFile` and so on, an explosion of classes fixed at compile time. **Decorator** wraps an object with another of the same interface, so features stack in any combination and order **at runtime**, and each decorator has a single responsibility. It follows OCP (new feature = new decorator) and composition over inheritance. The cost is many small objects and stack traces through several wrappers.
+</QA>
+
+<QA q="Why is Singleton sometimes considered an anti-pattern?">
+- It is **global mutable state** in disguise: hidden dependencies, order-dependent bugs.
+- It **hurts testability**: callers use `getInstance()` directly, so you cannot inject a fake.
+- It violates **SRP** (manages its own lifecycle plus its job) and **DIP** (callers depend on a concrete class).
+- In multi-classloader or distributed setups, "one instance" is per classloader or per JVM, not per system.
+- Naive lazy implementations are not thread-safe.
+
+Better: make a normal class and let the DI container create one instance and inject it. If you need a true Singleton, use the holder idiom or an enum.
+</QA>
+
+<QA q="Factory Method vs Abstract Factory?">
+**Factory Method** creates **one product**, letting a subclass or a method decide the concrete type (`NotificationFactory.create(EMAIL)`).
+
+**Abstract Factory** is an interface for creating **families of related products** that must be used together (`GuiFactory` creating buttons, checkboxes and menus that all match the Mac or Windows look). Abstract factories are often implemented with several factory methods. Use Abstract Factory when consistency across a set of products matters.
+</QA>
+
+<QA q="Where does the Observer pattern appear in real systems?">
+- **UI and event listeners**: button click handlers, JavaScript `addEventListener`, Android listeners.
+- **Frameworks**: Spring `ApplicationEvent` and `@EventListener`, Java `PropertyChangeListener`.
+- **Reactive streams**: RxJava, Project Reactor, the `java.util.concurrent.Flow` API.
+- **Distributed pub/sub**: Kafka, SNS, Redis pub/sub and webhooks are Observer across processes, with a broker decoupling publisher and subscribers.
+- **Databases**: change data capture and triggers notify downstream consumers.
+
+The key benefit is that the subject does not know concrete subscribers, so new reactions are added without touching it.
+</QA>
+
+<QA q="When would you use Chain of Responsibility?">
+When a request should pass through a sequence of independent handlers, each of which can process it, modify it, or stop it, and the set or order of handlers should be configurable. Examples: HTTP middleware (auth, rate limit, logging, validation), servlet filters, expense approval (manager, director, VP by amount), and logging frameworks passing events up appender chains. It keeps each check small and single-purpose, and new handlers are added without changing the others.
+</QA>
+
+<QA q="How do modern Java features change the way you apply patterns?">
+Lambdas make single-method patterns (Strategy, Command, Observer) one-liners. Records remove boilerplate for immutable value objects, reducing the need for Builders for small types. Sealed interfaces plus pattern matching for `switch` give exhaustive dispatch over closed hierarchies, often replacing Visitor. Virtual threads let you write simple blocking code at high concurrency instead of complex async callbacks. The patterns' ideas remain; their implementation gets lighter.
+</QA>
+
+<Callout type="key">
+Know the **problem each pattern solves**, not just its diagram. In interviews, reach first for Strategy (varying rules), State (lifecycles), Observer (events), Factory and Builder (creation), Decorator (stackable features) and Chain of Responsibility (pipelines), and justify each with a concrete requirement.
+</Callout>

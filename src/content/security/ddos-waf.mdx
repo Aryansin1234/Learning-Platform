@@ -1,0 +1,264 @@
+export const meta = {
+  title: 'DDoS Protection & WAF',
+  summary: 'How large systems survive floods of junk traffic and malicious requests: anycast absorption, scrubbing, rate limits, WAF rules and bot management.',
+  level: 'Intermediate',
+  tags: ['DDoS', 'WAF', 'SYN flood', 'amplification', 'anycast', 'rate limiting', 'bot management', 'Cloudflare', 'AWS Shield', 'OWASP'],
+  order: 5,
+};
+
+<Callout type="tldr">
+A **DDoS** attack tries to exhaust bandwidth, connection tables or server CPU with traffic from many sources. You do not fight it at your origin; you **absorb it at the edge** with a large anycast network, filter volumetric junk, and apply **rate limits, WAF rules and bot detection** to the HTTP layer. Then make sure the origin **only accepts traffic from the edge**, or attackers simply go around it.
+</Callout>
+
+## Definition
+
+- **DoS (denial of service)**: making a service unavailable to real users by overwhelming it.
+- **DDoS (distributed DoS)**: the same, from thousands to millions of sources, usually a **botnet** of hijacked IoT devices, servers or proxies, so you cannot just block one IP.
+- **WAF (web application firewall)**: an L7 filter that inspects HTTP requests and blocks malicious ones, like SQL injection, cross-site scripting or abusive request patterns.
+
+## Types of attacks
+
+| Layer | Attack | What it exhausts | Typical defence |
+| --- | --- | --- | --- |
+| L3 volumetric | UDP floods, amplification (DNS, NTP, memcached, CLDAP) | Link bandwidth (Gbps to Tbps) | Anycast capacity, upstream filtering, scrubbing |
+| L3/L4 protocol | SYN flood, ACK flood, fragmented packets | Connection tables, firewall state | SYN cookies, stateless filtering, rate limits per source |
+| L7 application | HTTP GET/POST floods, cache-busting queries, slowloris | App CPU, database, threads | Rate limiting, WAF, bot detection, challenges, caching |
+| Protocol abuse | HTTP/2 Rapid Reset, TLS renegotiation | Proxy CPU per connection | Patched servers, per-connection stream limits |
+
+Attacks are measured differently: **bits per second** (volumetric), **packets per second** (protocol, stresses routers) and **requests per second** (L7).
+
+### Reflection and amplification
+
+The attacker sends small requests to open servers (DNS resolvers, NTP, memcached) with the **source IP spoofed** to be the victim's. The servers send much larger replies to the victim.
+
+```mermaid
+%% Spoofed small requests become large replies aimed at the victim
+flowchart LR
+  BOT([Botnet]) -->|"60-byte query, src spoofed = victim"| R1["Open DNS resolver"]
+  BOT -->|"spoofed"| R2["Exposed memcached"]
+  BOT -->|"spoofed"| R3["NTP server (monlist)"]
+  R1 -->|"3,000-byte reply"| V[(Victim IP)]
+  R2 -->|"huge reply, up to tens of thousands x"| V
+  R3 -->|"amplified reply"| V
+```
+
+Defences: providers apply **BCP 38** ingress filtering against spoofing, operators close open resolvers and memcached UDP, and victims rely on edge networks large enough to soak up the volume.
+
+### SYN flood and SYN cookies
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Attacker (spoofed IPs)
+  participant S as Server
+  participant C as Real client
+  A->>S: SYN (fake source)
+  Note over S: Without cookies, a half-open entry is stored, table fills up
+  S-->>A: SYN-ACK (to nowhere)
+  C->>S: SYN
+  Note over S: SYN cookies on, encode state in the sequence number, store nothing
+  S-->>C: SYN-ACK (seq = cookie)
+  C->>S: ACK (ack = cookie + 1)
+  Note over S: Validate cookie, create connection only now
+```
+
+With **SYN cookies**, the server stays stateless until the client completes the handshake, so spoofed SYNs cost almost nothing.
+
+### HTTP floods and Rapid Reset
+
+L7 floods look like real traffic: valid TLS, valid HTTP, real browser-like headers, often sent through residential proxies. They target **expensive endpoints** (search, login, cache-busting query strings).
+
+**HTTP/2 Rapid Reset (CVE-2023-44487)**, disclosed in October 2023, abused HTTP/2 multiplexing: the client opens a stream and immediately cancels it with `RST_STREAM`, repeating very fast. Cancelled streams do not count toward the concurrent stream limit, but the server still does work for each. Google reported a peak of about 398 million requests per second, and Cloudflare and AWS reported similar record floods. Fixes limit resets per connection and close abusive connections.
+
+## How protection works
+
+```mermaid
+%% Defence in depth from network edge to origin
+flowchart LR
+  T([Internet traffic]) --> AC{{"Anycast edge · 300+ PoPs"}}
+  AC -->|"drop L3/L4 junk"| F1["Network filters · SYN cookies, UDP drop"]
+  F1 --> F2["Rate limits per IP, ASN, path"]
+  F2 --> F3["WAF rules · OWASP, managed sets"]
+  F3 --> F4["Bot management · fingerprints, challenges"]
+  F4 --> CDN["Cache · serve without origin"]
+  CDN -->|"cache miss only"| O[("Origin · CDN IPs only")]
+```
+
+### Anycast absorption
+
+The same IP address is announced from every point of presence (PoP). BGP sends each bot to its **nearest PoP**, so a global botnet's traffic is **split across hundreds of locations** and no single site melts. This is why CDNs with very large total capacity can absorb multi-Tbps attacks.
+
+### Scrubbing centres
+
+Some providers (Akamai Prolexic, cloud DDoS services, ISPs) redirect traffic through **scrubbing centres** with BGP or DNS during an attack, filter it, and forward clean traffic over a tunnel or direct link. **Always-on** mode avoids the delay of switching.
+
+### Rate limiting
+
+Limit requests per client key (IP, API key, session, ASN, JA3 or JA4 TLS fingerprint) per window, usually with **token bucket** or sliding window counters at the edge. Tighter limits on **expensive or sensitive endpoints** like login, search and checkout.
+
+### WAF rules
+
+- **Managed rule sets**: OWASP Core Rule Set (CRS), AWS Managed Rules, Cloudflare Managed Ruleset, updated by the vendor for new CVEs (Log4Shell rules shipped within hours in 2021).
+- **OWASP Top 10** categories: injection, broken access control, security misconfiguration, vulnerable components and so on. A WAF helps with some (injection, known CVE payloads) but cannot fix broken access control in your code.
+- **Custom rules**: block by country, path, header, method, or known bad user agents.
+- Run new rules in **log (count) mode** first to measure false positives, then switch to block.
+
+### Bot management and challenges
+
+- **Signals**: TLS and HTTP/2 fingerprints, IP reputation, behaviour (mouse, timing), headless browser detection, request rate.
+- **Responses**: allow, rate limit, block, or **challenge**. Modern challenges (Cloudflare Turnstile, managed challenges) run invisible JavaScript proofs and only fall back to puzzles when unsure.
+- **Good bots** (search engines) are verified by reverse DNS or published IP ranges.
+
+<Walkthrough
+  title="Botnet HTTP flood hits a CDN-protected site"
+  height={340}
+  nodes={[
+    { id: 'bots', label: 'Botnet', sub: '40k hijacked devices', x: 9, y: 16, kind: 'external' },
+    { id: 'user', label: 'Real shopper', sub: 'Chrome, Lyon', x: 9, y: 84, kind: 'client' },
+    { id: 'pop', label: 'Edge PoPs', sub: 'anycast 198.51.100.1', x: 36, y: 50, kind: 'edge' },
+    { id: 'waf', label: 'WAF + bot mgmt', sub: 'rules, scores', x: 62, y: 50, kind: 'lb' },
+    { id: 'origin', label: 'Origin', sub: 'allows CDN IPs only', x: 88, y: 38, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'bots', to: 'pop', label: 'GET /search?q=rand… ×3M rps', tone: 'bad', detail: 'Bots send valid-looking HTTPS requests with random query strings so the cache cannot help.' },
+    { from: 'pop', to: 'pop', label: 'anycast: load split over PoPs', detail: 'BGP routes each bot to its nearest PoP. No single location sees more than a fraction of the flood.' },
+    { from: 'pop', to: 'waf', label: 'eval: rate, JA4, bot score', detail: 'Each request is scored: identical TLS fingerprints, no cookies, thousands of requests per second per IP range, low bot score.' },
+    { from: 'waf', to: 'bots', label: '429 / managed challenge / drop', tone: 'bad', detail: 'Rate limit rules return 429, suspicious clients get a JavaScript challenge that scripts fail, known bad sources are dropped.' },
+    { from: 'user', to: 'pop', label: 'GET /search?q=shoes', detail: 'A real shopper hits the same anycast IP at her nearest PoP.' },
+    { from: 'pop', to: 'waf', label: 'bot score 92, under limit', tone: 'ok', detail: 'Browser fingerprint, cookie history and behaviour look human, and she is under the rate limit, so no challenge is needed.' },
+    { from: 'waf', to: 'origin', label: 'GET /search + CF-Connecting-IP', detail: 'Clean traffic is forwarded to the origin over a pooled connection, carrying the real client IP in a header.' },
+    { from: 'origin', to: 'waf', label: '200 OK', tone: 'ok', detail: 'The origin sees normal load, because nearly all attack traffic stopped at the edge.' },
+    { from: 'bots', to: 'origin', label: 'SYN → origin IP (bypass)', tone: 'bad', detail: 'Attackers discover the origin IP from old DNS records and try to go around the CDN.' },
+    { from: 'origin', to: 'origin', label: 'drop: src not in CDN ranges', tone: 'warn', detail: 'Security groups only allow the CDN’s published IP ranges (plus authenticated origin pulls), so direct traffic is dropped.' },
+  ]}
+/>
+
+### Origin protection
+
+Edge protection is useless if the origin is reachable directly.
+
+- **Allow only CDN IP ranges** in security groups or firewalls (for example the AWS managed prefix list for CloudFront, or Cloudflare's published ranges).
+- **Authenticate the edge**: mTLS authenticated origin pulls, or a secret header checked at the origin.
+- **No public IP at all**: tunnels (Cloudflare Tunnel) or private origins (CloudFront VPC origins, Private Link).
+- **Hide history**: rotate origin IPs if they were ever exposed in DNS, and do not send email from the same IP.
+
+## Providers
+
+| Provider | Products | Notes |
+| --- | --- | --- |
+| Cloudflare | DDoS protection, WAF, Bot Management, Turnstile, Magic Transit | Unmetered DDoS mitigation on all plans, very large anycast network |
+| AWS | Shield Standard (free), Shield Advanced, AWS WAF, CloudFront | Shield Advanced adds a response team and cost protection |
+| Akamai | Prolexic (scrubbing), App and API Protector, Bot Manager | Long history with large enterprises and banks |
+| Google Cloud | Cloud Armor, Cloud Load Balancing | Adaptive protection uses ML to suggest rules |
+| Azure | DDoS Protection, Front Door WAF | Network and application layers |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Edge networks absorb attacks far larger than any single data centre',
+    'WAF blocks common exploits and new CVE payloads quickly via managed rules',
+    'Bot management stops scraping, credential stuffing and inventory hoarding',
+    'Caching and rate limits also protect against accidental traffic spikes',
+  ]}
+  cons={[
+    'False positives can block real users, APIs or partners',
+    'A WAF is not a fix for insecure code, especially access control bugs',
+    'Edge provider becomes a dependency and sees decrypted traffic',
+    'Sophisticated L7 bots using residential proxies are hard to separate from humans',
+    'Cost of premium tiers and per-request WAF pricing at scale',
+  ]}
+/>
+
+## Best practices
+
+- Put every public endpoint behind a **CDN or DDoS-protected edge**, including APIs and DNS.
+- **Lock down the origin** to edge IPs or tunnels; check that no old DNS record leaks it.
+- **Cache aggressively** and normalise cache keys so random query strings do not bypass the cache.
+- **Rate limit** per user, API key and IP, with stricter limits on login, search and checkout.
+- Enable **managed WAF rules**, start in log mode, then block; review false positives.
+- Make expensive endpoints cheap: pagination limits, timeouts, queueing, circuit breakers.
+- **Autoscale** with limits, so an attack does not turn into an unlimited bill.
+- Write and rehearse a **DDoS runbook**: who to call, how to enable under-attack mode, which features to shed.
+
+## Real-world examples
+
+<Callout type="example">
+- **GitHub 2018**: a 1.35 Tbps memcached amplification attack was mitigated within minutes by routing through Akamai Prolexic.
+- **Dyn 2016**: the Mirai IoT botnet flooded a major DNS provider, making Twitter, Netflix and others unreachable for many users.
+- **HTTP/2 Rapid Reset 2023**: Google, Cloudflare and AWS jointly disclosed record L7 floods and coordinated patches across servers and proxies.
+- **E-commerce launches**: bot management stops scalper bots from buying limited stock (sneakers, tickets, GPUs) in seconds.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Record sizes keep climbing**: Cloudflare reported a 5.6 Tbps attack from a Mirai variant in late 2024, a 7.3 Tbps attack in mid-2025, and later in 2025 attacks above 20 Tbps attributed to the Aisuru botnet, most lasting under a minute. Short, huge bursts mean mitigation must be automatic.
+- **Hyper-volumetric L7 attacks** continue after Rapid Reset, and further HTTP/2 weaknesses such as the CONTINUATION flood (2024) showed that protocol features remain a target.
+- **Residential proxy networks and AI crawlers**: much bot traffic now comes from residential IPs, and CDNs have added controls to block or charge AI scrapers.
+- **OWASP Top 10** received a 2025 update to its 2021 list, and API-specific risks are covered by the OWASP API Security Top 10 (2023).
+- **Invisible challenges** (Turnstile, private access tokens) are replacing traditional CAPTCHAs.
+</Callout>
+
+## Comparison with related concepts
+
+| | Network firewall | WAF | DDoS protection | API gateway |
+| --- | --- | --- | --- | --- |
+| Layer | L3/L4 | L7 HTTP | L3 to L7 | L7 |
+| Looks at | IPs, ports, protocols | Request content, headers, body | Volume and patterns across all traffic | Auth, quotas, routing per API |
+| Main threat | Unwanted connections | Exploits, injection, abuse | Availability attacks | Misuse of APIs by clients |
+| Example | Security groups, iptables | AWS WAF, ModSecurity with CRS | Shield, Cloudflare, Prolexic | Kong, Apigee, AWS API Gateway |
+
+## Analogy
+
+<Callout type="analogy">
+A DDoS is a **flash mob blocking the entrance of a shop**. Anycast is opening **hundreds of entrances around the city**, so the mob splits up. The WAF is a **door guard who checks bags** for weapons (malicious payloads). Bot management is the guard noticing that 500 people are wearing the same coat and walking in perfect rhythm. Origin protection is **bricking up the back door**, so the crowd cannot sneak in from the alley.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between L3/L4 and L7 DDoS attacks?">
+**L3/L4** attacks target bandwidth and connection state: UDP floods, reflection and amplification, SYN floods. They are measured in bits or packets per second and filtered by large networks, stateless filters and SYN cookies. **L7** attacks send valid-looking HTTP requests to exhaust application resources (CPU, database), measured in requests per second. They need request-aware defences: caching, rate limiting, WAF rules, bot scoring and challenges.
+</QA>
+
+<QA q="How does anycast help absorb DDoS attacks?">
+The same IP prefix is announced from many PoPs worldwide, and BGP delivers each packet to the nearest one. A distributed botnet's traffic is therefore spread across all PoPs instead of converging on one data centre. Each location filters its share, so total capacity across the network, often hundreds of Tbps, is what matters. It also keeps latency low for real users.
+</QA>
+
+<QA q="How do SYN cookies work?">
+Instead of storing a half-open connection on each SYN, the server encodes connection details (a hash of addresses, ports, a timestamp and a secret, plus MSS) into the initial sequence number of its SYN-ACK and stores nothing. A real client returns ACK with that number plus one; the server recomputes and checks it, then creates the connection. Spoofed SYNs never complete, so they cost almost no memory.
+</QA>
+
+<QA q="What is an amplification attack and how is it mitigated?">
+The attacker sends small requests with the victim's spoofed source IP to UDP services that reply with much larger responses (DNS, NTP monlist, memcached, CLDAP), multiplying bandwidth. Mitigation: networks filter spoofed traffic (BCP 38), service owners close or rate limit open reflectors, and victims sit behind anycast networks or scrubbing services that drop unexpected UDP from those ports.
+</QA>
+
+<QA q="What does a WAF protect against, and what can it not do?">
+It inspects HTTP requests and blocks known attack patterns: SQL injection, XSS, path traversal, exploit payloads for known CVEs, abusive patterns, and requests from bad sources. It can also apply rate limits and virtual patches. It **cannot** fix business logic flaws, broken access control (user A reading user B's order with a valid request), or vulnerabilities hidden in encrypted or unusual payloads it does not parse. It complements secure code, it does not replace it.
+</QA>
+
+<QA q="Your site is behind a CDN but still goes down during an attack. What could be wrong?">
+- The **origin IP is exposed** and attacked directly; fix with CDN-only allow-lists, authenticated pulls or tunnels.
+- Attack traffic is **cache-busting** (random query strings or POSTs), so every request hits the origin; normalise cache keys and rate limit.
+- **Expensive endpoints** like search or login are unprotected by rate limits.
+- **DNS** is hosted elsewhere without protection.
+- Autoscaling or the database is the bottleneck; add queueing, timeouts and load shedding.
+</QA>
+
+<QA q="What was HTTP/2 Rapid Reset?">
+CVE-2023-44487, disclosed in October 2023. HTTP/2 lets a client open many streams on one connection. Attackers opened a stream and immediately sent `RST_STREAM` to cancel it, over and over. Because cancelled streams no longer count toward the concurrent stream limit, a few connections could generate enormous request rates while servers did work for each one. Google saw about 398 million requests per second. Fixes in servers and proxies track resets per connection and close connections that abuse them.
+</QA>
+
+<QA q="How would you design DDoS protection for a new public API?">
+1. Front it with a CDN or edge provider using anycast, including DNS.
+2. Restrict the origin to edge IPs or a private tunnel.
+3. Require API keys or tokens and rate limit per key, per IP and per endpoint, with lower limits on costly operations.
+4. Enable managed WAF rules and schema validation for the API.
+5. Add bot management for public, unauthenticated endpoints.
+6. Make the backend resilient: timeouts, queues, autoscaling with caps, graceful degradation.
+7. Monitor traffic baselines, alert on anomalies and keep a runbook.
+</QA>
+
+<Callout type="key">
+Absorb **volume at the edge** with anycast and scrubbing, defeat **protocol attacks** with stateless tricks like SYN cookies, and stop **L7 floods and exploits** with caching, rate limits, WAF rules and bot management. Then **lock the origin** to the edge. In interviews, always mention the origin bypass and cache-busting as the two classic gaps.
+</Callout>

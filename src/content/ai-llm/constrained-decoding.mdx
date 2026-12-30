@@ -1,0 +1,517 @@
+export const meta = {
+  title: 'Constrained Decoding & Reliable Structured Output',
+  summary: 'How JSON mode, JSON-schema structured outputs and grammar-constrained decoding actually work: logit masking, finite-state machines, context-free grammars and token boundaries, libraries such as Outlines, XGrammar and llguidance, provider strict modes, performance cost, schema design, failure modes, validation and repair loops, and tool-call reliability at scale.',
+  level: 'Advanced',
+  tags: ['constrained decoding', 'structured output', 'JSON schema', 'grammar', 'FSM', 'CFG', 'Outlines', 'XGrammar', 'llguidance', 'tool calling', 'validation', 'strict mode'],
+  order: 15,
+};
+
+<Callout type="tldr">
+An LLM picks each token from a probability distribution over its whole vocabulary. **Constrained decoding** edits that distribution before sampling: a grammar engine tracks where the output is in a format (a regex, a JSON schema, a full grammar) and **masks every token that would make the output invalid**. The model can then only produce text the grammar accepts, so the output always parses. That fixes **syntax**, not **meaning**: the JSON can still be truncated, a refusal, or confidently wrong. Reliable structured output in production is therefore three layers: constrained decoding for shape, **validation** for types and business rules, and a bounded **repair loop** with a safe fallback, all measured as rates at scale.
+</Callout>
+
+The basics (prompt-only JSON, JSON mode, schemas, a simple validate-and-retry loop) are in [Prompt Engineering & Structured Output](#/ai-llm/prompt-engineering). This page explains the machinery underneath and how to run it reliably at volume.
+
+## Definition
+
+- **Structured output**: model output that conforms to a machine-readable format, usually JSON matching a schema, or arguments for a tool call.
+- **Constrained (guided) decoding**: modifying the logits at each decode step so only tokens allowed by a formal constraint can be sampled.
+- **Token mask**: a bit per vocabulary token saying whether it is allowed at this step. Disallowed tokens get a logit of negative infinity.
+- **Finite-state machine (FSM)**: an automaton with a fixed set of states, enough to recognise regular languages such as regexes or flat JSON with bounded structure.
+- **Context-free grammar (CFG)**: rules that can nest, recognised by a pushdown automaton (an FSM plus a stack). Needed for arbitrarily nested JSON, recursive schemas, code or SQL.
+- **Strict mode**: a provider setting that guarantees output conforms to a supplied schema, implemented with constrained decoding on the server.
+
+## Why it matters
+
+- **LLM output feeds code.** A parser error in one of every few hundred calls becomes thousands of failures a day at scale.
+- **Agents chain calls.** If each tool call is 99 percent valid, a 10-step agent succeeds end to end only about 90 percent of the time. See [Tool Calling & MCP](#/agentic-ai/tool-calling-mcp).
+- **Retries cost latency and money.** Every repair round trip adds a full LLM call.
+- **It enables smaller models.** Constraints let a small self-hosted model produce valid output it would often get wrong unaided.
+- **Interview depth.** Commonly reported probes: "How does strict JSON mode guarantee validity?", "Why is valid JSON not enough?", "How would you make tool calling reliable for millions of requests?"
+
+<KeyNumbers items={[
+  { value: '0.99^10 ≈ 0.90', label: 'End-to-end success of a 10-step chain when each step is 99% reliable' },
+  { value: '~100K-260K', label: 'Vocabulary size of modern LLMs, so one mask is that many bits per sequence per step' },
+  { value: '~16-32 KB', label: 'Size of one packed bitmask over such a vocabulary' },
+  { value: 'Tens of ms', label: 'Rough decode step budget at high batch. Mask computation must hide inside it' },
+  { value: '1 call', label: 'Cost of each repair attempt. Budget retries, do not loop until valid' },
+]} />
+
+## How it works
+
+### Masking logits at every step
+
+```mermaid
+%% One decode step with a grammar engine in the loop
+sequenceDiagram
+  participant S as Scheduler
+  participant M as Model on GPU
+  participant G as Grammar engine on CPU
+  S->>G: state for each sequence
+  S->>M: forward pass for the batch
+  G-->>S: bitmask of allowed tokens
+  M-->>S: logits over the vocabulary
+  S->>S: set disallowed logits to minus infinity
+  S->>S: sample token from what remains
+  S->>G: advance state with chosen token
+  Note over S,G: mask for the next step can be computed while the GPU runs
+```
+
+The model is unchanged. Only the sampling step changes: after masking, the remaining probabilities are renormalised and sampling (greedy, temperature, top-p) proceeds as usual. This is why constrained decoding works with any model, but also why it can force the model into text it considers unlikely.
+
+### A toy constrained decoder
+
+The core idea fits in a few lines. The output must be one of three JSON strings, and the vocabulary has multi-character tokens, some useless and some tempting.
+
+```python
+import math, random
+from functools import lru_cache
+
+ALLOWED = ['{"answer": "yes"}', '{"answer": "no"}', '{"answer": "unsure"}']
+VOCAB = ['{"', 'answer', '"', '":', ' "', 'yes', 'no', 'un', 'sure', '"}',
+         'Sure', '!', ' Here', '{', 'ye', 's']
+
+@lru_cache(maxsize=None)
+def viable(prefix):
+    """Can this prefix still be completed into an allowed string with our vocabulary?"""
+    if prefix in ALLOWED:
+        return True
+    return any(viable(prefix + t) for t in VOCAB
+               if any(a.startswith(prefix + t) for a in ALLOWED))
+
+def allowed_tokens(prefix):
+    return [t for t in VOCAB
+            if any(a.startswith(prefix + t) for a in ALLOWED) and viable(prefix + t)]
+
+def fake_logits(prefix):
+    random.seed(len(prefix))
+    # The "model" strongly prefers chatty openers like "Sure" and " Here"
+    return {t: random.gauss(0, 1) + (3.0 if t in ("Sure", " Here") else 0.0) for t in VOCAB}
+
+def constrained_greedy(max_steps=20):
+    out = ""
+    for _ in range(max_steps):
+        if out in ALLOWED:
+            return out
+        ok = set(allowed_tokens(out))
+        logits = fake_logits(out)
+        masked = {t: (l if t in ok else -math.inf) for t, l in logits.items()}
+        out += max(masked, key=masked.get)
+    raise RuntimeError("max steps reached")
+
+print(constrained_greedy())
+# ''              allowed ['{', '{"']        -> '{'
+# '{'             allowed ['"']              -> '"'
+# '{"'            allowed ['answer']         -> 'answer'
+# '{"answer'      allowed ['":']             -> '":'     (bare '"' pruned: dead end)
+# '{"answer":'    allowed [' "']             -> ' "'
+# '{"answer": "'  allowed ['no','un','ye','yes'] -> 'un'
+# ... -> {"answer": "unsure"}
+```
+
+Three real lessons hide in this toy:
+
+- **"Sure" never wins**, however high its logit. That is the whole guarantee.
+- **The prefix check alone is not enough.** After `{"answer` the single `"` token is a valid prefix, but our vocabulary has no `:` token to continue, so the output would be stuck forever. The `viable` check prunes dead ends. Real engines guarantee this by construction when they compile the grammar against the vocabulary.
+- **Tokenization can become unnatural.** The model wrote `{` then `"` instead of the usual single token `{"`. Constrained outputs can follow token splits the model rarely saw in training, which can quietly lower quality.
+
+### Regular constraints as finite-state machines
+
+Checking every vocabulary token against every allowed string does not scale. For regular languages (regexes, enums, flat JSON with known keys) libraries compile the constraint into a **character-level FSM**, then precompute an **index**: for each FSM state, which tokens lead to another live state. Decoding is then a lookup per step. This is the approach described in the Outlines paper on efficient guided generation.
+
+```mermaid
+%% FSM for the output: answer is yes or no
+stateDiagram-v2
+  [*] --> S0
+  S0 --> S1: open brace
+  S1 --> S2: answer key
+  S2 --> S3: colon and quote
+  S3 --> S4: yes
+  S3 --> S4: no
+  S4 --> Done: quote and close brace
+  Done --> [*]
+```
+
+- A JSON schema with fixed keys, enums, numbers and bounded strings can be converted to a regex, then to an FSM.
+- Compilation can be slow for big schemas, so engines **cache compiled grammars** by schema hash.
+- The index is per vocabulary, so it must be rebuilt for each tokenizer.
+
+### Context-free grammars for nesting
+
+Regular languages cannot count brackets. Arbitrarily nested JSON, recursive schemas (a tree of comments), SQL or code need a **context-free grammar** and a stack.
+
+```text
+# A small GBNF grammar (the format used by llama.cpp)
+root    ::= "{" ws "\"action\":" ws action "," ws "\"args\":" ws object ws "}"
+action  ::= "\"search\"" | "\"open\"" | "\"answer\""
+object  ::= "{" ws ( pair ( ws "," ws pair )* )? ws "}"
+pair    ::= string ws ":" ws value
+value   ::= string | number | object | "true" | "false" | "null"
+string  ::= "\"" [^"\\]* "\""
+number  ::= "-"? [0-9]+ ("." [0-9]+)?
+ws      ::= [ ]?
+```
+
+The catch: with a stack, the set of allowed tokens depends on the whole stack, so you cannot precompute one mask per state. Modern libraries attack this differently:
+
+| Library (examples) | Approach | Notes |
+| --- | --- | --- |
+| Outlines | Regex and JSON schema compiled to FSM, precomputed token index | Very fast at runtime for regular constraints, compile cost up front |
+| XGrammar | Pushdown automaton. Splits tokens into context-independent ones (precomputed per position) and a small set of context-dependent ones checked at runtime | Designed to keep mask time below the GPU step, used by engines such as vLLM and SGLang |
+| llguidance | Lexer plus Earley-style parser, computes masks on the fly by walking a token trie | No heavy precompilation, handles large and dynamic grammars, used by Guidance and other engines |
+| llama.cpp grammars | GBNF grammars applied during sampling | Convenient for local models, JSON schema converted to GBNF |
+
+Describe them generally in interviews: the important ideas are **precompute what does not depend on the stack, compute the rest fast, and overlap mask work with the GPU forward pass**.
+
+### Levels of constraint
+
+| Level | What is enforced | Typical API | Still possible |
+| --- | --- | --- | --- |
+| Prompt only | Nothing | Instructions and examples | Prose around JSON, broken syntax |
+| JSON mode | Output is some valid JSON | `response_format: json_object` | Wrong keys, wrong types, missing fields |
+| JSON schema (strict) | Output matches your schema | `json_schema` with `strict: true`, `response_schema` | Wrong values, truncation, refusal |
+| Regex | A pattern, for example a date or ID | Engine-specific guided regex | Valid format, wrong content |
+| Grammar (CFG) | Any language you can write a grammar for | GBNF, Lark or engine grammars | Valid program, wrong logic |
+| Tool calling with strict schema | Tool name from a list and schema-valid arguments | Tools with `strict: true` | Wrong tool chosen, wrong argument values |
+
+## Provider strict modes
+
+Hosted APIs implement the same machinery server-side.
+
+```python
+from openai import OpenAI
+
+client = OpenAI()
+schema = {
+    "type": "object",
+    "properties": {
+        "category": {"type": "string", "enum": ["billing", "bug", "feature_request", "other"]},
+        "order_id": {"type": ["string", "null"], "description": "Format ORD-digits, null if absent"},
+        "summary": {"type": "string"},
+    },
+    "required": ["category", "order_id", "summary"],   # strict mode: every key listed
+    "additionalProperties": False,                     # strict mode: no extra keys
+}
+
+resp = client.chat.completions.create(
+    model=MODEL,
+    messages=[{"role": "user", "content": ticket_text}],
+    response_format={"type": "json_schema",
+                     "json_schema": {"name": "ticket", "strict": True, "schema": schema}},
+    max_tokens=500,
+)
+msg = resp.choices[0].message
+if msg.refusal:                                   # safety refusal is reported separately
+    handle_refusal(msg.refusal)
+elif resp.choices[0].finish_reason == "length":   # truncated: valid prefix, invalid JSON
+    handle_truncation()
+else:
+    ticket = Ticket.model_validate_json(msg.content)
+```
+
+What strict modes typically require (check your provider's documentation for the exact subset):
+
+- **All properties required**, with optional fields expressed as a union with `null`. The model must emit every key, which makes "absent" explicit.
+- **`additionalProperties: false`** so the key set is closed.
+- **A supported subset of JSON Schema.** Some keywords, formats or very deep nesting may be rejected or not enforced. Never assume a keyword like `pattern` or `minimum` is enforced unless documented: validate it yourself.
+- **Schema size and first-call latency.** The first request with a new schema may be slower while it compiles, later ones hit a cache.
+- Other providers offer equivalents, for example Gemini's `response_schema` with a JSON MIME type, and strict schema options for tool use. Self-hosted engines such as vLLM and SGLang accept JSON schema, regex and grammar constraints through their OpenAI-compatible APIs, with parameter names that vary by version.
+
+## Performance cost
+
+| Cost | Where | Mitigation |
+| --- | --- | --- |
+| Grammar compilation | First request per schema | Cache by schema hash, warm common schemas at startup, keep schemas stable |
+| Mask computation per step | CPU, per sequence | Libraries with precomputed indexes, overlap with GPU forward pass, parallel per batch |
+| Applying the mask | GPU, per step | Packed bitmask applied in a fused kernel, negligible when done well |
+| Batch interference | Slow grammars stall the whole batch | Timeouts and limits on grammar complexity, separate pools for heavy grammars |
+| Speculative decoding | Draft tokens must also pass the grammar | Engines that support both check drafted tokens against the mask |
+
+Constrained decoding can also **save** time:
+
+- **Jump-forward decoding**: when the grammar allows exactly one continuation (a fixed key like `"order_id": "`), the engine appends those tokens directly without sampling them one by one. SGLang popularised this with a compressed FSM.
+- **Fewer retries**: a guaranteed parse removes most repair round trips.
+- **Shorter outputs**: no preamble, no markdown fences, no apologies.
+
+## Schema design tips
+
+- **Put reasoning before the answer.** Keys are generated in order. A `reasoning` or `evidence` field before `decision` lets the model think first. Put a `confidence` or `needs_review` field after.
+- **Use enums for closed sets**, with an explicit escape value such as `other` or `unknown`. Without one, the mask forces the model to pick a wrong option.
+- **Make "not found" representable**: nullable fields instead of required strings the model must invent.
+- **Descriptive names and descriptions.** `refund_amount_usd` beats `amt`. Descriptions are read by the model as instructions.
+- **Keep it flat and small.** Deep nesting and huge enums slow compilation and confuse the model. Split big extractions into several calls.
+- **Bound arrays and strings** (`maxItems`, length limits where supported) so a loop cannot run until `max_tokens`.
+- **Version schemas** like APIs, and keep the validator and the schema generated from one source (Pydantic or Zod).
+- **Avoid free-form `object` fields** unless you truly need them. They reintroduce everything constraints were meant to prevent.
+
+```python
+from pydantic import BaseModel, Field
+from typing import Literal
+
+class RefundDecision(BaseModel):
+    evidence: list[str] = Field(max_length=5, description="Quotes from the conversation supporting the decision")
+    policy_rule: Literal["within_30_days", "damaged_item", "not_eligible", "unclear"]
+    decision: Literal["approve", "deny", "escalate"]
+    refund_amount_usd: float | None = Field(description="Null unless decision is approve")
+    needs_review: bool
+```
+
+## Failure modes
+
+Valid syntax is the start, not the finish.
+
+| Failure | What it looks like | Detection | Handling |
+| --- | --- | --- | --- |
+| Truncation | `finish_reason` length, JSON cut mid-string | Finish reason, parse error | Raise `max_tokens`, bound arrays, or close and repair partial output only if safe |
+| Refusal | Provider refusal field or a refusal-like value | Refusal field, enum value | Route to a policy path, do not retry blindly |
+| Forced wrong choice | Enum value picked because nothing better was allowed | Low logprob, evals | Add `other` or `unknown`, include evidence field |
+| Hallucinated value | Required ID invented to satisfy the schema | Lookup fails | Nullable fields, semantic validation against your data |
+| Semantic contradiction | `decision: approve` with `refund_amount_usd: null` | Cross-field rules | Validator with business rules, repair with error message |
+| Whitespace or repetition loop | Endless spaces, newlines or repeated array items | Output length, repetition checks | Grammars that limit whitespace, `maxItems`, repetition penalties |
+| Quality drop from constraint | Worse answers in strict mode than free text | A/B evals | Reason first, two-step generate then format, or looser schema |
+| Unsupported keyword | Schema accepted but `pattern` not enforced | Validator catches it | Validate everything yourself |
+
+The quality drop deserves attention: forcing a model into a format it would not naturally use can lower answer quality, especially on reasoning tasks. A common fix is **two-step**: let the model answer freely (or think in a reasoning field), then extract the structure with a cheap constrained call.
+
+## Validation and repair loops
+
+```mermaid
+%% Layered validation with targeted repair and a safe exit
+flowchart TB
+  G["Constrained generation"] --> F{"finish reason"}
+  F -->|"length"| T["Truncation path"]
+  F -->|"refusal"| P["Policy path"]
+  F -->|"stop"| V1{"Schema valid?"}
+  V1 -->|no| R["Repair call with error"]
+  V1 -->|yes| V2{"Business rules pass?"}
+  V2 -->|no| R
+  V2 -->|yes| V3{"References exist?"}
+  V3 -->|no| R
+  V3 -->|yes| OK["Accept and record"]
+  R -->|"attempts left"| G
+  R -->|"budget spent"| FB["Fallback: default or human queue"]
+  T -->|"retry with higher limit"| G
+```
+
+The loop in [Prompt Engineering](#/ai-llm/prompt-engineering) retries the whole call. At scale you want **typed errors, targeted repair and metrics**:
+
+```typescript
+import { z } from "zod";
+
+const Refund = z.object({
+  evidence: z.array(z.string()).max(5),
+  policy_rule: z.enum(["within_30_days", "damaged_item", "not_eligible", "unclear"]),
+  decision: z.enum(["approve", "deny", "escalate"]),
+  refund_amount_usd: z.number().nonnegative().nullable(),
+  needs_review: z.boolean(),
+}).superRefine((r, ctx) => {
+  if (r.decision === "approve" && r.refund_amount_usd === null) {
+    ctx.addIssue({ code: "custom", path: ["refund_amount_usd"], message: "required when decision is approve" });
+  }
+});
+
+type Outcome =
+  | { kind: "ok"; value: z.infer<typeof Refund> }
+  | { kind: "truncated" | "refused" | "syntax" | "schema" | "semantic"; detail: string };
+
+export async function decideRefund(convo: string, order: Order, llm: Llm, metrics: Metrics): Promise<Outcome> {
+  let messages = buildMessages(convo, order);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await llm.complete({ messages, schema: REFUND_JSON_SCHEMA, maxTokens: 600 });
+    let outcome: Outcome;
+    if (res.finishReason === "length") outcome = { kind: "truncated", detail: "max tokens" };
+    else if (res.refusal) outcome = { kind: "refused", detail: res.refusal };
+    else {
+      let raw: unknown;
+      try { raw = JSON.parse(res.text); } catch (e) { raw = undefined; }
+      const parsed = raw === undefined ? null : Refund.safeParse(raw);
+      if (!parsed) outcome = { kind: "syntax", detail: "invalid JSON" };
+      else if (!parsed.success) outcome = { kind: "schema", detail: parsed.error.message };
+      else if (parsed.data.refund_amount_usd !== null && parsed.data.refund_amount_usd > order.totalUsd)
+        outcome = { kind: "semantic", detail: `refund exceeds order total ${order.totalUsd}` };
+      else outcome = { kind: "ok", value: parsed.data };
+    }
+    metrics.increment("refund_llm_outcome", { kind: outcome.kind, attempt: String(attempt) });
+    if (outcome.kind === "ok" || outcome.kind === "refused") return outcome;   // never retry refusals blindly
+    messages = [...messages,
+      { role: "assistant", content: res.text },
+      { role: "user", content: `Fix this problem and return the full JSON again: ${outcome.detail}` }];
+  }
+  return { kind: "semantic", detail: "repair budget exhausted, sent to review queue" };
+}
+```
+
+Design choices worth defending:
+
+- **Typed outcomes** turn "it failed" into rates per failure kind you can alert on.
+- **Business rules and reference checks** (the order exists, the amount is within the total) catch what no schema can.
+- **Precise error messages** in the repair prompt fix most errors in one round.
+- **Bounded attempts**, then a deterministic fallback, so a bad input cannot burn unlimited tokens.
+- **Refusals and truncations get their own paths**: retrying a refusal usually yields another refusal, and truncation needs a bigger limit, not a scolding.
+- **Repair with a smaller model** is an option for syntax-only problems in unconstrained setups. With constrained decoding, most remaining errors are semantic and need the original model and context.
+
+## Tool-call reliability at scale
+
+<Walkthrough
+  title="One tool call at a million calls a day"
+  height={320}
+  nodes={[
+    { id: 'agent', label: 'Agent runtime', sub: 'orchestrator', x: 10, y: 50, kind: 'service' },
+    { id: 'gw', label: 'LLM gateway', sub: 'strict tools', x: 35, y: 20, kind: 'lb' },
+    { id: 'llm', label: 'Model', sub: 'constrained', x: 65, y: 20, kind: 'external' },
+    { id: 'val', label: 'Arg validator', sub: 'schema + rules', x: 35, y: 82, kind: 'worker' },
+    { id: 'tool', label: 'Orders API', sub: 'idempotent', x: 65, y: 82, kind: 'db' },
+    { id: 'obs', label: 'Metrics', sub: 'outcome rates', x: 90, y: 50, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'agent', to: 'gw', label: 'messages + tool schemas', detail: 'Tools are defined with closed schemas, enums for modes and nullable optional fields. Only tools relevant to this step are offered, which raises selection accuracy.' },
+    { from: 'gw', to: 'llm', label: 'strict mode on', detail: 'The provider or engine constrains decoding so the tool name is from the list and arguments match the schema.' },
+    { from: 'llm', to: 'agent', label: 'refund_order with order_id ORD-5521', detail: 'Syntax is guaranteed. Whether ORD-5521 is the right order, and whether refund is the right tool, is not.' },
+    { from: 'agent', to: 'val', label: 'validate args and permissions', tone: 'warn', detail: 'Checks: order exists and belongs to this customer, amount within total, tool allowed for this user role. Semantic failures go back to the model with the error.' },
+    { from: 'val', to: 'tool', label: 'call with idempotency key', tone: 'ok', detail: 'An idempotency key derived from the conversation and step means a retried agent step cannot refund twice. See the idempotency topic.' },
+    { from: 'tool', to: 'agent', label: 'structured result or typed error', detail: 'Tool errors are returned to the model as structured messages it can act on, such as order_not_found, rather than stack traces.' },
+    { from: 'agent', to: 'obs', label: 'record outcome per tool', detail: 'Parse rate, schema-valid rate, semantic-valid rate, wrong-tool rate and repair rate per tool and model version. At a million calls a day, 0.1 percent is a thousand incidents.' },
+  ]}
+/>
+
+What to measure, per tool and per model version:
+
+| Metric | Meaning | Typical owner |
+| --- | --- | --- |
+| Parse rate | Output parsed as JSON | Should be about 100 percent with strict mode |
+| Schema-valid rate | Matched the schema | Catches unsupported keywords and truncation |
+| Semantic-valid rate | Passed business rules and lookups | The real quality signal |
+| Tool selection accuracy | Right tool for the request, measured on an eval set | Prompt and tool design |
+| Repair rate and repair success | How often a second call was needed, and whether it worked | Cost and latency budget |
+| Fallback rate | Ended in default or human queue | Product impact |
+
+Reliability tactics beyond decoding:
+
+- **Fewer, sharper tools.** Offer only the tools relevant to the current step, with distinct names and descriptions.
+- **Idempotent tools** with keys, so retries at any layer are safe. See [Idempotency](#/communication/idempotency).
+- **Server-side authorisation** on every call. The model choosing a tool is a request, not a permission. See [Agent Security](#/agentic-ai/agent-security).
+- **Regression evals for tool calls** on every prompt, schema or model change. See [Agent Evals](#/agentic-ai/agent-evals).
+- **Durable steps** so a failed call resumes rather than restarting the run. See [Durable Agents](#/agentic-ai/durable-agents).
+
+## Real-world examples
+
+<Callout type="example">
+- **Hosted APIs** from major providers offer schema-enforced structured outputs and strict tool calling, implemented with constrained decoding on their servers, after earlier JSON modes only guaranteed valid JSON.
+- **vLLM and SGLang** support JSON schema, regex and grammar constraints in their OpenAI-compatible servers, with pluggable backends such as XGrammar, llguidance and Outlines.
+- **llama.cpp** ships GBNF grammars and converts JSON schemas to grammars, which local tools build on for reliable JSON from small models.
+- **Pydantic, Zod and Instructor-style libraries** are widely used to generate schemas from types and validate results, keeping the schema and the validator in one place.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Guaranteed parseable output and schema conformance',
+    'Fewer retries, lower latency and cost per successful call',
+    'Small models become usable for structured tasks',
+    'Works with any model, no fine-tuning required',
+    'Jump-forward decoding can skip fixed parts of the output',
+  ]}
+  cons={[
+    'Guarantees syntax only: values can still be wrong or invented',
+    'Forcing a format can lower answer quality on reasoning tasks',
+    'Compile and per-step mask costs, especially for large grammars',
+    'Providers support only a subset of JSON Schema',
+    'Truncation and refusals still produce unusable output',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use strict schemas** for every machine-consumed output: extraction, classification, routing decisions, tool arguments.
+- **Use regex or grammar constraints** for IDs, dates, SQL subsets, DSLs and code templates on self-hosted models.
+- **Use two-step (free answer, then constrained extraction)** when the task needs open reasoning or long-form writing.
+- **Skip constraints** for human-facing prose, and be careful when a schema would force the model to fill fields it cannot know.
+- **Never skip validation**, even with strict mode.
+
+## Best practices
+
+- Generate the schema and validator from **one typed source** (Pydantic, Zod).
+- Order fields so **reasoning comes before decisions**.
+- Always include **escape values** and **nullable** fields for unknowns.
+- Check **finish reason and refusal** before parsing.
+- Classify failures and track **rates per failure kind** per tool and model version.
+- Cap repair attempts and define a **deterministic fallback**.
+- Cache compiled grammars and keep schemas **stable** so caches hit, including prompt caches.
+- Re-run structured output evals after any **model, engine or schema** change.
+
+## Common pitfalls
+
+- Believing **strict mode means correct** and skipping semantic checks.
+- **Required fields without escape hatches**, which teaches the model to hallucinate.
+- `max_tokens` too low for the worst-case output, causing silent truncation.
+- **Retrying refusals** in a loop.
+- **Huge schemas** with dozens of optional nested objects, slow to compile and hard for the model.
+- Relying on **unenforced keywords** such as patterns or numeric ranges.
+- Measuring only parse rate and declaring victory at "100 percent valid".
+
+## What's new
+
+<Callout type="trend">
+- **Strict structured outputs are standard** across major hosted APIs and open engines, so "the model returned invalid JSON" is increasingly a configuration bug rather than a model problem.
+- **Faster grammar engines** such as XGrammar and llguidance bring mask computation down to a small fraction of decode time, even for full context-free grammars and large batches.
+- **Grammars beyond JSON**: engines increasingly accept regex, Lark-style or GBNF grammars for SQL, DSLs and code.
+- **Structured output with reasoning models**: providers let models reason internally and then emit a constrained final answer, reducing the quality cost of strict formats.
+- **Tool protocols** such as MCP standardise tool schemas, making schema quality and argument validation a shared concern across agents.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Prompt-only JSON', tagline: 'Ask nicely', points: ['No guarantees', 'Works with any API', 'Needs parsing and retries', 'Fine for prototypes'] },
+  { title: 'Constrained decoding', tagline: 'Mask invalid tokens', points: ['Guaranteed syntax and schema', 'Needs engine or provider support', 'Can reduce quality if overused', 'Still needs semantic validation'] },
+  { title: 'Fine-tuning for format', tagline: 'Teach the shape', points: ['Model learns the format natively', 'No runtime grammar cost', 'No hard guarantee', 'Pairs well with constraints'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Constrained decoding is a **form with fixed boxes and drop-down menus** instead of a blank sheet of paper. The person filling it in cannot write in the margins or skip the date box, so every form can be scanned by a machine. But the form cannot stop them from picking the wrong option in a drop-down, writing a made-up account number, or running out of space in the last box. That is why someone still checks the form (validation) and sends it back with a note when it is wrong (repair).
+</Callout>
+
+## Interview questions
+
+<QA q="How does strict JSON schema mode guarantee valid output?">
+The schema is compiled into a grammar, a finite-state machine for bounded schemas or a pushdown automaton for nested or recursive ones. At each decode step the engine knows the current grammar state and computes a bitmask over the vocabulary: tokens whose characters would lead the automaton into a dead state are masked to negative infinity. Sampling then only picks among valid tokens. The engine also guarantees the end-of-sequence token is allowed only in accepting states. As long as generation finishes normally, the output parses and matches the schema.
+</QA>
+
+<QA q="Why is mapping a grammar to tokens harder than to characters?">
+Grammars are defined over characters but models emit multi-character tokens that can span grammar boundaries, such as a token containing a closing quote and a comma. For each state the engine must test whether a whole token's characters keep the automaton alive, across a vocabulary of a hundred thousand or more tokens. It must also avoid dead ends where a valid prefix cannot be completed with available tokens. Libraries precompute indexes from automaton states to valid tokens, and for context-free grammars separate tokens whose validity is independent of the stack from the few that need runtime checks.
+</QA>
+
+<QA q="What is the performance cost of constrained decoding and how is it hidden?">
+There is a compile cost per new schema and a per-step mask cost per sequence. Compilation is cached by schema hash. Mask computation runs on CPU and is overlapped with the GPU forward pass, so if it finishes within the step time it adds almost nothing. Fast libraries precompute most of the mask. Applying the mask is a cheap GPU operation. Constraints can even speed things up via jump-forward decoding, where forced continuations like fixed keys are appended without sampling, and by eliminating retries.
+</QA>
+
+<QA q="Your outputs are 100 percent valid JSON but the downstream team still sees errors. Why?">
+Constrained decoding guarantees syntax and schema shape, not content. Common causes: invented values in required fields because there was no way to say unknown, forced enum choices when none fit, cross-field contradictions, references to orders or users that do not exist, truncation when output hit max tokens, and refusals. Fix with nullable fields and escape values, reasoning-first field order, business-rule and reference validation, finish reason and refusal handling, and a bounded repair loop with metrics per failure kind.
+</QA>
+
+<QA q="Can constrained decoding hurt answer quality? What do you do about it?">
+Yes. Masking renormalises the distribution over allowed tokens, so if the model wanted to explain or hedge, it is pushed into tokens it found less likely, and unnatural token splits can appear. On reasoning tasks a terse schema with the answer first removes the space to think. Mitigations: put a reasoning or evidence field before the decision, allow escape values, keep schemas simple, or use two steps: generate a free-form answer, then extract structure with a constrained call. Measure strict and free variants on the same eval set.
+</QA>
+
+<QA q="How would you make tool calling reliable for millions of calls a day?">
+Layer it. Use strict tool schemas so names and arguments are always valid. Offer only the relevant tools per step with clear names. Validate arguments against business rules, permissions and real data before executing. Make tools idempotent with keys so retries are safe. Return structured errors the model can act on. Bound repair attempts and fall back deterministically. Track parse, schema, semantic, wrong-tool and fallback rates per tool and model version, alert on changes, and run tool-call regression evals on every prompt, schema or model update.
+</QA>
+
+<QA q="How do you handle truncated structured output?">
+Check the finish reason before parsing. If it is length, the output is a valid prefix but incomplete. Options: retry with a higher max tokens, reduce output size by bounding arrays and string lengths in the schema, split the task into smaller calls, or for streaming partial results parse incrementally and only use complete elements. Repairing by closing brackets is acceptable only when the missing part is genuinely optional, such as a list of items where completed items are still correct.
+</QA>
+
+<QA q="When do you need a context-free grammar rather than a regex or FSM?">
+When the output can nest without a fixed depth: recursive JSON schemas such as trees, arbitrary JSON objects, SQL with subqueries, code or DSLs with nested blocks. Regular languages cannot count matching brackets, so an FSM can only handle bounded nesting by unrolling it, which explodes in size. A CFG with a pushdown automaton tracks nesting on a stack. The cost is that valid tokens depend on the stack, so less can be precomputed, which is what libraries such as XGrammar and llguidance optimise.
+</QA>
+
+<QA q="How would you design a schema for an LLM that decides refunds?">
+A flat object generated from a typed model. Evidence quotes first, then the applicable policy rule as an enum with an unclear value, then the decision as an enum including escalate, then a nullable amount required only for approvals, then a needs-review flag. All keys required with nullable unions for strict mode, no extra properties, bounded arrays. Validation checks the amount does not exceed the order total, the order belongs to the customer, and the policy rule is consistent with the order date. Failures go through one repair attempt, then to a human queue.
+</QA>
+
+<Callout type="key">
+Constrained decoding **masks invalid tokens at each step** using a grammar compiled from your schema, regex or CFG, so output always has the right **shape**. It costs a little compile and mask time that good engines hide behind the GPU step. It does not make output **correct**: design schemas with reasoning first and escape values, check finish reason and refusals, validate business rules and references, repair with precise errors under a budget, and measure every failure kind as a rate.
+</Callout>

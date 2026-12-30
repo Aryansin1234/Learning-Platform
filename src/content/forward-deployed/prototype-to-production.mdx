@@ -1,0 +1,456 @@
+export const meta = {
+  title: 'From Prototype to Production',
+  summary: 'How FDEs move customer work from POC to pilot to production: demo-driven development, throwaway vs keepable code, a hardening checklist, staged rollout, adoption and change management, handover to customer IT, measuring impact, and escaping pilot purgatory.',
+  level: 'Intermediate',
+  tags: ['prototype', 'POC', 'pilot', 'production readiness', 'hardening', 'rollout', 'change management', 'handover', 'pilot purgatory', 'FDE'],
+  order: 3,
+};
+
+<Callout type="tldr">
+A **POC** proves something can work, a **pilot** proves real users get value from it in their real workflow, and **production** means it runs safely, is owned by someone, and moves the business metric without the FDE watching. Speed comes from deciding up front which code is **throwaway** and which is **keepable**, then hardening the keepable parts with a checklist: **auth, error handling, retries, observability, tests, data validation, runbooks and SLAs**. Roll out in stages, invest as much in **adoption and handover** as in code, and escape **pilot purgatory** by agreeing go or no-go criteria before the pilot starts.
+</Callout>
+
+## Definition
+
+- **Proof of concept (POC)**: a time-boxed experiment answering one technical or value question, such as "can we extract these fields from their scanned forms at useful accuracy?". Users may never touch it.
+- **Pilot**: a limited deployment to a small group of real users doing real work, with real data, measured against agreed success criteria.
+- **Production**: the system is part of the customer's operations: integrated with identity and data sources, monitored, supported, documented, and owned by a named team.
+- **Hardening**: the work that turns a working prototype into a dependable service: security, failure handling, observability, testing and operations.
+- **Pilot purgatory**: the common state in which a pilot "succeeds" but never gets the decision, funding or engineering to reach production.
+
+| Stage | Question answered | Users | Data | Code quality bar | Typical duration |
+| --- | --- | --- | --- | --- | --- |
+| POC | Can it work at all? | FDE, maybe 1 expert | Sample or snapshot | Throwaway is fine | Days to 2 weeks |
+| Pilot | Do real users get value? | 5 to 20 named users | Real, live or near-live | Keepable core, hardened basics | 4 to 8 weeks |
+| Production | Does it move the metric at scale, safely? | Whole target group | Live, integrated | Full checklist | Ongoing |
+
+## Why it matters
+
+- **Most enterprise AI work stalls between pilot and production**, and the reasons are mostly not model quality: integration, security, ownership, cost and adoption.
+- **The FDE's reputation is built in production**: a demo impresses for a week; a system the operations team relies on earns renewals and expansion.
+- **Hardening late is expensive**: retrofitting auth, audit logs or data validation into a prototype often means rewriting it.
+- **Handover determines longevity**: systems without an owner decay once the FDE moves on.
+
+## Demo-driven development
+
+Demos are a tool, not the goal. Used well, each demo forces a real decision.
+
+- **Demo on their data, in their words**: a prototype running on the customer's real documents with their field names beats a polished demo on public data.
+- **Show the failure cases too**: demonstrating where it breaks builds more trust than a perfect run, and gives you a list of hardening work.
+- **Demo weekly**: a short cadence keeps stakeholders engaged and forces scope discipline.
+- **End every demo with a question**: "Is this the right output format?", "Should low-confidence cases go to a senior handler?". Demos without decisions are theatre.
+- **Never fake the backend** without saying so. Hard-coded outputs that the customer believes are real destroy trust when found.
+
+## Throwaway vs keepable code
+
+Speed comes from being explicit about what will survive.
+
+| Layer | Throwaway in POC | Keep from day one |
+| --- | --- | --- |
+| UI | Notebook, script, simple web page | Only if the pilot uses it; otherwise plan the real surface, often inside an existing tool |
+| Data access | CSV export, manual snapshot | Connector to the real source with service account and least privilege |
+| Core logic | Experiments, prompt variations | The chosen approach, with tests and an eval set |
+| Configuration | Hard-coded values | Config file or platform config surface for anything that varies by customer |
+| Infrastructure | Laptop, sandbox | Deployed the way production will be: same cloud, region, network path |
+| Evaluation | Eyeballing outputs | Labelled eval set with a repeatable scoring script |
+
+Rules of thumb:
+
+- **Mark throwaway code** in a separate folder or repo, and delete it when the POC ends.
+- **Use the real integration path early**: if production must run inside the customer's VPC behind their proxy, find out in week one, not week ten. See [Customer Environment Deployments](#/forward-deployed/customer-environment-deployments).
+- **Build the eval set before tuning**: it is the most keepable asset of an AI POC. See [LLM Evals](#/ai-llm/llm-evals).
+- **Keep the seams clean**: a clear interface between data access, core logic and presentation lets you replace each throwaway piece independently.
+
+## The path through the stages
+
+```mermaid
+%% Stage transitions and the purgatory trap
+stateDiagram-v2
+  [*] --> POC
+  POC: POC · can it work
+  Pilot: Pilot · real users, real data
+  Purgatory: Pilot purgatory · no decision
+  Production: Production · owned and monitored
+  Retired: Retired or pivoted
+  POC --> Pilot: technical question answered
+  POC --> Retired: does not work
+  Pilot --> Production: go criteria met, owner named
+  Pilot --> Purgatory: no criteria, no owner, no budget
+  Purgatory --> Production: sponsor decision
+  Purgatory --> Retired: quietly abandoned
+  Pilot --> Retired: no-go
+  Production --> [*]
+```
+
+## The hardening checklist
+
+Use this as a gate between pilot and production. Not every item applies to every system, but every item needs a conscious decision.
+
+### Security and access
+
+- [ ] **Authentication** through the customer's identity provider (SAML or OIDC SSO). No shared logins.
+- [ ] **Authorization** mirrors source system permissions: users see only data they could already see. See [Authentication and Authorization](#/security/authn-authz).
+- [ ] **Service accounts** with least privilege, credentials in a secrets manager, rotation agreed. See [Secrets Management](#/security/secrets-management).
+- [ ] **Audit log** of who did what, especially for AI-generated outputs that influence decisions.
+- [ ] **Data handling**: residency, retention, PII in logs, model provider data terms signed off by security.
+
+### Reliability
+
+- [ ] **Error handling**: every external call has a timeout; failures produce a clear user message, not a stack trace.
+- [ ] **Retries with backoff and jitter** for transient errors only, and **idempotency** for anything that writes. See [Idempotency](#/communication/idempotency).
+- [ ] **Graceful degradation**: if the model or a downstream system is down, users can still do the job the old way. See [Resilience Patterns](#/architecture-ops/resilience-patterns).
+- [ ] **Rate limits and quotas** respected for customer systems and model APIs.
+
+### Data quality
+
+- [ ] **Input validation** at every boundary: schema, types, required fields, ranges.
+- [ ] **Schema drift detection** on source data, failing loudly instead of silently producing wrong output.
+- [ ] **Output validation**: structured outputs checked against a schema; AI outputs checked by guardrails. See [LLM Guardrails](#/ai-llm/llm-guardrails).
+
+### Observability
+
+- [ ] **Structured logs** with request IDs, no sensitive data.
+- [ ] **Metrics**: latency, error rate, throughput, plus business metrics (usage, acceptance rate).
+- [ ] **Tracing** across components, and for LLM systems prompt, retrieval and model call traces. See [LLMOps and Observability](#/agentic-ai/llmops-observability).
+- [ ] **Alerts** routed to the team that will own the system, with thresholds agreed.
+
+### Testing
+
+- [ ] **Unit and integration tests** for core logic and connectors, run in CI.
+- [ ] **Eval set regression** on every prompt, model or retrieval change.
+- [ ] **Contract tests** against customer APIs and data schemas.
+- [ ] **Load test** at expected peak, for example month-end or Monday morning.
+
+### Operations
+
+- [ ] **Runbooks** for the top failure modes: what the alert means, how to diagnose, how to mitigate.
+- [ ] **SLA or SLO** agreed: availability hours, latency, support response times. See [SLOs and Error Budgets](#/architecture-ops/slo-error-budgets).
+- [ ] **Deployment and rollback** automated and documented. See [CI/CD Pipelines](#/delivery/ci-cd-pipelines).
+- [ ] **Backups and recovery** for any state the system owns.
+- [ ] **Cost monitoring**, especially model usage. See [LLM Cost and Latency](#/ai-llm/llm-cost-latency).
+
+### Hardening in code
+
+A typical example: wrapping a customer API call so that it validates input, retries transient failures safely and logs in a structured way.
+
+```python
+import logging, random, time, uuid
+import requests
+from pydantic import BaseModel, Field, ValidationError
+
+log = logging.getLogger("coverage")
+
+class Claim(BaseModel):
+    claim_id: str = Field(min_length=6)
+    policy_number: str | None = None
+    loss_date: str
+    amount: float = Field(ge=0)
+
+TRANSIENT = {429, 502, 503, 504}
+
+def fetch_policy(session: requests.Session, policy_number: str, request_id: str,
+                 attempts: int = 4, timeout: float = 5.0) -> dict:
+    for attempt in range(1, attempts + 1):
+        try:
+            resp = session.get(f"/policies/{policy_number}", timeout=timeout,
+                               headers={"X-Request-ID": request_id})
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            reason = type(exc).__name__
+        else:
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code not in TRANSIENT:
+                resp.raise_for_status()          # 4xx: do not retry, surface it
+            reason = f"http_{resp.status_code}"
+        if attempt == attempts:
+            raise RuntimeError(f"policy lookup failed after {attempts} attempts: {reason}")
+        sleep = min(8.0, 0.5 * 2 ** attempt) * random.uniform(0.5, 1.0)   # backoff + jitter
+        log.warning("policy_lookup_retry", extra={"request_id": request_id,
+                    "attempt": attempt, "reason": reason, "sleep_s": round(sleep, 2)})
+        time.sleep(sleep)
+
+def handle(raw: dict, session: requests.Session) -> dict:
+    request_id = str(uuid.uuid4())
+    try:
+        claim = Claim.model_validate(raw)
+    except ValidationError as exc:
+        log.info("claim_rejected", extra={"request_id": request_id, "errors": exc.error_count()})
+        return {"status": "needs_manual_review", "reason": "invalid_input"}
+    if not claim.policy_number:
+        return {"status": "needs_manual_review", "reason": "missing_policy_number"}
+    policy = fetch_policy(session, claim.policy_number, request_id)
+    return {"status": "ok", "policy_id": policy["id"], "request_id": request_id}
+```
+
+Note what the prototype version would have lacked: validation, a manual review fallback, no retry on 4xx errors, bounded retries with jitter, and a request ID that support staff can search for. GET requests are safe to retry; for writes, pass an idempotency key so retries cannot create duplicates.
+
+### Runbook and SLA as artefacts
+
+```yaml
+service: coverage-assistant
+owner: claims-platform-team@customer.example
+support_hours: "Mon-Fri 07:00-19:00 CET"
+slo:
+  availability_business_hours: 99.5%
+  p95_latency_seconds: 8
+  eval_accuracy_floor: 0.88        # weekly eval run; below this, page owner
+dependencies:
+  - policy-api (customer IT, P2 support)
+  - llm-provider (vendor, status page linked)
+runbooks:
+  - alert: PolicyApiErrorRateHigh
+    meaning: "Over 5% of policy lookups failing for 10 minutes"
+    check: "Dashboard 'Coverage / Dependencies'; policy-api status channel"
+    mitigate: "Assistant shows 'lookup unavailable'; handlers continue manually"
+    escalate: "Customer IT on-call via ServiceNow, P2"
+  - alert: EvalAccuracyBelowFloor
+    meaning: "Weekly eval run under 0.88 accuracy"
+    check: "Diff eval report against last passing run; recent prompt or model change?"
+    mitigate: "Roll back prompt version via flag 'coverage-prompt-version'"
+```
+
+## Production architecture for a typical deployment
+
+```mermaid
+%% Pilot-to-production shape for an AI assistant inside a customer network
+flowchart LR
+  subgraph CUST["Customer network"]
+    U["Handlers"] --> IDP["Identity provider"]
+    U --> UI["Side panel in claims tool"]
+    UI --> API["Assistant API"]
+    API --> VAL["Validation and guardrails"]
+    API --> CON["Connectors"]
+    CON --> SRC[("Policy and claims systems")]
+    API --> IDX[("Search index")]
+    API --> OBS["Logs, metrics, traces"]
+  end
+  subgraph VENDOR["Vendor or model provider"]
+    LLM["Model endpoint"]
+  end
+  API -->|"private link, no PII logged"| LLM
+  FLAG["Feature flags"] --> UI
+  OBS --> ONCALL["Customer on-call"]
+```
+
+## Staged rollout to users
+
+Roll out to people the way you roll out code: in rings, with exit criteria per ring. The mechanics are covered in [Progressive Delivery](#/delivery/progressive-delivery) and [Feature Flags](#/architecture-ops/feature-flags); the FDE-specific part is that each ring is also a **training and feedback** cohort.
+
+| Ring | Who | Size | Exit criteria |
+| --- | --- | --- | --- |
+| 0 | FDE and customer project team | 2 to 5 | No critical bugs, eval floor met |
+| 1 | Champions and pilot users | 5 to 20 | Weekly use, acceptance rate on target, feedback addressed |
+| 2 | One full team or site | 30 to 100 | Business metric moving vs control group, support load acceptable |
+| 3 | All target users | Full | Owner team running operations, handover complete |
+
+<Walkthrough
+  title="Staged rollout of a coverage assistant"
+  height={380}
+  nodes={[
+    { id: 'fde', label: 'FDE', sub: 'rollout lead', x: 10, y: 18, kind: 'service' },
+    { id: 'flag', label: 'Feature flags', sub: 'ring targeting', x: 42, y: 18, kind: 'edge' },
+    { id: 'pilot', label: 'Pilot users', sub: 'ring 1, 8 handlers', x: 10, y: 82, kind: 'client' },
+    { id: 'team', label: 'North team', sub: 'ring 2, 45 handlers', x: 42, y: 82, kind: 'client' },
+    { id: 'dash', label: 'Metrics', sub: 'usage and outcome', x: 76, y: 82, kind: 'db' },
+    { id: 'ops', label: 'Customer IT', sub: 'future owner', x: 76, y: 18, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'fde', to: 'flag', label: 'enable ring 1: 8 named users', detail: 'Pilot users are chosen with the team lead: two champions, a sceptic, and a mix of junior and senior handlers.' },
+    { from: 'pilot', to: 'dash', label: 'week 2: 6 of 8 use it daily', detail: 'Usage and draft acceptance are tracked per user. Two users stopped after day three.' },
+    { from: 'fde', to: 'pilot', label: 'shadow the 2 drop-offs', tone: 'warn', detail: 'Both said the panel was slow on large claims. The fix is caching policy retrieval, not a better model.' },
+    { from: 'fde', to: 'flag', label: 'enable ring 2: North team', detail: 'The South team, doing the same work without the tool, becomes a comparison group for the business metric.' },
+    { from: 'team', to: 'dash', label: 'median check 14 to 6 min', tone: 'ok', detail: 'North moves from 14 to 6 minutes median, South is flat. Escalations fall from 12% to 7%. The comparison makes the effect credible.' },
+    { from: 'fde', to: 'ops', label: 'runbooks, alerts, shadow on-call', detail: 'Customer IT shadows two weeks of on-call with the FDE before taking primary. Alerts now route to their tool.' },
+    { from: 'ops', to: 'flag', label: 'ring 3: all 40 plus South team', tone: 'ok', detail: 'Customer IT runs the final rollout themselves, which proves the handover worked.' },
+  ]}
+/>
+
+## Adoption and change management
+
+Software that changes how people work is a people project. Common practice:
+
+- **Embed in the existing workflow**: a side panel in the tool people already use beats a new app they must remember to open.
+- **Explain the why**: tell users what problem it solves for them, not what it does for management.
+- **Train with real cases**, in short sessions, and leave a one-page guide.
+- **Use champions**: peers are more persuasive than vendors. Give champions early access and a direct line to the FDE.
+- **Close the feedback loop visibly**: "You asked for X last week, it is live today" is the fastest way to build trust.
+- **Address fear directly**: if users worry about being replaced or monitored, managers must answer that honestly.
+- **Measure adoption per user** to find who is struggling, then help them, rather than reporting an average.
+- **Remove the old path eventually**, carefully: as long as the old process is easier, people use it.
+
+## Handover to customer IT and support
+
+```mermaid
+%% Handover: from FDE-operated to customer-operated
+sequenceDiagram
+  autonumber
+  participant F as FDE
+  participant IT as Customer IT
+  participant S as Service desk
+  participant V as Vendor support
+  F->>IT: architecture walkthrough and docs
+  F->>IT: runbooks, dashboards, alert routing
+  IT->>F: shadow on-call for two weeks
+  F->>IT: reverse shadow, IT is primary
+  S->>IT: user ticket, tier 1 triage
+  IT->>V: platform bug, tier 3 escalation
+  V-->>IT: fix released
+  F->>IT: handover sign-off and exit review
+```
+
+A handover package commonly includes: architecture diagram and data flows, deployment and rollback instructions, runbooks for top alerts, dashboards, access lists and secret locations, a support matrix (who handles what, at which tier), known issues and the backlog, and a recorded walkthrough. The **definition of done** is that the customer team has handled real incidents without the FDE.
+
+## Measuring impact
+
+- **Baseline first**: from [Customer Discovery](#/forward-deployed/customer-discovery), measured before rollout.
+- **Comparison group**: a team or region not yet rolled out, or a before and after comparison with seasonality accounted for.
+- **Leading and lagging**: usage and acceptance rates move in weeks; business outcomes may take months.
+- **Guardrails**: confirm that quality, compliance and customer satisfaction did not get worse.
+- **Report in the sponsor's language**: "Escalations halved, freeing about 2,000 senior handler hours a year", not "the F1 score rose".
+
+<KeyNumbers items={[
+  { value: '4-8 wks', label: 'a common pilot length: long enough to see behaviour change, short enough to keep urgency' },
+  { value: '5-20', label: 'named pilot users, mixed seniority, including at least one sceptic' },
+  { value: '2 wks', label: 'shadow on-call before the customer team takes primary, as a common practice' },
+  { value: '1 owner', label: 'named customer team accountable after handover; zero owners means decay' },
+]} />
+
+## Pilot purgatory and how to escape it
+
+Symptoms: the pilot is extended "a few more weeks" repeatedly, users like it but nobody decides, the system still runs on the FDE's sandbox, and the business case is anecdotal.
+
+Root causes and fixes:
+
+| Cause | Fix |
+| --- | --- |
+| No agreed success criteria | Write go and no-go criteria into the scoping doc before the pilot starts |
+| No production owner | Name the owning team at pilot start; involve them in the pilot |
+| Pilot built on throwaway infrastructure | Pilot on the production path: real identity, real network, real data access |
+| Security review not started | Run it in parallel with the pilot, not after |
+| No budget for run costs | Present run cost estimates with the ROI case early |
+| Sponsor disengaged | Fortnightly steering with metrics; escalate drift explicitly |
+| Value not measured | Baseline and comparison group from day one |
+| Too many pilots at once | Kill or merge weak pilots; concentrate on the one with the clearest value |
+
+A useful pre-pilot agreement: "If by week 8 median coverage check time is below 7 minutes for pilot users, with no audit findings, we go to production with the claims platform team as owner and budget line X. If not, we stop or re-scope." Pre-committing to a decision is the single most effective escape.
+
+## Advantages and disadvantages of a staged path
+
+<ProsCons
+  prosTitle="Staged POC, pilot, production"
+  consTitle="Costs and traps"
+  pros={[
+    'Answers the riskiest questions cheaply before heavy investment',
+    'Real user feedback shapes the product before it is expensive to change',
+    'Rings limit the blast radius of bugs and bad AI outputs',
+    'Comparison groups make impact credible to sponsors',
+    'Gradual handover builds customer ownership',
+  ]}
+  cons={[
+    'Each stage adds calendar time and decision overhead',
+    'Prototypes on throwaway foundations cause rewrites',
+    'Pilots without criteria drift into purgatory',
+    'Small pilots can be unrepresentative of the full population',
+    'Running old and new processes in parallel temporarily costs more',
+  ]}
+/>
+
+## Best practices
+
+- **Decide go or no-go criteria before starting the pilot**, and get the sponsor to sign them.
+- **Pilot on the production path**, even if the code is still rough.
+- **Treat the eval set as production code**: versioned, reviewed, run in CI.
+- **Harden incrementally**: auth and data access in the pilot, the full checklist before ring 2.
+- **Make rollback trivial**: flags for prompts, models and features.
+- **Involve the future owner from the first week of the pilot**.
+- **Write the handover doc as you go**, not in the last week.
+
+## Common pitfalls
+
+- **Polishing the POC UI** while integration risks remain untested.
+- **Shipping without an owner**, assuming "IT will pick it up".
+- **Average-based adoption reporting** that hides that half the users dropped off.
+- **Retrying non-idempotent writes**, creating duplicate records in customer systems.
+- **Silent data failures**: a renamed column produces empty results that look like valid "no matches".
+- **Logging sensitive data** in prompts and traces, which then fails the security review.
+- **Leaving the old workflow easier** than the new one.
+
+## Real-world examples
+
+<Callout type="example">
+- **Industry surveys and analyst reports** have repeatedly found that a large share of enterprise AI pilots never reach production, citing data readiness, integration, cost and unclear value as the main reasons rather than model capability.
+- **Ring-based rollout** is a well-known practice at large software companies, for example Microsoft's use of deployment rings for Windows and Office updates; FDEs apply the same idea to user cohorts.
+- **Google's SRE practice** popularised production readiness reviews and SLO-based operations, which map directly onto the hardening checklist and the handover gate.
+- A common FDE pattern: the pilot UI is a side panel inside the customer's existing case management tool, because adoption rates are much higher than for a separate web app.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Eval-gated releases** for LLM systems: prompt, model and retrieval changes only ship if the customer-specific eval set passes, the AI equivalent of a test suite.
+- **AI observability tooling** built on OpenTelemetry conventions for generative AI makes prompt, tool and model traces part of standard production readiness. See [LLMOps and Observability](#/agentic-ai/llmops-observability).
+- **Cost as a readiness criterion**: per-task model cost is now routinely estimated at pilot time, since usage-based pricing can break the ROI case at full scale.
+- **Agent deployments** add new checklist items: tool permission scopes, human approval for consequential actions and audit of every tool call. See [Agent Security](#/agentic-ai/agent-security).
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'POC', tagline: 'Can it work?', points: ['One question, time-boxed', 'Sample data, throwaway code', 'Audience: technical sponsor', 'Output: yes, no, or what it would take'] },
+  { title: 'Pilot', tagline: 'Does it deliver value?', points: ['Real users and real data', 'Production path, partial hardening', 'Audience: sponsor and users', 'Output: go or no-go against criteria'] },
+  { title: 'Production', tagline: 'Is it part of operations?', points: ['Full target users', 'Full hardening checklist', 'Owned by customer team', 'Output: sustained metric movement'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Going from prototype to production is like opening a **restaurant**. The POC is cooking the dish in your own kitchen to see if it tastes right. The pilot is a soft opening for friends and a few locals, in the real restaurant, with real staff and suppliers, to see whether people come back. Production is opening to the public with health inspections passed, a trained kitchen team, suppliers under contract, and a head chef who is not you. Pilot purgatory is a soft opening that never ends because nobody signed the lease.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between a POC, a pilot and production?">
+A **POC** answers one question, usually technical feasibility, quickly and on sample data, with throwaway code. A **pilot** puts the system in front of a small group of real users doing real work on real data, measured against agreed success criteria, and should run on the production path. **Production** means the full target population uses it, it meets the hardening bar (security, reliability, observability, operations), and a named customer team owns it. Each stage has a different audience and a different exit criterion.
+</QA>
+
+<QA q="What would be on your checklist before taking a pilot to production?">
+- **Security**: SSO, permissions mirroring source systems, least-privilege service accounts, secrets management, audit logs, data residency and logging rules approved.
+- **Reliability**: timeouts, retries with backoff for transient errors only, idempotent writes, graceful degradation.
+- **Data quality**: input validation, schema drift detection, output validation and guardrails.
+- **Observability**: structured logs, metrics including business metrics, traces, alerts to the owning team.
+- **Testing**: unit, integration, contract tests, eval regression, load test at peak.
+- **Operations**: runbooks, SLOs, automated deploy and rollback, backups, cost monitoring.
+- **Ownership**: named owner, support tiers and a completed handover.
+</QA>
+
+<QA q="How do you move fast in a prototype without creating a mess?">
+Decide explicitly what is throwaway and what is keepable. Throw away UI experiments, manual data snapshots and prompt explorations; keep the integration path, core logic, configuration and the eval set. Separate throwaway code physically, keep clean interfaces between data access, logic and presentation, and run the prototype on the production infrastructure path as early as possible, so the riskiest unknowns, like network, identity and data access, surface early. Delete throwaway code when the stage ends.
+</QA>
+
+<QA q="What is pilot purgatory and how do you avoid it?">
+It is when a pilot works but never gets a decision to go to production, so it lingers. Causes are missing success criteria, no production owner, pilots built on throwaway infrastructure, security reviews started too late, unbudgeted run costs and disengaged sponsors. Avoid it by agreeing go and no-go criteria and the production owner before the pilot starts, running the pilot on the production path, doing security review in parallel, measuring against a baseline and comparison group, and holding regular steering meetings where the decision is on the agenda.
+</QA>
+
+<QA q="How would you roll out a new tool to 500 users at a customer?">
+In rings with exit criteria: the project team first, then 5 to 20 pilot users including champions and a sceptic, then one full team or site with a comparison group, then everyone. Use feature flags for targeting and instant rollback. Each ring gets training on real cases and a feedback channel, and I track adoption per user, not just averages, shadowing anyone who drops off. The customer's future owning team should run the last ring themselves, which validates the handover.
+</QA>
+
+<QA q="Why does adoption fail even when the software works?">
+Common reasons: the tool sits outside the existing workflow, so people forget it; the old way is still easier; users do not understand why it helps them; they fear monitoring or replacement; training was generic rather than on their real cases; early bugs destroyed trust and nobody visibly fixed them; managers did not change expectations or processes. Fixes are embedding in existing tools, champions, visible feedback loops, honest communication from management and per-user adoption tracking.
+</QA>
+
+<QA q="How do you hand over a system to a customer's IT team?">
+Involve them from the pilot. Provide architecture and data flow docs, deployment and rollback procedures, runbooks for the top alerts, dashboards, access and secrets inventory, a support matrix and known issues. Then run a structured transition: they shadow on-call with me, then I reverse shadow while they are primary, then I exit. Handover is done when they have handled real incidents and deployments without me, and there is a clear escalation path to vendor support for platform issues.
+</QA>
+
+<QA q="How do you prove a deployment had business impact?">
+Measure a baseline before rollout using system data, define a comparison group (a team not yet rolled out, or a before and after window adjusted for seasonality), and track both leading indicators (usage, acceptance rate) and the lagging business outcome (cycle time, cost, error rate). Check guardrail metrics did not worsen. Have a customer-side metric owner validate the numbers, and report in the sponsor's language: time, money, risk, customer experience.
+</QA>
+
+<QA q="What changes in the hardening checklist for an LLM-based system?">
+Additional items: a versioned eval set that gates prompt, model and retrieval changes; guardrails on inputs and outputs (PII, prompt injection, policy compliance); citations or grounding checks; tracing of prompts, retrieved context and model calls with sensitive data redacted; cost and token monitoring per task; fallbacks when the model provider is slow or down; flags to roll back prompt or model versions; and human review for consequential decisions. For agents, scoped tool permissions and audit of every tool call.
+</QA>
+
+<Callout type="key">
+POC proves it **can** work, pilot proves it **delivers value** to real users, production means it is **hardened, owned and moving the metric**. Be explicit about throwaway versus keepable code, pilot on the production path, gate production with a checklist covering **auth, errors, retries, observability, tests, data validation, runbooks and SLAs**, roll out in rings, invest in adoption and handover, and escape pilot purgatory by agreeing **go criteria and an owner before the pilot starts**.
+</Callout>

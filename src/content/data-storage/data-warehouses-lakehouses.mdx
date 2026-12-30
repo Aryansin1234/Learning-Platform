@@ -1,0 +1,329 @@
+export const meta = {
+  title: 'Data Warehouses, Lakes & Lakehouses',
+  summary: 'Where companies put data for analytics: columnar warehouses, cheap object-storage lakes, and lakehouse table formats that combine both.',
+  level: 'Intermediate',
+  tags: ['OLAP', 'columnar', 'star schema', 'ELT', 'Snowflake', 'BigQuery', 'Iceberg', 'Delta Lake', 'dbt', 'CDC'],
+  order: 13,
+};
+
+<Callout type="tldr">
+Production databases (OLTP) are built for many small reads and writes. Analytics (OLAP) needs to scan billions of rows across a few columns. A **data warehouse** is a managed columnar database for that (Snowflake, BigQuery, Redshift). A **data lake** is cheap files in object storage (S3). A **lakehouse** puts an open **table format** (Apache Iceberg, Delta Lake, Hudi) over lake files, so you get warehouse features like ACID transactions and schema evolution on cheap storage, readable by many engines.
+</Callout>
+
+## Definition
+
+- **Data warehouse**: a central, structured, query-optimised store of cleaned data from many sources, used for reporting and analysis. Storage and compute are usually managed by one vendor.
+- **Data lake**: a storage layer (S3, GCS, Azure Data Lake Storage) holding raw files of any format (JSON, CSV, Parquet, images) with schema applied when read.
+- **Lakehouse**: a data lake plus an open table format and a catalog, giving tables with transactions, time travel and schema evolution that engines such as Spark, Trino, Flink, Snowflake and DuckDB can all query.
+
+```mermaid
+%% Data flows from operational systems into analytical storage, then to consumers
+flowchart LR
+  subgraph SRC [Sources]
+    PG[("PostgreSQL")]
+    SAAS["SaaS APIs"]
+    EV["Event streams"]
+  end
+  SRC -->|"CDC, batch, streaming"| ING["Ingestion<br/>Debezium, Fivetran, Kafka"]
+  ING --> ST["Storage<br/>warehouse or lakehouse"]
+  ST --> TR["Transform<br/>dbt, Spark"]
+  TR --> ST
+  ST --> BI["BI dashboards"]
+  ST --> ML["ML and data science"]
+```
+
+## Why it matters
+
+- Running heavy analytical queries on the production database slows down customers. Analytics needs its **own copy** of the data.
+- Business questions span many systems: orders in PostgreSQL, payments in Stripe, clicks in Kafka. The warehouse is where they are **joined**.
+- Storage format decides cost: scanning 1 TB of row-oriented data to sum one column is wasteful; columnar formats read only what the query needs.
+
+## OLTP vs OLAP
+
+<Compare items={[
+  { title: 'OLTP', tagline: 'Run the business', points: ['Many small transactions: insert order, update balance', 'Row-oriented storage, B-tree indexes', 'Normalised schema, strict consistency', 'Milliseconds per query, thousands of concurrent users', 'PostgreSQL, MySQL, DynamoDB'] },
+  { title: 'OLAP', tagline: 'Understand the business', points: ['Few large queries: revenue by region per month', 'Columnar storage, compression, vectorised execution', 'Denormalised star schema', 'Seconds per query over billions of rows', 'Snowflake, BigQuery, Redshift, ClickHouse'] },
+]} />
+
+### Columnar storage
+
+A row store writes all columns of a row together. A column store writes each column together, which gives:
+
+- **Less I/O**: `SELECT sum(amount) FROM orders` reads only the `amount` column.
+- **Better compression**: a column has one type and repeating values, so dictionary and run-length encoding work well.
+- **Vectorised execution**: the CPU processes batches of values from one column with SIMD instructions.
+- **Pruning**: files store min and max per column chunk (zone maps), so the engine skips files that cannot match a filter.
+
+Parquet and ORC are the open columnar file formats used in lakes; warehouses have their own internal equivalents.
+
+### Star schema: facts and dimensions
+
+```mermaid
+%% Fact table in the middle, dimension tables around it
+erDiagram
+  FACT_SALES }o--|| DIM_DATE : date_key
+  FACT_SALES }o--|| DIM_PRODUCT : product_key
+  FACT_SALES }o--|| DIM_CUSTOMER : customer_key
+  FACT_SALES }o--|| DIM_STORE : store_key
+  FACT_SALES {
+    int date_key
+    int product_key
+    int customer_key
+    int store_key
+    int quantity
+    decimal revenue
+  }
+  DIM_PRODUCT {
+    int product_key
+    string name
+    string category
+  }
+```
+
+- **Fact table**: one row per business event (a sale, a click), with numeric measures and foreign keys. Very tall.
+- **Dimension tables**: descriptive attributes (product category, customer country, calendar month). Small and wide.
+- A **snowflake schema** normalises dimensions further (category in its own table). Star is usually preferred for simpler, faster joins.
+- **Slowly changing dimensions (SCD Type 2)** keep history by adding a new row with valid-from and valid-to dates when an attribute changes.
+
+## ETL vs ELT
+
+| | ETL | ELT |
+| --- | --- | --- |
+| Order | Extract, Transform, Load | Extract, Load, Transform |
+| Where transforms run | Separate engine before loading (Informatica, Spark job) | Inside the warehouse or lakehouse with SQL |
+| Raw data kept | Often not | Yes, raw layer is kept and can be replayed |
+| Typical tools | Informatica, Talend, custom Spark | Fivetran or Airbyte to load, dbt to transform |
+| Why it won or lost | Needed when warehouse compute was expensive | Cheap elastic compute made ELT the default |
+
+## Warehouses and lake engines
+
+| System | Architecture | Pricing model | Notes |
+| --- | --- | --- | --- |
+| Snowflake | Separate storage and virtual warehouses (compute clusters) | Credits per second of compute + storage | Zero-copy clones, time travel, data sharing, reads and writes Iceberg tables |
+| Google BigQuery | Serverless, Dremel engine, Colossus storage | Per TB scanned or reserved slots | Partition and cluster tables to control scan cost |
+| Amazon Redshift | MPP cluster or Serverless, RA3 nodes with managed storage | Per node-hour or RPU-hour | Redshift Spectrum queries S3 directly |
+| S3 + Athena | Serverless Trino over files in S3 | Per TB scanned | Cheap for ad hoc queries on Parquet and Iceberg |
+| Databricks | Spark and Photon engine on Delta Lake | DBUs per compute | Coined the lakehouse term, Unity Catalog |
+| ClickHouse | Columnar MPP database | Self-hosted or cloud | Very fast real-time analytics |
+
+## Data lake and lakehouse table formats
+
+A plain lake is just files. Problems: no transactions (readers see half-written data), no updates or deletes (GDPR erasure is painful), listing millions of files is slow, and schema drift breaks queries. That is the "data swamp".
+
+**Table formats** fix this by adding a metadata layer that tracks exactly which data files make up each version of a table.
+
+```mermaid
+%% Apache Iceberg metadata tree: a commit swaps one pointer in the catalog
+flowchart TB
+  CAT["Catalog<br/>Glue, Polaris, Unity, REST"] -->|current pointer| MD["metadata.json<br/>schema, partition spec, snapshots"]
+  MD --> SNAP["Snapshot S42"]
+  SNAP --> ML["Manifest list"]
+  ML --> M1["Manifest A<br/>file paths + column stats"]
+  ML --> M2["Manifest B"]
+  M1 --> F1["data-001.parquet"]
+  M1 --> F2["data-002.parquet"]
+  M2 --> F3["data-003.parquet"]
+```
+
+A writer writes new Parquet files, writes new manifests and metadata, then atomically swaps the catalog pointer from the old `metadata.json` to the new one. Readers always see a complete snapshot. Old snapshots enable **time travel**.
+
+| | Apache Iceberg | Delta Lake | Apache Hudi |
+| --- | --- | --- | --- |
+| Origin | Netflix | Databricks | Uber |
+| Metadata | Tree of metadata files, manifests, catalog pointer | Transaction log of JSON commits plus Parquet checkpoints in `_delta_log` | Timeline of commits, record-level index |
+| Strengths | Hidden partitioning, partition evolution, widest engine support | Deep Spark and Databricks integration | Upserts and incremental pulls, streaming ingestion |
+| Row-level changes | Copy-on-write or merge-on-read with delete files | Copy-on-write, deletion vectors | Copy-on-write or merge-on-read |
+
+### Medallion architecture
+
+```mermaid
+%% Data gets cleaner and more business-ready at each layer
+flowchart LR
+  B["Bronze<br/>raw CDC events, as received"] -->|"dedupe, cast types, apply deletes"| S["Silver<br/>clean, conformed tables"]
+  S -->|"join, aggregate, model"| G["Gold<br/>facts, dimensions, metrics"]
+  G --> D["Dashboards, ML features"]
+```
+
+- **Bronze**: raw, append-only, replayable. Never edited.
+- **Silver**: cleaned and deduplicated, one row per entity, current state.
+- **Gold**: business-level models (star schema, KPIs) used by dashboards.
+
+### dbt
+
+dbt (data build tool) lets analysts write transformations as `SELECT` statements in version-controlled SQL files. dbt resolves dependencies with `ref()`, builds tables or views in the right order, runs tests (unique, not null, relationships) and generates documentation and lineage.
+
+```sql
+-- models/silver/orders.sql
+{{ config(materialized='incremental', unique_key='order_id') }}
+
+select order_id, customer_id, amount_cents / 100.0 as amount, status, updated_at
+from {{ source('bronze', 'orders_cdc') }}
+where op != 'd'
+{% if is_incremental() %}
+  and updated_at > (select max(updated_at) from {{ this }})
+{% endif %}
+qualify row_number() over (partition by order_id order by updated_at desc) = 1
+```
+
+### CDC ingestion
+
+**Change data capture** reads the database's own replication log (PostgreSQL WAL through logical decoding, MySQL binlog) instead of polling tables. Every insert, update and delete becomes an event with before and after values. It has low impact on the source, captures deletes, and keeps the lake minutes behind production instead of a day.
+
+## Walkthrough: from a Postgres row to a dashboard
+
+<Walkthrough
+  title="CDC from PostgreSQL to an Iceberg lakehouse and a BI query"
+  height={340}
+  nodes={[
+    { id: 'pg', label: 'PostgreSQL', sub: 'orders DB', x: 10, y: 22, kind: 'db' },
+    { id: 'dbz', label: 'Debezium', sub: 'Kafka Connect', x: 34, y: 22, kind: 'worker' },
+    { id: 'kafka', label: 'Kafka', sub: 'shop.public.orders', x: 60, y: 22, kind: 'queue' },
+    { id: 'sink', label: 'Iceberg sink', sub: 'Kafka Connect', x: 88, y: 22, kind: 'worker' },
+    { id: 's3', label: 'Iceberg on S3', sub: 'Glue catalog', x: 88, y: 78, kind: 'db' },
+    { id: 'trino', label: 'Trino', sub: 'query engine', x: 60, y: 78, kind: 'service' },
+    { id: 'dbt', label: 'dbt', sub: 'hourly job', x: 34, y: 78, kind: 'worker' },
+    { id: 'bi', label: 'BI dashboard', sub: 'Superset', x: 10, y: 78, kind: 'client' },
+  ]}
+  steps={[
+    { from: 'pg', to: 'dbz', label: 'pgoutput: UPDATE orders id=981', detail: 'Debezium reads the WAL through a logical replication slot. The app did not change; the database log is the source.' },
+    { from: 'dbz', to: 'kafka', label: 'event op=u, before, after', detail: 'The change becomes a keyed Kafka record (key = order id), so all changes for one order stay ordered in one partition.' },
+    { from: 'kafka', to: 'sink', label: 'poll batch, offsets 5120-5630', detail: 'The sink connector consumes a batch and buffers it until a commit interval, for example every 5 minutes.' },
+    { from: 'sink', to: 's3', label: 'write Parquet + commit snapshot', detail: 'New Parquet files land in bronze.orders_cdc, then the catalog pointer swaps atomically to the new metadata.json.' },
+    { from: 'dbt', to: 'trino', label: 'dbt run: MERGE INTO silver.orders', tone: 'ok', detail: 'dbt compiles the models in dependency order and sends SQL to Trino: dedupe CDC into silver, then rebuild gold.fact_sales.' },
+    { from: 'trino', to: 's3', label: 'read manifests, write new files', detail: 'Trino uses manifest column stats to read only changed partitions, then commits new silver and gold snapshots.' },
+    { from: 'bi', to: 'trino', label: 'SELECT region, sum(revenue) ...', detail: 'The dashboard queries the gold star schema, joining fact_sales with dim_date and dim_store.' },
+    { from: 'trino', to: 'bi', label: '12 rows in 1.8 s', tone: 'ok', detail: 'Partition pruning and columnar reads mean only a few columns of recent files are scanned, not the whole table.' },
+  ]}
+/>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Analytics no longer loads the production database',
+    'Columnar storage makes large scans fast and cheap',
+    'Lakehouse formats keep data in open files on cheap object storage, readable by many engines',
+    'ELT keeps raw data, so transformations can be fixed and replayed',
+    'Separated storage and compute scale independently',
+  ]}
+  cons={[
+    'Data is a copy, so it lags production by seconds to hours',
+    'Pay-per-scan and per-credit pricing can produce surprise bills',
+    'Lakehouses need maintenance: compaction of small files, snapshot expiry, orphan file cleanup',
+    'Many moving parts: CDC, Kafka, catalog, orchestration, dbt',
+    'Schema changes in the source can break pipelines without contracts',
+  ]}
+/>
+
+## Best practices
+
+- **Partition** by date and **cluster or sort** by common filter columns so queries prune files.
+- Avoid the **small files problem**: batch commits, and run compaction (`rewrite_data_files` in Iceberg, `OPTIMIZE` in Delta).
+- Keep **bronze immutable** and rebuild downstream layers from it when logic changes.
+- Use **data contracts** and schema registry checks so source changes do not silently break models.
+- Add **dbt tests** and freshness checks; alert when a source stops updating.
+- Control cost: set query limits and auto-suspend on warehouses, select only needed columns, never `SELECT *` on large fact tables.
+- Handle **deletes and PII** deliberately: propagate CDC deletes and mask sensitive columns.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix**: created Apache Iceberg to manage petabyte-scale tables on S3 that Hive could not handle reliably.
+- **Uber**: created Apache Hudi to apply upserts to its data lake quickly for near real-time analytics.
+- **Airbnb, Spotify and many startups**: Fivetran or Airbyte loading into Snowflake or BigQuery, with dbt modelling the gold layer.
+- **Retail**: nightly star schemas of sales by store, product and day feeding executive dashboards.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Iceberg won the format war in mindshare**: Databricks acquired Tabular (founded by Iceberg's creators) in June 2024, and Snowflake, BigQuery, Redshift, Athena and Databricks all support Iceberg tables.
+- **Open catalogs**: Snowflake open-sourced Polaris (now Apache Polaris, incubating) and Databricks open-sourced Unity Catalog in 2024. The Iceberg REST catalog API is the common interface.
+- **Amazon S3 Tables** (December 2024) offer managed Iceberg tables built into S3, with automatic compaction and snapshot cleanup.
+- **Iceberg format v3** (2025) adds deletion vectors, a variant type for semi-structured data, row lineage and default column values.
+- **dbt**: dbt Labs launched the Rust-based dbt Fusion engine in 2025, and Fivetran and dbt Labs announced a merger in October 2025.
+- **Small-scale analytics**: DuckDB and MotherDuck make single-node analytics on Parquet and Iceberg fast enough that many teams skip a big warehouse for small data.
+</Callout>
+
+## Comparison with related concepts
+
+| | Data warehouse | Data lake | Lakehouse |
+| --- | --- | --- | --- |
+| Data | Structured, modelled | Anything, raw files | Structured tables over open files |
+| Schema | On write | On read | On write, with evolution |
+| Transactions | Yes | No | Yes, via table format |
+| Storage | Vendor-managed | Object storage | Object storage |
+| Engines | The vendor's | Many | Many |
+| Cost | Higher | Lowest | Low storage, pay for compute |
+| Examples | Snowflake, BigQuery, Redshift | S3 + Athena, raw HDFS | Iceberg, Delta Lake, Hudi |
+
+## Analogy
+
+<Callout type="analogy">
+A **data lake** is a big storage unit where you throw every box as it arrives. A **data warehouse** is a well-run library: every book is catalogued and shelved, but only the library's staff can put books in and you pay the library to read. A **lakehouse** keeps the cheap storage unit but adds a precise card catalogue (the table format) that any reader can use, so you can find exactly which boxes make up the current edition of each book.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between OLTP and OLAP, and why do we separate them?">
+**OLTP** serves the application: many small, concurrent reads and writes, row storage, normalised tables, strict consistency. **OLAP** serves analysis: few large scans and aggregations over history, columnar storage, denormalised schemas.
+
+Separating them protects production latency from heavy queries, lets each use the storage layout that suits it, and lets the analytical side combine data from many sources. The cost is a copy that lags behind, which is why CDC is used to keep the lag small.
+</QA>
+
+<QA q="Why are columnar formats faster for analytics?">
+- Queries read only the columns they reference.
+- Values in one column share a type and repeat often, so dictionary, run-length and delta encoding compress them heavily, reducing I/O further.
+- Engines process column batches with vectorised, SIMD-friendly loops.
+- Per-file and per-row-group min and max statistics allow skipping data that cannot match a filter.
+
+The trade-off: inserting or updating one row touches many column files, so column stores prefer batch writes.
+</QA>
+
+<QA q="ETL vs ELT: which would you choose today and why?">
+Usually **ELT**: load raw data into the warehouse or lakehouse first, then transform with SQL (dbt). Elastic compute is cheap, the raw layer can be replayed when logic changes, and analysts can own transformations.
+
+**ETL** still makes sense when data must be cleaned or masked before it lands (PII rules), when the destination cannot run heavy transforms, or for streaming enrichment in Flink before storage.
+</QA>
+
+<QA q="What problems do table formats like Iceberg or Delta Lake solve over a plain data lake?">
+- **ACID commits**: readers never see half-written data; writes commit by atomically swapping a metadata pointer.
+- **Row-level updates and deletes** (MERGE, GDPR erasure) via copy-on-write or delete files.
+- **Schema and partition evolution** without rewriting all data.
+- **Time travel** and rollback to earlier snapshots.
+- **Fast planning**: file lists and column stats live in metadata, so engines avoid slow object-store listings.
+- **Engine independence**: Spark, Trino, Flink, Snowflake and others read the same tables.
+</QA>
+
+<QA q="Design a pipeline that keeps analytics within 5 minutes of the production PostgreSQL database.">
+1. **CDC** with Debezium reading the WAL through a logical replication slot (or a managed equivalent).
+2. Changes go to **Kafka** topics keyed by primary key, with a schema registry.
+3. A sink (Kafka Connect Iceberg sink or Flink) commits to **bronze Iceberg tables** every 1-5 minutes.
+4. A **merge job** (Flink, Spark or dbt incremental) applies upserts and deletes into silver tables.
+5. **Gold** models are refreshed incrementally; dashboards query through Trino, Snowflake or Athena.
+6. Operate it: monitor replication slot lag (an abandoned slot makes the source WAL grow), compact small files, expire snapshots, and alert on freshness.
+</QA>
+
+<QA q="What is a star schema and why is it used in warehouses?">
+A star schema has one central **fact table** with measures and foreign keys (one row per sale) and surrounding **dimension tables** with descriptive attributes (product, customer, date). It is denormalised compared to OLTP, so queries need only one join per dimension, which columnar engines handle well. It is also easy for analysts and BI tools to understand. Slowly changing dimensions keep the history of attributes over time.
+</QA>
+
+<QA q="What is the medallion architecture?">
+A layering convention for lakehouses:
+
+- **Bronze**: raw data exactly as ingested, append-only, replayable.
+- **Silver**: cleaned, deduplicated, typed, one row per entity.
+- **Gold**: business-ready aggregates and dimensional models.
+
+Each layer is built from the one before it, so a bug in logic is fixed by rebuilding downstream from bronze. Quality checks run between layers.
+</QA>
+
+<QA q="How do you control cost in BigQuery or Snowflake?">
+- BigQuery: **partition** and **cluster** tables, select only needed columns, require partition filters, use reservations for predictable workloads, and preview cost with a dry run.
+- Snowflake: right-size virtual warehouses, set **auto-suspend** to a short time, use resource monitors, and separate warehouses per workload.
+- Both: materialise expensive repeated queries, avoid `SELECT *`, and expire unneeded time-travel and staging data.
+</QA>
+
+<Callout type="key">
+Keep OLTP and OLAP separate. Move data with **CDC and ELT**, store it **columnar**, model it as **facts and dimensions**, and layer it **bronze, silver, gold**. A lakehouse adds an open **table format** (Iceberg, Delta, Hudi) to object storage to get warehouse guarantees on cheap, engine-neutral files.
+</Callout>

@@ -1,0 +1,426 @@
+export const meta = {
+  title: 'LLMOps & Observability',
+  summary: 'How to run LLM and agent features in production: tracing every model call and tool step, OpenTelemetry GenAI conventions, safe prompt logging, token and cost dashboards, quality and drift monitoring, feedback capture, prompt and model versioning, rollouts and incident response.',
+  level: 'Intermediate',
+  tags: ['LLMOps', 'observability', 'tracing', 'OpenTelemetry', 'GenAI semantic conventions', 'token cost', 'drift', 'prompt versioning', 'evals', 'incident response', 'Langfuse'],
+  order: 9,
+};
+
+<Callout type="tldr">
+LLM features fail differently from normal code: a request can return **200 OK and still be wrong**, slow, expensive or unsafe. LLMOps adds three things to classic operations. **Traces** with one span per model call, retrieval and tool step, so you can replay exactly what an agent did. **Quality signals** (online evals, user feedback, guardrail hits) next to latency and errors, because correctness is no longer binary. And **versioned prompts, models and configs** rolled out like code, with canaries, eval gates and fast rollback. OpenTelemetry's **GenAI semantic conventions** give a vendor-neutral shape for all of it.
+</Callout>
+
+## Definition
+
+- **LLMOps**: the practices and tooling for building, shipping and operating applications that call large language models: prompt and model management, evaluation, deployment, monitoring, cost control and incident handling. It is the LLM-era cousin of MLOps, but most teams do not train the model; they **compose** one (or several) via APIs or self-hosted inference.
+- **LLM observability**: the ability to answer, after the fact, "what did the model see, what did it do, how long did it take, what did it cost, and was the answer any good?" for any request, and to spot trends across millions of them.
+- **Trace**: the tree of spans for one user request. In an agent, a trace typically contains an `invoke_agent` root, several `chat` spans (model calls), `execute_tool` spans, retrieval spans and guardrail spans.
+
+LLMOps builds on general [Monitoring](#/architecture-ops/monitoring), [Observability Pipelines](#/architecture-ops/observability-pipelines) and [SLOs and Error Budgets](#/architecture-ops/slo-error-budgets). This page covers what is different.
+
+## Why it matters
+
+- **Non-determinism**: the same input can give different outputs. You cannot reproduce a bug from a stack trace; you need the exact prompt, parameters, model version and retrieved context.
+- **Silent failure**: hallucinations, refusals, wrong tool arguments and off-brand tone all return HTTP 200. Error-rate dashboards stay green while users lose trust.
+- **Cost is per request and unbounded**: one runaway agent loop can burn more tokens than a thousand normal chats. Cost needs to be a first-class metric, attributed to features, tenants and users.
+- **Dependencies change under you**: a provider updates a model alias, a retrieval index is rebuilt, a tool API changes its schema. Behaviour drifts without a deploy on your side.
+- **Agents multiply the surface**: a single request may involve 20 model calls and 15 tool calls. Without structured traces, debugging is guesswork.
+- **Regulation and trust**: audit trails of what an AI system said and did are increasingly expected (for example under the EU AI Act for some system categories), and privacy law limits what you may store.
+
+## How it works
+
+### The telemetry model: traces for agents
+
+Every unit of AI work becomes a span with standard attributes. The tree mirrors the agent's control flow.
+
+```mermaid
+%% One user request in an agent, as a span tree
+flowchart TD
+  ROOT["invoke_agent support-bot · 8.4 s"] --> G1["guardrail input · 40 ms"]
+  ROOT --> C1["chat model-large · plan · 1.9 s"]
+  ROOT --> R1["retrieval kb-search · 180 ms"]
+  ROOT --> T1["execute_tool get_order · 220 ms"]
+  ROOT --> C2["chat model-large · answer · 3.1 s"]
+  ROOT --> T2["execute_tool create_refund · 2.6 s · ERROR"]
+  ROOT --> C3["chat model-large · recover · 0.4 s"]
+  ROOT --> G2["guardrail output · 35 ms"]
+  R1 --> E1["embeddings model-embed · 30 ms"]
+```
+
+Reading this trace tells you immediately that the refund tool failed, the agent recovered with a third model call, and most latency was model time, not retrieval.
+
+### OpenTelemetry GenAI semantic conventions
+
+OpenTelemetry (OTel) defines **semantic conventions** for generative AI so that every SDK, framework and backend uses the same names. They are still marked as in development, and some names have changed between releases, so pin the convention version you emit. At a high level:
+
+| Area | Examples of attributes and names | Purpose |
+| --- | --- | --- |
+| Operation | `gen_ai.operation.name` (`chat`, `embeddings`, `execute_tool`, `invoke_agent`) | What kind of AI step this span is |
+| Provider and model | provider name, `gen_ai.request.model`, `gen_ai.response.model` | Requested alias vs the exact model that answered |
+| Request params | `gen_ai.request.temperature`, `gen_ai.request.max_tokens` | Reproduce the call |
+| Usage | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | Cost and capacity |
+| Outcome | `gen_ai.response.finish_reasons`, `gen_ai.response.id` | Truncation, tool calls, content filtering |
+| Tools | `gen_ai.tool.name`, `gen_ai.tool.call.id` | Link tool spans to the model call that requested them |
+| Metrics | `gen_ai.client.token.usage`, `gen_ai.client.operation.duration` | Histograms for dashboards and alerts |
+
+Span names follow the pattern operation plus model, such as `chat model-large`. **Message content** (prompts, completions, tool arguments) is **opt-in**, not captured by default, because it may contain personal data. Instrumentation libraries usually expose a flag or environment variable to turn content capture on, and recommend sending content as events or to a separate store rather than as span attributes.
+
+```python
+from opentelemetry import trace
+
+tracer = trace.get_tracer("support-bot")
+
+def call_model(client, model: str, messages: list, prompt_version: str):
+    with tracer.start_as_current_span(f"chat {model}") as span:
+        span.set_attribute("gen_ai.operation.name", "chat")
+        span.set_attribute("gen_ai.request.model", model)
+        span.set_attribute("gen_ai.request.temperature", 0.2)
+        # Custom attributes for our own versioning, namespaced to avoid clashes
+        span.set_attribute("app.prompt.id", "refund-answer")
+        span.set_attribute("app.prompt.version", prompt_version)
+
+        resp = client.chat(model=model, messages=messages, temperature=0.2)
+
+        span.set_attribute("gen_ai.response.model", resp.model)
+        span.set_attribute("gen_ai.usage.input_tokens", resp.usage.input_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", resp.usage.output_tokens)
+        span.set_attribute("gen_ai.response.finish_reasons", [resp.finish_reason])
+        return resp
+```
+
+In practice you rarely hand-write this: auto-instrumentation packages (for example OpenLLMetry, OpenInference, or the OTel contrib instrumentations for popular SDKs) and agent frameworks emit these spans for you. You add the **business attributes**: tenant, feature, prompt version, experiment arm.
+
+### Logging prompts and outputs safely
+
+Full prompts are the most useful debugging artifact and the most dangerous one. A safe design separates them from ordinary telemetry:
+
+1. **Metadata everywhere, content selectively**: spans always carry tokens, latency, model, versions and IDs. Content goes to a dedicated **prompt store** with stricter access.
+2. **Redact before export**: run PII detection (for example Microsoft Presidio or a provider's DLP service) in the collector or SDK, replacing emails, phone numbers, card numbers and secrets with typed placeholders.
+3. **Hash or tokenise identifiers**: store a stable pseudonymous user ID, not the email.
+4. **Sample content**: keep 100% of metadata, but full content for, say, 1 to 10% of traffic, plus 100% of errors, flagged outputs and requests with user feedback.
+5. **Retention and residency**: short default retention (days to weeks), regional storage, deletion on user request, and tenant opt-out (many enterprise customers contractually forbid content logging).
+6. **Access control and audit**: prompt viewers are a privileged role; every view is logged.
+7. **Never log secrets**: tool calls often carry API keys or tokens in arguments. Scrub by schema, not by regex alone.
+
+```mermaid
+%% Two telemetry paths: metadata to APM, redacted content to a restricted store
+sequenceDiagram
+  autonumber
+  participant A as Agent service
+  participant C as OTel Collector
+  participant P as APM backend
+  participant S as Prompt store
+  participant E as Online evaluator
+  A->>C: spans with metadata and content events
+  C->>C: drop content attributes, redact PII
+  C->>P: metadata spans, all traffic
+  C->>C: sample content, keep errors and flagged
+  C->>S: redacted content, restricted access
+  S->>E: sampled traces
+  E-->>S: scores attached to trace
+  E-->>P: quality metrics by version
+```
+
+```yaml
+# OpenTelemetry Collector: drop raw content attributes and redact obvious PII before export
+processors:
+  attributes/strip_content:
+    actions:
+      - key: gen_ai.prompt
+        action: delete
+      - key: gen_ai.completion
+        action: delete
+  redaction/pii:
+    allow_all_keys: true
+    blocked_values:
+      - "[0-9]{13,16}"                         # card-like numbers
+      - "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+"     # emails
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/strip_content, redaction/pii, batch]
+      exporters: [otlphttp/apm]
+```
+
+### Cost and token dashboards
+
+Tokens are the unit of both capacity and money. A useful cost model:
+
+- **Per call**: input tokens, cached input tokens, output tokens (and reasoning tokens where the provider reports them), multiplied by the price for that exact model. Output tokens usually cost several times more than input tokens.
+- **Per request**: sum over all spans in the trace, including retries, embeddings and guardrail model calls.
+- **Attribution**: tag every span with feature, tenant, user tier and environment so finance can see cost per feature and per customer. This links to [FinOps and Cloud Cost](#/architecture-ops/finops-cost).
+
+| Dashboard panel | Why |
+| --- | --- |
+| Tokens per request, p50 and p99, by feature | Detect prompt bloat and runaway context growth |
+| Cost per day by model and feature | Budgeting, spotting a new expensive feature |
+| Cache hit rate (prompt or prefix caching) | Big lever on cost and time to first token |
+| Model calls per agent run, distribution | Loops and runaway agents show up in the tail |
+| Cost per successful task | The number that actually matters for agents |
+| Rate-limit and quota errors by provider | Capacity planning, fallback triggers |
+
+Set **budgets and alerts**: per-tenant daily caps, per-run token ceilings for agents, and an alert when cost per request jumps after a release.
+
+### Latency metrics specific to LLMs
+
+- **Time to first token (TTFT)**: what users feel in a streaming UI.
+- **Inter-token latency** or output tokens per second: how fast the answer streams.
+- **End-to-end latency**: dominated by output length, so always look at it alongside output tokens.
+- **Queue time** for self-hosted inference, separate from compute time (see [LLM Inference Serving](#/ai-llm/llm-inference-serving)).
+
+<KeyNumbers items={[
+  { value: '1-10%', label: 'typical share of traffic with full content logged, plus all errors and flagged cases' },
+  { value: 'TTFT', label: 'the latency users notice first in streaming chat' },
+  { value: '3-5x', label: 'output tokens often priced several times input tokens' },
+  { value: '100%', label: 'of spans should carry model, version, tokens and tenant' },
+  { value: '0', label: 'secrets that should ever reach a trace backend' },
+]} />
+
+### Quality monitoring
+
+Quality is monitored with several imperfect signals, combined:
+
+- **Online evaluators**: an LLM-as-judge or a small classifier scores a sample of production traces for faithfulness to retrieved context, relevance, toxicity, or task success. Scores attach to the trace as feedback.
+- **Deterministic checks**: JSON schema validity, tool argument validation, citation presence, refusal detection, response length bounds. Cheap enough to run on 100%.
+- **Guardrail hit rates**: how often input or output filters fire (see [LLM Guardrails](#/ai-llm/llm-guardrails)). A sudden rise usually means an attack or a regression.
+- **User signals**: thumbs up and down, regenerate clicks, copy events, edits to drafts, escalation to a human, conversation abandonment.
+- **Business outcomes**: ticket resolution, PR merge rate, conversion. Slow but closest to truth.
+
+Offline evaluation (golden datasets run in CI) is covered in [LLM Evals](#/ai-llm/llm-evals) and [Agent Evals](#/agentic-ai/agent-evals). The production loop feeds it: interesting failing traces become new test cases.
+
+### Drift
+
+Three kinds of drift matter for LLM applications:
+
+1. **Input drift**: users start asking different things (a new product launch, a new language, a jailbreak trend). Detect by clustering prompt embeddings and watching cluster sizes, or by tracking topic classifier distributions.
+2. **Model drift**: the provider changes the model behind an alias, or you upgrade. Detect by pinning dated model versions, recording `gen_ai.response.model`, and re-running eval suites on every change.
+3. **Data and tool drift**: the retrieval corpus changes, an index is rebuilt with a new embedding model, or a tool's API returns a new shape. Detect via retrieval metrics (empty results, low similarity scores) and tool error rates.
+
+### Feedback capture
+
+```typescript
+// Client sends feedback keyed by the trace ID returned with the response
+await fetch('/api/feedback', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    traceId: response.headers.get('x-trace-id'),
+    score: 0,                      // thumbs down
+    reason: 'wrong_order_status',  // optional structured reason
+    comment: 'It said shipped but it is still processing',
+  }),
+});
+```
+
+The key design point is **joinability**: the response carries a trace ID, so feedback, evaluator scores and business events can all be attached to the exact prompt version, model and retrieved documents that produced the answer. Feedback is sparse (often a small percentage of users click anything) and biased towards negative experiences, so treat it as a signal for finding failures, not as an accuracy metric.
+
+### Prompt and model versioning
+
+Prompts are code. Treat the full **configuration** as one versioned artifact: prompt template, model ID (pinned, dated version), parameters, tool schemas, retrieval settings and guardrail config.
+
+- Store prompts in Git or a **prompt registry** (Langfuse, LangSmith, MLflow and others offer one) with immutable versions and labels such as `production` and `staging`.
+- Every span records the config version, so any trace can be replayed.
+- Changing a label is a production change: it needs review, an eval run and an audit trail.
+
+### Rollout of a new prompt or model
+
+```mermaid
+%% Lifecycle of a prompt or model change
+stateDiagram-v2
+  [*] --> Draft
+  Draft: Draft · edited in registry
+  Offline: Offline evals · golden set and regression set
+  Shadow: Shadow · runs on copied traffic, not shown
+  Canary: Canary · 1 to 5 percent of users
+  Ramp: Ramp · 25, 50, 100 percent
+  Prod: Production label
+  Rolled: Rolled back
+  Draft --> Offline
+  Offline --> Draft: score below baseline
+  Offline --> Shadow
+  Shadow --> Canary
+  Canary --> Ramp: quality, cost, latency OK
+  Canary --> Rolled: regression
+  Ramp --> Prod
+  Ramp --> Rolled: regression
+  Rolled --> Draft
+  Prod --> [*]
+```
+
+Use the same machinery as [Feature Flags](#/architecture-ops/feature-flags) and [Progressive Delivery](#/delivery/progressive-delivery): a flag picks the config version per user with sticky bucketing, metrics are split by version, and rollback is a flag flip, not a deploy. An [LLM Gateway](#/agentic-ai/llm-gateway) is a natural place to enforce routing, fallbacks and version pinning centrally.
+
+### Walkthrough: debugging a bad answer from a thumbs-down
+
+<Walkthrough
+  title="From a user complaint to a fixed prompt version"
+  height={400}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'support chat', x: 8, y: 20, kind: 'user' },
+    { id: 'app', label: 'Agent service', sub: 'prompt v14', x: 34, y: 20, kind: 'service' },
+    { id: 'llm', label: 'LLM provider', sub: 'pinned model', x: 62, y: 20, kind: 'external' },
+    { id: 'coll', label: 'OTel Collector', sub: 'redact, sample', x: 34, y: 78, kind: 'worker' },
+    { id: 'obs', label: 'Trace store', sub: 'spans + content', x: 62, y: 78, kind: 'db' },
+    { id: 'eng', label: 'Engineer', sub: 'on-call', x: 90, y: 50, kind: 'user' },
+  ]}
+  steps={[
+    { from: 'user', to: 'app', label: 'Where is order 5521?', detail: 'The agent plans, calls the order tool, and composes an answer. Every step is a span in one trace.' },
+    { from: 'app', to: 'llm', label: 'chat: plan + answer', detail: 'Two model calls with prompt version 14. Spans record model, tokens, finish reason and prompt version.' },
+    { from: 'app', to: 'user', label: 'It has shipped', tone: 'bad', detail: 'The tool actually returned status processing. The model misread a field. HTTP status is 200, so no error alarm fires.' },
+    { from: 'user', to: 'app', label: 'thumbs down + trace ID', tone: 'warn', detail: 'Feedback is posted with the trace ID that came back in a response header, so it attaches to the exact trace.' },
+    { from: 'app', to: 'coll', label: 'spans, feedback event', detail: 'The collector strips raw content attributes from the APM path, redacts PII, and keeps full content because the trace has negative feedback.' },
+    { from: 'coll', to: 'obs', label: 'store trace', detail: 'The trace store indexes by prompt version, tenant and feedback score.' },
+    { from: 'eng', to: 'obs', label: 'filter v14 + thumbs down', detail: 'A dashboard shows negative feedback for v14 is three times v13. Opening traces reveals the tool returns a new status enum the prompt does not explain.' },
+    { from: 'eng', to: 'app', label: 'flip label back to v13', tone: 'ok', detail: 'Rollback is a label change in the prompt registry, live in seconds. The failing traces are added to the regression eval set before v15 is drafted.' },
+  ]}
+/>
+
+### Incident response for AI features
+
+AI incidents look different, so runbooks must say how to detect and contain them. General practice is in [Incident Response](#/architecture-ops/incident-response).
+
+| Incident type | Detection | Containment |
+| --- | --- | --- |
+| Provider outage or rate limiting | Error and 429 rates by provider | Fail over to a secondary model or region via the gateway, degrade gracefully |
+| Quality regression after a change | Eval scores, feedback ratio, guardrail hits by version | Roll back prompt or model label |
+| Silent model change behind an alias | `gen_ai.response.model` changes, eval drift | Pin dated versions, re-run evals |
+| Cost spike or runaway agent | Tokens per run tail, budget alerts | Per-run ceilings, kill switch on the feature |
+| Prompt injection or data leak | Guardrail alerts, output scanners, user reports | Disable affected tools, block patterns, purge logs that captured leaked data |
+| Harmful or embarrassing output | Moderation flags, social reports | Kill switch, stricter output filter, human review queue |
+
+Important habits: have a **kill switch** per AI feature, keep a **non-AI fallback** (search results, a form, a human handoff), and write postmortems that include the prompt and model versions involved and the eval case that would have caught it.
+
+## Types of tooling
+
+| Category | Examples | Notes |
+| --- | --- | --- |
+| LLM-native tracing and evals | Langfuse, LangSmith, Arize Phoenix, W&B Weave, Braintrust | Prompt views, eval runs, datasets, feedback |
+| General APM with LLM support | Datadog, New Relic, Dynatrace, Grafana, Honeycomb | Good when AI spans should sit next to the rest of the stack |
+| Instrumentation | OpenLLMetry, OpenInference, OTel GenAI instrumentations | Emit OTel spans from SDKs and frameworks |
+| Gateways and proxies | LiteLLM, Portkey, Helicone, cloud AI gateways | Central logging, cost, routing and limits |
+| Prompt registries | Built into most of the above, or Git | Versioning and labels |
+
+## Real-world examples
+
+<Callout type="example">
+- **LangSmith** (from the LangChain team) and **Langfuse** (open source) both model applications as traces of nested runs or observations, with datasets and evaluators built on top of production traces.
+- **Arize Phoenix** and the **OpenInference** conventions are open source and built on OpenTelemetry, so traces can go to any OTLP backend.
+- Major APM vendors such as **Datadog** have added LLM observability products that understand token usage and prompt content alongside normal service traces.
+- Model providers publish **status pages** and dated model snapshots; production teams pin versions precisely because aliases can move.
+- **Gateways** such as LiteLLM and Portkey centralise logging, token accounting, budgets and fallbacks across providers, which is a common pattern in companies running many AI features.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Any bad answer can be traced to the exact prompt, model, context and tool results',
+    'Cost becomes visible per feature, tenant and run, so it can be controlled',
+    'Prompt and model changes ship safely with canaries and one-click rollback',
+    'Production failures feed eval sets, so quality improves over time',
+    'Standard OTel conventions avoid vendor lock-in for telemetry',
+  ]}
+  cons={[
+    'Content logging creates privacy, security and compliance risk',
+    'Telemetry volume is large: prompts can be tens of thousands of tokens each',
+    'Quality signals are noisy; LLM judges have their own biases and cost',
+    'Conventions are still evolving, so attribute names shift between versions',
+    'Another set of tools and processes for teams to learn and run',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use** full tracing for any agent or multi-step workflow; debugging without it is impractical.
+- **Use** cost attribution as soon as more than one feature or tenant shares a model budget.
+- **Use** prompt versioning and eval-gated rollouts once prompts are edited by more than one person or change more than occasionally.
+- **Go lighter** for an internal prototype: metadata spans and a small eval set are enough at first.
+- **Do not** log content by default for regulated tenants or data you are not allowed to retain; rely on metadata and synthetic replays.
+
+## Best practices
+
+- **Trace ID in every response** so feedback and support tickets can be joined to traces.
+- **Pin model versions** and record both requested and served model names.
+- **One versioned config** for prompt, model, params, tools and retrieval settings.
+- **Eval gate in CI** for every prompt or model change; block on regressions against a baseline.
+- **Cost guardrails**: per-run token ceilings, per-tenant budgets, alerts on cost per request.
+- **Sample content smartly**: all errors, all negative feedback, all guardrail hits, a small random share of the rest.
+- **Redact at the edge** of your system, before telemetry leaves the service or collector.
+- **Separate dashboards** for reliability (errors, latency), quality (evals, feedback) and cost, all filterable by version.
+- **Kill switch and fallback** for every AI feature, rehearsed in game days.
+
+## Common pitfalls
+
+- **Only watching HTTP errors**: quality regressions are invisible.
+- **Logging everything forever**: a privacy breach waiting to happen, and an expensive one.
+- **Floating model aliases** in production: behaviour changes with no deploy on your side.
+- **Untraceable prompt edits** made directly in a UI with no version or review.
+- **Averages hide agents**: mean tokens per run looks fine while the p99 run loops 200 times.
+- **Treating thumbs-up rate as accuracy**: most users never click, and those who do are not representative.
+- **Judge drift**: upgrading the LLM used as a judge changes your quality scores; pin and version the judge too.
+
+## What's new
+
+<Callout type="trend">
+- **OpenTelemetry GenAI conventions** have expanded from single model calls to agents and tools (`invoke_agent`, `execute_tool`), and many frameworks now emit them natively. They are still evolving, so expect renames.
+- **Agent-level metrics**: teams track task success, steps per task and cost per successful task, not only per-call latency.
+- **Online evals as a service**: trace platforms run LLM judges and classifiers continuously on sampled production traffic.
+- **Gateways as the control point** for routing, caching, budgets and logging across many providers.
+- **Prompt caching** discounts from providers have made cache hit rate a key cost metric.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Classic APM', tagline: 'Is the service up and fast?', points: ['Errors, latency, throughput', 'Deterministic code paths', 'Stack traces explain failures', 'Cost is infrastructure, mostly fixed'] },
+  { title: 'MLOps', tagline: 'Train, deploy, monitor your own models', points: ['Feature stores, training pipelines', 'Model registry and retraining', 'Drift on numeric features', 'Labels arrive later for accuracy'] },
+  { title: 'LLMOps', tagline: 'Compose and operate foundation models', points: ['Prompts, tools and retrieval as config', 'Traces of multi-step agent runs', 'Quality via evals and feedback', 'Per-token cost per request'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Think of a **flight data recorder plus a cockpit dashboard** for a pilot who is creative but occasionally makes things up. The dashboard (metrics) shows speed, fuel burn (tokens and cost) and warnings in real time. The black box (traces with content) records every instruction and every action so investigators can replay a bad landing. The airline only lets a new pilot procedure (prompt version) fly after simulator checks (offline evals), then on a few routes first (canary), and can ground it with one call (rollback).
+</Callout>
+
+## Interview questions
+
+<QA q="How would you instrument a multi-step agent for observability?">
+Create one **trace per user request** with a root `invoke_agent` span. Each model call is a `chat` span, each tool call an `execute_tool` span with the tool name and call ID, plus spans for retrieval, embeddings and guardrails. Use the **OpenTelemetry GenAI semantic conventions** for attribute names: requested and served model, token usage, finish reasons. Add business attributes: tenant, feature, prompt and config version, experiment arm. Propagate trace context into tools and downstream services so their spans join the same trace. Store prompt and output content separately, redacted and sampled. Return the trace ID to the client so feedback joins to it. From spans, derive metrics: steps per run, tokens per run, tool error rate, cost per successful task.
+</QA>
+
+<QA q="How do you log prompts and responses without creating a privacy problem?">
+Separate **metadata** (always kept: tokens, model, latency, versions, pseudonymous IDs) from **content** (kept selectively). Redact PII and secrets before telemetry leaves your boundary, using detectors plus schema-aware scrubbing of tool arguments. Sample content: all errors and flagged traces, a small share of normal traffic. Apply short retention, regional storage, deletion on request, and tenant-level opt-out. Make viewing content a privileged, audited action. For tenants that forbid logging, rely on metadata, aggregated eval scores and synthetic replays. Make sure your trace vendor's data processing terms match your commitments.
+</QA>
+
+<QA q="A prompt change shipped and quality dropped, but no alert fired. How would you prevent this?">
+The gap is that only reliability metrics were monitored. Fixes: an **offline eval gate** in CI that runs the golden and regression sets on every prompt change and blocks on drops versus baseline; **canary rollout** of the new version to a small sticky cohort via a flag; **online quality metrics split by version** (LLM-judge scores on sampled traffic, deterministic checks, thumbs-down ratio, regenerate rate, escalations), with alerts on relative change between canary and control; and **instant rollback** by flipping the prompt label. Finally, turn the failing traces into new eval cases.
+</QA>
+
+<QA q="How do you attribute and control LLM cost in a multi-tenant product?">
+Tag every model span with tenant, feature and user tier, and compute cost from token usage times the price of the exact served model, including cached-token discounts, embeddings, judge calls and retries. Aggregate per trace, then per feature and tenant. Controls: per-tenant budgets and rate limits at the gateway, per-run token and step ceilings for agents, routing simple requests to cheaper models, prompt and response caching, context trimming, and alerts when cost per request or per successful task jumps after a release.
+</QA>
+
+<QA q="What is drift in an LLM application and how do you detect it?">
+**Input drift**: user requests change; detect by clustering prompt embeddings or classifying topics and watching distributions. **Model drift**: the model behind an alias changes or you upgrade; detect by pinning versions, recording the served model and re-running evals. **Data or tool drift**: the retrieval corpus, embedding model or tool API changes; detect through retrieval health (empty results, similarity score distributions) and tool error rates. Respond by updating eval sets, prompts or routing, and by re-indexing when embedding models change.
+</QA>
+
+<QA q="Why is user feedback not enough as a quality metric?">
+It is **sparse** (few users click), **biased** (people react more to bad answers, and some never complain), **delayed**, and **ambiguous** (a thumbs-down may be about the product, not the answer). It is excellent for finding failure examples, but for measuring quality you combine it with implicit signals (regenerate, edits, abandonment), online evaluator scores on random samples, deterministic checks, and downstream business outcomes.
+</QA>
+
+<QA q="How do you version prompts and roll them out safely?">
+Treat the whole config (template, pinned model, parameters, tool schemas, retrieval settings) as one immutable, versioned artifact in Git or a prompt registry, with labels like `production`. Changes go through review and an eval run. Rollout uses a flag with sticky bucketing: shadow on copied traffic if risky, canary at 1 to 5%, ramp while comparing quality, cost and latency by version. Every span records the version so you can compare and replay. Rollback is a label flip.
+</QA>
+
+<QA q="What belongs in an incident runbook for an AI feature?">
+How to detect each AI-specific failure (provider outage, quality regression, cost spike, prompt injection, harmful output) and what to do: fail over models via the gateway, roll back the prompt or model label, hit the feature kill switch, disable a dangerous tool, tighten guardrails, switch to a non-AI fallback, and purge logs if sensitive data was captured. Include where the dashboards are, who owns provider escalation, and how to find traces by version. Postmortems should record versions involved and add a regression eval case.
+</QA>
+
+<QA q="Which latency metrics matter for a streaming LLM feature?">
+**Time to first token**, which drives perceived responsiveness; **output tokens per second** or inter-token latency, which drives how fast the answer reads; **end-to-end latency**, always interpreted with output length; and for self-hosted models, **queue time** versus compute time. For agents, add total steps and per-tool latency, since tool calls often dominate. Track p50 and p99 by model and feature, and alert on TTFT, because that is what users notice first.
+</QA>
+
+<Callout type="key">
+LLMOps = **traces, quality signals and versioned configs**. Instrument every model, tool and retrieval step as OTel GenAI spans, keep content separate, redacted and sampled, and attribute tokens and cost to features and tenants. Measure quality with evals, checks and feedback, all split by prompt and model version. Ship prompt and model changes like code: eval gate, canary, sticky flags and one-flip rollback, with a kill switch and fallback for every AI feature.
+</Callout>

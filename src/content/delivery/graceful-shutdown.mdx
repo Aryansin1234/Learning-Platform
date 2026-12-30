@@ -1,0 +1,520 @@
+export const meta = {
+  title: 'Graceful Shutdown & Connection Draining',
+  summary: 'What really happens when a pod or VM is told to stop: the SIGTERM lifecycle, the endpoint removal race, preStop hooks, probes, draining keep-alive, gRPC and WebSocket connections, in-flight jobs, and load balancer deregistration delay.',
+  level: 'Intermediate',
+  tags: ['graceful shutdown', 'connection draining', 'SIGTERM', 'preStop', 'readiness probe', 'liveness probe', 'Kubernetes', 'GOAWAY', 'keep-alive', 'deregistration delay'],
+  order: 5,
+};
+
+<Callout type="tldr">
+**Graceful shutdown** means an instance stops receiving **new** work, finishes or hands back the work it already has, and only then exits. In Kubernetes the signal is **SIGTERM**, but endpoint removal happens **in parallel**, not before it, so a naive server that exits immediately drops requests on every deploy. The standard fix is: a short **preStop sleep** so load balancers stop routing, then **stop accepting**, **drain** in-flight requests and long-lived connections, **nack or finish** queue messages, and exit before **terminationGracePeriodSeconds** runs out.
+</Callout>
+
+## Definition
+
+- **Graceful shutdown**: an orderly stop in which a process refuses new work, completes or safely abandons in-flight work, releases resources (connections, locks, leases), and exits with a clean status.
+- **Connection draining**: the load balancer or proxy side of the same idea: stop sending new requests or connections to a target, but let existing ones finish for a bounded time.
+- **Grace period**: the maximum time the platform waits between the polite signal (SIGTERM) and the forced kill (SIGKILL). In Kubernetes this is `terminationGracePeriodSeconds`, 30 seconds by default.
+- **Hard shutdown**: SIGKILL, OOM kill, node crash or power loss. No code runs. Your design must survive it anyway, which is why graceful shutdown is an optimisation on top of idempotency and retries, not a replacement.
+
+Every rolling update, autoscaler scale-in, node drain, spot interruption and blue-green cutover terminates instances. If shutdown is not graceful, every one of those normal operations produces a small burst of errors. This is the hidden prerequisite for [Zero-Downtime Deployments](#/delivery/zero-downtime-deployments) and for the strategies in [Deployment Strategies](#/architecture-ops/deployment-strategies).
+
+## Why it matters
+
+- **Deploys should be invisible.** A service that deploys 20 times a day and drops 0.1% of requests for 10 seconds each time burns error budget for nothing (see [SLOs and Error Budgets](#/architecture-ops/slo-error-budgets)).
+- **Autoscaling is constant churn.** Scale-in events happen all day; each one is a shutdown.
+- **Long-lived connections amplify the problem.** A WebSocket or gRPC stream can live for hours. Killing it abruptly forces thousands of clients to reconnect at the same moment.
+- **Background work can be lost or duplicated.** A worker killed halfway through a job may leave a half-written file, a held lock or a message that is redelivered and processed twice.
+- **Interviewers love it.** "How do you deploy without dropping requests?" is a common follow-up, and the endpoint removal race is the detail that separates people who have run production Kubernetes from those who have not.
+
+## How it works
+
+### The Kubernetes termination sequence
+
+When a pod is deleted (by a rollout, scale-in or `kubectl drain`), two things start **at the same time**:
+
+1. The **kubelet** on the node runs the container's `preStop` hook (if any), then sends **SIGTERM** to PID 1 in each container, then waits up to `terminationGracePeriodSeconds` (counted from the start of termination, including preStop time) before sending **SIGKILL**.
+2. The **control plane** marks the pod as terminating. The EndpointSlice controller removes the pod from Service endpoints. Every **kube-proxy**, ingress controller, service mesh sidecar and cloud load balancer controller then has to **observe** that change and reprogram itself.
+
+Path 2 is eventually consistent and can take from milliseconds to several seconds, depending on cluster size, controller load and how the load balancer is wired. Path 1 is nearly instant. So if your app exits on SIGTERM, there is a window in which routers still send traffic to a process that is gone.
+
+```mermaid
+%% Two independent paths start when a pod is deleted
+sequenceDiagram
+  autonumber
+  participant API as API server
+  participant K as Kubelet
+  participant P as Pod
+  participant E as EndpointSlice controller
+  participant LB as kube-proxy / ingress / LB
+  API->>K: pod marked Terminating
+  API->>E: pod marked Terminating
+  K->>P: run preStop hook, sleep 10s
+  E->>LB: remove pod from endpoints
+  LB->>LB: reprogram routes, takes seconds
+  Note over P: still serving traffic during preStop
+  K->>P: SIGTERM after preStop
+  P->>P: stop accepting, drain in-flight
+  P-->>K: exit 0
+  Note over K: SIGKILL only if grace period expires
+```
+
+### The endpoint removal race and the preStop sleep
+
+The widely used fix is a **preStop sleep**: delay SIGTERM long enough that every router has stopped sending new traffic. The pod keeps serving normally during the sleep.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  template:
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: orders
+          image: registry.example.com/orders:1.42.0
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /livez, port: 8080 }
+            periodSeconds: 10
+            failureThreshold: 3
+          startupProbe:
+            httpGet: { path: /livez, port: 8080 }
+            periodSeconds: 5
+            failureThreshold: 30
+```
+
+Notes:
+
+- The native `sleep` lifecycle action is newer Kubernetes behaviour. On older clusters teams use `exec: command: ["sleep", "10"]`, which requires a `sleep` binary in the image (distroless images may not have one).
+- Budget the grace period: **preStop sleep + longest expected drain + margin**. Here 10 s + about 25 s drain + margin fits in 45 s.
+- The sleep is a pragmatic workaround for an eventually consistent system, not a guarantee. Measure how long your ingress or cloud load balancer actually takes to stop routing.
+
+### Readiness, liveness and startup probes
+
+The three probes answer different questions and are frequently confused:
+
+| Probe | Question | On failure | Use during shutdown |
+| --- | --- | --- | --- |
+| Readiness | Should this pod receive traffic right now? | Removed from Service endpoints, not restarted | Fail it on SIGTERM so routers that poll health see the pod as not ready |
+| Liveness | Is the process stuck beyond recovery? | Container is restarted | Keep it passing while draining, or the kubelet may restart a pod that is draining normally |
+| Startup | Has the app finished booting? | Container restarted after the threshold | Not relevant; it protects slow starts from liveness kills |
+
+Important details:
+
+- A terminating pod is already removed from endpoints regardless of readiness, so failing readiness on SIGTERM mainly helps **external** load balancers that do their own health checks against the pod (for example a cloud load balancer targeting pod IPs).
+- **Liveness probes must not check dependencies.** If the database is down and liveness checks it, every pod restarts at once, which turns a dependency outage into a total outage. Check dependencies, if at all, in readiness.
+- Readiness checks run all the time, not only at shutdown. A pod that is overloaded can fail readiness to shed load, but if all pods do so together, the service has zero endpoints. Be conservative.
+
+### Draining HTTP keep-alive connections
+
+HTTP/1.1 clients and proxies reuse connections. "Stop accepting new connections" is not enough, because existing keep-alive connections will keep bringing new requests. Correct draining:
+
+1. Close the **listener** so no new TCP connections are accepted.
+2. For each idle keep-alive connection, close it now. For each busy connection, let the current request finish and respond with `Connection: close` so the client opens a new connection (which will land on another pod).
+3. Wait for in-flight requests to finish, with a deadline shorter than the remaining grace period.
+4. Force-close whatever is left, flush telemetry, exit.
+
+Go's `http.Server.Shutdown` does steps 1 to 3. Node's `server.close()` stops the listener and waits for connections; `server.closeIdleConnections()` and `server.closeAllConnections()` (available in recent Node versions) handle idle and leftover sockets.
+
+```mermaid
+%% Draining a keep-alive connection without dropping a request
+sequenceDiagram
+  autonumber
+  participant LB as Load balancer
+  participant S as Server pod
+  LB->>S: GET /a on reused connection
+  Note over S: SIGTERM arrives, draining starts
+  S-->>LB: 200 with Connection close
+  S->>S: close that socket after response
+  S->>S: close idle sockets immediately
+  LB->>LB: open new connection to another pod
+  Note over S: wait for last in-flight request
+  S->>S: exit before grace period ends
+```
+
+### HTTP/2 and gRPC: GOAWAY
+
+HTTP/2 multiplexes many streams over one long-lived connection, so "close the connection after this response" does not work. The protocol has a dedicated frame: **GOAWAY**. The server sends it with the ID of the last stream it will process; the client must open new streams on a **new connection** while existing streams finish. gRPC servers implement this as **graceful stop**:
+
+- Go: `grpcServer.GracefulStop()` sends GOAWAY, stops accepting new RPCs, and blocks until in-flight RPCs finish. Wrap it with a timeout and fall back to `Stop()`.
+- Long-lived server streams never "finish" by themselves. The server must cancel them (or send an application-level "reconnect" message) once the drain deadline is near.
+- gRPC servers can also set **MaxConnectionAge** and **MaxConnectionAgeGrace** keepalive options so connections are recycled periodically, which keeps client-side load balancing fresh even without deploys.
+
+### WebSockets and other long-lived connections
+
+A WebSocket can live for hours, much longer than any sensible grace period. You cannot wait for clients to leave; you must move them:
+
+1. Stop accepting new upgrades and fail readiness.
+2. Send each client an application-level "reconnect" message or a close frame with code **1001 (going away)** or **1012 (service restart)**.
+3. **Spread the closes** over the drain window with jitter, instead of closing 50,000 sockets in one millisecond.
+4. Clients reconnect with **exponential backoff and jitter**, resume from the last acknowledged message ID, and land on healthy pods.
+
+See [WebSockets](#/communication/websockets) for session resumption and connection state.
+
+### In-flight jobs and queue consumers
+
+Workers have no load balancer; their "traffic" is pulled from a queue. Draining means:
+
+- **Stop pulling** new messages immediately on SIGTERM.
+- **Finish** messages already in progress if they fit inside the grace period, then **ack**.
+- **Nack or release** messages that cannot finish, so the broker redelivers them to another worker right away rather than after a long visibility timeout. Kafka consumers should **commit offsets** for completed work and leave the group cleanly so rebalancing starts immediately.
+- **Checkpoint** long jobs (video transcodes, batch exports) so a restart resumes rather than starts over.
+- Assume **at-least-once delivery**: a SIGKILL or node crash can always cause a redelivery, so handlers must be idempotent (see [Idempotency](#/communication/idempotency) and [Message Queues](#/communication/message-queues)).
+
+### Load balancer deregistration delay
+
+Cloud load balancers have their own draining setting, separate from Kubernetes:
+
+- **AWS** target groups have a **deregistration delay** (connection draining), 300 seconds by default. During it, the target receives no new requests but existing connections may continue.
+- **Google Cloud** backend services have **connection draining timeout**.
+- **Envoy** and many proxies support draining listeners and honour health checks and GOAWAY.
+
+The pod's grace period and the load balancer's draining timeout must agree. If the load balancer keeps sending traffic for 15 seconds after the target is deregistered, but the pod exits after 5, requests fail. If the load balancer waits 300 seconds but the pod is gone after 30, the delay is merely slow for deploys. A common practice is to lower the deregistration delay to something close to the pod's grace period.
+
+### Putting the timeline together
+
+```mermaid
+%% Shutdown states for one instance
+stateDiagram-v2
+  [*] --> Serving
+  Serving --> PreStop: pod deleted
+  PreStop: preStop sleep, still serving
+  PreStop --> Draining: SIGTERM
+  Draining: listener closed, readiness failing
+  Draining --> Flushing: in-flight done
+  Draining --> Forced: drain deadline hit
+  Flushing: flush logs, metrics, close pools
+  Forced: cancel leftovers, nack jobs
+  Forced --> Flushing
+  Flushing --> Exited
+  Exited --> [*]
+  PreStop --> Killed: grace period exceeded
+  Draining --> Killed: grace period exceeded
+  Killed: SIGKILL, no cleanup
+  Killed --> [*]
+```
+
+<Walkthrough
+  title="A pod shuts down during a rolling update"
+  height={380}
+  nodes={[
+    { id: 'api', label: 'API server', sub: 'rollout controller', x: 12, y: 16, kind: 'external' },
+    { id: 'kubelet', label: 'Kubelet', sub: 'node-3', x: 45, y: 16, kind: 'worker' },
+    { id: 'ing', label: 'Ingress', sub: 'Envoy-based', x: 12, y: 76, kind: 'lb' },
+    { id: 'old', label: 'orders pod A', sub: 'v1, terminating', x: 50, y: 76, kind: 'service' },
+    { id: 'new', label: 'orders pod B', sub: 'v2, ready', x: 85, y: 76, kind: 'service' },
+    { id: 'q', label: 'Job queue', sub: 'in-flight messages', x: 85, y: 16, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'api', to: 'kubelet', label: 'delete pod A', detail: 'Pod B passed readiness, so the rolling update deletes pod A. Both the kubelet and the endpoint controller see this at roughly the same time.' },
+    { from: 'kubelet', to: 'old', label: 'preStop: sleep 10s', detail: 'Pod A keeps serving normally. SIGTERM has not been sent yet. This sleep covers the endpoint propagation race.' },
+    { from: 'api', to: 'ing', label: 'endpoints: remove pod A', tone: 'warn', detail: 'The ingress reprograms its upstream list a few seconds later. Any request it sends to pod A in this window still succeeds because pod A is alive.' },
+    { from: 'ing', to: 'new', label: 'new requests go to pod B', tone: 'ok', detail: 'After propagation, no new requests reach pod A.' },
+    { from: 'kubelet', to: 'old', label: 'SIGTERM', detail: 'The app fails readiness, closes its listener, and starts draining. Idle keep-alive connections are closed, busy ones get Connection: close.' },
+    { from: 'old', to: 'q', label: 'stop pulling, nack 2 jobs', detail: 'The worker loop inside pod A stops fetching. Two jobs that would not finish in time are released so another worker picks them up immediately.' },
+    { from: 'old', to: 'old', label: 'in-flight requests finish', tone: 'ok', detail: 'The last slow request completes 4 seconds later. Logs and metrics are flushed, database pools closed.' },
+    { from: 'old', to: 'kubelet', label: 'exit 0 at 15s of 45s', tone: 'ok', detail: 'The process exits well inside the grace period, so SIGKILL is never needed. Zero requests were dropped.' },
+  ]}
+/>
+
+## Code examples
+
+### Go: HTTP server with signal handling and a deadline
+
+```go
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+func main() {
+	var shuttingDown atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/livez", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK) // never checks dependencies
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if shuttingDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/orders", handleOrders)
+
+	srv := &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("listen: %v", err)
+		}
+	}()
+
+	<-ctx.Done() // SIGTERM arrives after the preStop sleep
+	shuttingDown.Store(true)
+	log.Println("draining")
+
+	// Leave headroom below terminationGracePeriodSeconds for flushing.
+	drainCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(drainCtx); err != nil {
+		log.Printf("forced close after deadline: %v", err)
+		_ = srv.Close()
+	}
+	flushTelemetry()
+	closeDBPool()
+	log.Println("exited cleanly")
+}
+```
+
+`Shutdown` closes listeners, closes idle connections and waits for active ones. It does **not** wait for hijacked connections such as WebSockets; track and close those yourself (`srv.RegisterOnShutdown` is a convenient hook).
+
+### Go: gRPC graceful stop with fallback
+
+```go
+func stopGRPC(s *grpc.Server, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.GracefulStop() // sends GOAWAY, waits for in-flight RPCs
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		s.Stop() // cancels remaining streams
+	}
+}
+```
+
+### Node.js: HTTP server plus a queue consumer
+
+```typescript
+import http from 'node:http';
+
+let shuttingDown = false;
+let inFlightJobs = 0;
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/readyz') {
+    res.statusCode = shuttingDown ? 503 : 200;
+    return res.end();
+  }
+  if (shuttingDown) res.setHeader('Connection', 'close');
+  handle(req, res);
+});
+server.keepAliveTimeout = 65_000; // longer than the upstream LB idle timeout
+server.listen(8080);
+
+const consumer = startConsumer(async (msg) => {
+  inFlightJobs++;
+  try {
+    await processIdempotently(msg);
+    await msg.ack();
+  } finally {
+    inFlightJobs--;
+  }
+});
+
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`received ${signal}, draining`);
+
+  const hardDeadline = setTimeout(() => {
+    console.error('drain deadline hit, forcing exit');
+    server.closeAllConnections();
+    process.exit(1);
+  }, 25_000);
+
+  await consumer.pause(); // stop fetching new messages
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve()); // stop listener, wait for open sockets
+    server.closeIdleConnections();
+  });
+  while (inFlightJobs > 0) await new Promise((r) => setTimeout(r, 100));
+  await consumer.close(); // commit offsets, leave group
+  await flushTelemetry();
+  clearTimeout(hardDeadline);
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
+```
+
+The `keepAliveTimeout` line addresses a classic bug: if the Node server closes idle connections **before** the load balancer does, the load balancer may send a request on a socket the server just closed and return a 502. Keep the server's idle timeout longer than the load balancer's.
+
+## Common container pitfalls
+
+- **Your app is not PID 1.** `CMD npm start` or a shell-form `CMD node server.js` runs a shell or npm as PID 1, which may not forward SIGTERM. Use exec form (`CMD ["node", "server.js"]`) or a tiny init such as `tini` or `dumb-init`.
+- **PID 1 has no default signal handlers.** In Linux, a process running as PID 1 ignores SIGTERM unless it installs a handler. Without one, the container waits the full grace period and is killed.
+- **Sidecars die first.** If a service mesh sidecar exits before your app, in-flight outbound calls fail. Kubernetes native sidecar containers (init containers with `restartPolicy: Always`) are terminated after the main containers; with older meshes, teams configure the proxy to wait for the app to drain.
+- **Grace period shorter than preStop plus drain.** The preStop time counts against the grace period. A 30 s grace with a 30 s sleep leaves zero time to drain.
+
+## Variants across platforms
+
+| Platform | Polite signal | Grace window | Draining mechanism |
+| --- | --- | --- | --- |
+| Kubernetes pod | SIGTERM after preStop | `terminationGracePeriodSeconds`, default 30 s | Endpoint removal, preStop, readiness |
+| VM behind cloud LB | Deregistration, then OS shutdown | LB deregistration delay, ASG lifecycle hook | Target draining, lifecycle hooks |
+| Spot or preemptible VM | Interruption notice | Roughly 2 minutes on AWS Spot, about 30 s on GCP preemptible | Watch metadata endpoint, drain node |
+| Serverless functions | Platform-managed | Function timeout | Platform drains; make handlers idempotent |
+| systemd service | SIGTERM, configurable | `TimeoutStopSec` | App-level drain |
+
+<KeyNumbers items={[
+  { value: '30 s', label: 'Default Kubernetes terminationGracePeriodSeconds' },
+  { value: '5-15 s', label: 'Typical preStop sleep to cover endpoint propagation' },
+  { value: '300 s', label: 'Default AWS target group deregistration delay' },
+  { value: '1001 / 1012', label: 'WebSocket close codes for going away and service restart' },
+  { value: '~2 min', label: 'AWS Spot interruption notice before reclaim' },
+]} />
+
+## Real-world examples
+
+<Callout type="example">
+- **Kubernetes documentation** explicitly describes pod termination as running preStop and SIGTERM while endpoints are being updated, and recommends preStop hooks for graceful termination. Many ingress controller and service mesh guides recommend a preStop sleep for exactly this race.
+- **Envoy and Istio** support draining listeners on shutdown, and Istio exposes settings to make the sidecar wait for the application during termination.
+- **gRPC** libraries implement GOAWAY-based graceful stop and connection age limits, which large gRPC users rely on to rotate connections without errors.
+- **AWS Auto Scaling lifecycle hooks** and **ELB deregistration delay** exist so VMs can finish work before termination. **Spot interruption notices** give a short warning that tools such as the AWS Node Termination Handler turn into node drains.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Deploys, scale-ins and node drains become invisible to users',
+    'Fewer duplicate or lost background jobs',
+    'Avoids reconnect storms for long-lived connections',
+    'Clean release of locks, leases and connection pools',
+    'Cheap to implement once as a shared library or framework default',
+  ]}
+  cons={[
+    'Slower rollouts: every pod waits preStop plus drain time',
+    'preStop sleep is a timing heuristic, not a guarantee',
+    'Long drains hold capacity and can block node maintenance',
+    'Hard to test; bugs only show up as small error spikes during deploys',
+    'Does nothing for crashes or SIGKILL, so idempotency is still required',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Always** for request-serving services behind any load balancer, and for queue consumers.
+- **Essential** for long-lived connection services (WebSockets, gRPC streams, SSE) and stateful workers with leases.
+- **Keep it simple** for short batch jobs that are idempotent and restartable: catch SIGTERM, stop picking up work, exit.
+- **Do not** rely on graceful shutdown for correctness. It reduces errors in the common case; idempotency and retries handle the rest.
+
+## Best practices
+
+- Put shutdown handling in a **shared service framework** so every team gets it by default.
+- **Order matters**: fail readiness, wait for routers, close listener, drain requests, stop consumers, close long-lived connections with jitter, flush telemetry, close pools, exit.
+- Use a **drain deadline** shorter than the grace period, then force-close.
+- Align **idle timeouts**: server keep-alive timeout greater than LB idle timeout.
+- Align **LB deregistration delay** with the pod grace period.
+- Make the grace period **long enough for your slowest legitimate request**, and give long jobs checkpoints.
+- Use **PodDisruptionBudgets** so node drains do not take down too many replicas at once.
+- **Test** it: run a load test while doing a rolling restart (`kubectl rollout restart`) and assert zero 5xx responses.
+
+## Common pitfalls
+
+- Exiting immediately on SIGTERM, causing 502 and 503 spikes on every deploy.
+- Liveness probes that check databases, causing fleet-wide restart loops.
+- Shell-form entrypoints that swallow signals, so every pod takes the full 30 s and is SIGKILLed.
+- Closing all WebSockets at once and triggering a thundering herd of reconnects.
+- Long visibility timeouts with no explicit nack, so abandoned messages sit invisible for minutes.
+- Forgetting that `terminationGracePeriodSeconds` includes the preStop hook time.
+
+## What's new
+
+<Callout type="trend">
+- **Native preStop sleep**: Kubernetes added a built-in `sleep` lifecycle action, removing the need for a `sleep` binary in minimal images.
+- **Native sidecar containers**: sidecars declared as init containers with `restartPolicy: Always` start before and stop after the main containers, which fixes a long-standing mesh shutdown ordering problem.
+- **Pod readiness gates and load balancer integration**: controllers such as the AWS Load Balancer Controller can make pod readiness depend on the cloud target being healthy, which tightens rollouts with IP-mode targets.
+- **Graceful node shutdown**: the kubelet can detect a node OS shutdown and terminate pods with their grace periods, instead of pods simply disappearing.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Graceful shutdown', tagline: 'Instance-side', points: ['Handles SIGTERM inside the process', 'Stops accepting, drains, flushes, exits', 'Bounded by grace period', 'Needed for every instance that stops'] },
+  { title: 'Connection draining', tagline: 'Load balancer side', points: ['Stops routing new requests to a target', 'Lets existing connections finish', 'Configured as deregistration delay or drain timeout', 'Must be aligned with the instance grace period'] },
+  { title: 'Zero-downtime deployment', tagline: 'Whole rollout', points: ['Built on readiness, draining and shutdown', 'Adds surge capacity and rollout pacing', 'Requires backward-compatible changes', 'See the dedicated topic for schema and API concerns'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Graceful shutdown is a **restaurant closing for the night**. First the host stops seating new guests and flips the sign (readiness fails, endpoints removed). But the sign takes a minute to be noticed, so the door stays unlocked briefly (preStop sleep). Diners already eating finish their meals (draining in-flight requests); people lingering over coffee are politely asked to settle up (closing idle keep-alive and WebSocket connections). Orders in the kitchen that cannot be cooked in time are handed to the sister restaurant down the road (nacking queue messages). Only then does the staff lock up. A **hard shutdown** is the fire alarm: everyone leaves mid-meal, and the system must cope anyway.
+</Callout>
+
+## Interview questions
+
+<QA q="Why do some Kubernetes services return errors during every rolling deploy even with readiness probes?">
+Because pod termination and endpoint removal happen **in parallel**. When the pod is deleted, the kubelet sends SIGTERM (after preStop) while the EndpointSlice change still has to propagate to kube-proxy, ingress controllers, mesh sidecars and cloud load balancers. If the app exits on SIGTERM immediately, routers that have not yet updated keep sending traffic to a dead pod, producing connection refused or 502 errors. Readiness probes do not help here because the terminating pod is already being removed; the problem is propagation delay. The fix is a **preStop sleep** of a few seconds so the pod keeps serving until routers have caught up, followed by a proper drain on SIGTERM, all within a grace period sized for preStop plus drain.
+</QA>
+
+<QA q="Explain the difference between liveness, readiness and startup probes and how each behaves during shutdown.">
+- **Readiness** decides whether the pod is in Service endpoints. Failing it removes traffic without restarting. On SIGTERM it is common to fail readiness so external health-checking load balancers stop routing.
+- **Liveness** decides whether the container should be restarted. It must stay passing while draining and should check only the process itself, never dependencies, or a database outage causes fleet-wide restart loops.
+- **Startup** protects slow-booting apps: liveness and readiness are not evaluated until startup succeeds.
+
+The common mistake is using one endpoint for all three, so a slow dependency triggers restarts instead of temporary traffic removal.
+</QA>
+
+<QA q="How would you drain a gRPC server with long-lived streams?">
+Call graceful stop, which sends an HTTP/2 **GOAWAY** frame: clients stop opening new streams on that connection and reconnect elsewhere, while in-flight unary RPCs complete. Long-lived server or bidirectional streams will not end on their own, so the server must signal them, either by cancelling them near the drain deadline or by sending an application message telling the client to reconnect and resume. Wrap graceful stop in a timeout and fall back to a hard stop before the grace period expires. Independently, set **MaxConnectionAge** with a grace value so connections are recycled regularly, which keeps client-side load balancing balanced and makes deploy-time draining routine rather than special.
+</QA>
+
+<QA q="You run a WebSocket service with 2 million connections. How do you deploy it without a reconnect storm?">
+- Roll out slowly with a small **maxUnavailable**, so only a few percent of connections are affected at a time.
+- On SIGTERM, fail readiness, stop accepting upgrades, and close existing sockets **gradually** over the drain window with jitter, using close code 1001 or 1012 or an application-level reconnect message.
+- Give a generous grace period for these pods, for example minutes rather than 30 seconds.
+- Clients reconnect with **exponential backoff and jitter** and **resume** from the last acknowledged message ID, so no messages are lost.
+- Keep enough surge capacity so remaining pods can absorb reconnects, and monitor connection rate and handshake CPU during the rollout.
+</QA>
+
+<QA q="How should a Kafka or SQS consumer handle SIGTERM?">
+Stop fetching new messages immediately. Let in-progress messages finish if they fit inside the drain deadline, then ack (SQS delete) or commit offsets (Kafka). For work that cannot finish, **release it explicitly**: in SQS set the visibility timeout to zero so another consumer picks it up now, in Kafka do not commit the offset and close the consumer so the group rebalances promptly. Long jobs should checkpoint progress. Because SIGKILL or a node crash can always interrupt processing, handlers must be **idempotent** under at-least-once delivery, for example by recording processed message IDs or using upserts.
+</QA>
+
+<QA q="What is load balancer deregistration delay and how does it interact with the pod grace period?">
+It is the time a load balancer keeps a deregistered target in a draining state: no new requests, but existing connections may continue. AWS target groups default to 300 seconds. If the pod exits before the load balancer has stopped sending it requests, clients see errors; if the delay is far longer than the pod lives, deploys are slow but safe. Align them: the pod should keep serving (preStop sleep) until the load balancer stops routing new requests, then drain within its grace period, and the deregistration delay should roughly match that grace period. Also ensure the server's keep-alive idle timeout is longer than the load balancer's idle timeout, to avoid 502s on reused sockets.
+</QA>
+
+<QA q="Why might a container take exactly 30 seconds to stop on every deploy?">
+Almost always because SIGTERM never reaches the application, so the kubelet waits the full default grace period and then sends SIGKILL. Typical causes: a shell-form entrypoint where `sh` is PID 1 and does not forward signals, `npm start` as PID 1, or an app running as PID 1 without a SIGTERM handler (PID 1 does not get default signal dispositions on Linux). Fix with exec-form `CMD`, an init process such as tini or dumb-init, or a handler in the app. The symptom is also a correctness risk: SIGKILL means no drain, no flush, and dropped connections.
+</QA>
+
+<QA q="How do you verify that shutdown is actually graceful?">
+Run a steady load test against the service and trigger a `kubectl rollout restart` or scale-down, then assert **zero** 5xx and zero connection resets at the client. Repeat while the load includes slow requests, keep-alive reuse, gRPC streams and WebSockets. Check pod termination durations (should be preStop plus a short drain, not the full grace period), look for SIGKILL events, and watch queue redelivery counts. Make this a regular automated test in CI or a staging environment, because regressions show up only as small error blips that are easy to miss in production dashboards.
+</QA>
+
+<QA q="Does graceful shutdown remove the need for retries and idempotency?">
+No. Graceful shutdown handles the **planned** case: deploys, scale-ins, drains. It cannot run on SIGKILL, OOM kills, kernel panics, hardware failures or network partitions. Clients still need timeouts and retries with backoff for idempotent operations, and servers need idempotency keys or deduplication for non-idempotent ones. Think of graceful shutdown as reducing the error rate of routine operations to near zero, while retries and idempotency make the system correct when the unplanned happens.
+</QA>
+
+<Callout type="key">
+Shutting down is part of every deploy, so it has to be designed. In Kubernetes, SIGTERM and endpoint removal race each other; cover the gap with a **preStop sleep**, then **drain** in a fixed order inside **terminationGracePeriodSeconds**: fail readiness, close listeners, finish in-flight requests, send **GOAWAY** to HTTP/2 and gRPC clients, move WebSockets with jittered closes, nack queue work, flush, exit. Line up load balancer draining and idle timeouts with the pod's lifecycle, keep liveness probes free of dependency checks, and still build for SIGKILL with **idempotency**.
+</Callout>

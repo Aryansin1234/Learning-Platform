@@ -1,0 +1,284 @@
+export const meta = {
+  title: 'Blob & Object Storage',
+  summary: 'Store files of any size as objects in a flat, practically unlimited namespace, and keep the metadata and access rules in your own system.',
+  level: 'Core',
+  tags: ['S3', 'blob', 'presigned URL', 'multipart upload', 'storage classes', 'lifecycle', 'erasure coding', 'CDN', 'GCS', 'Azure Blob'],
+  order: 10,
+};
+
+<Callout type="tldr">
+**Object storage** (Amazon S3, Google Cloud Storage, Azure Blob Storage, Cloudflare R2, MinIO) stores data as **objects**: bytes plus metadata, addressed by a key in a bucket, over HTTP. It is cheap, extremely durable and scales almost without limit, which makes it the default home for images, videos, backups, logs and data lakes. Keep the **bytes** in object storage, the **searchable metadata** in a database, and put a **CDN** in front for reads.
+</Callout>
+
+## Definition
+
+An **object** is an immutable blob of bytes (a photo, a video, a Parquet file) plus **metadata** (content type, size, custom headers, ETag) stored under a **key** inside a **bucket**. You read and write whole objects through an HTTP API: `PUT`, `GET`, `HEAD`, `DELETE`, `LIST`. There are no real directories: `photos/2026/cat.jpg` is just one key whose name contains slashes, and consoles show prefixes as folders.
+
+"Blob storage" is the same idea; Azure calls objects **blobs** and buckets **containers**.
+
+## Block vs file vs object storage
+
+<Compare items={[
+  { title: 'Block storage', tagline: 'A raw disk', points: ['Fixed-size blocks, the OS puts a filesystem on top', 'Lowest latency, attached to one server at a time (mostly)', 'Databases and VM boot disks', 'AWS EBS, Azure Managed Disks, GCP Persistent Disk'] },
+  { title: 'File storage', tagline: 'A shared filesystem', points: ['Directories, POSIX permissions, file locking', 'Many servers mount the same tree over NFS or SMB', 'Shared home folders, legacy apps, some ML training', 'AWS EFS, Azure Files, FSx, NetApp'] },
+  { title: 'Object storage', tagline: 'Keys over HTTP', points: ['Flat namespace, whole-object reads and writes', 'Virtually unlimited size, very cheap per GB, very durable', 'No in-place edits or renames; higher latency than disk', 'Amazon S3, GCS, Azure Blob, Cloudflare R2, MinIO'] },
+]} />
+
+```mermaid
+%% Who talks to what
+flowchart LR
+  VM["App server"] -->|"read/write blocks"| EBS[("Block volume")]
+  VM -->|"NFS mount"| NFS[("File share")]
+  VM -->|"HTTPS PUT / GET"| S3[("Object storage")]
+  BROWSER(["Browser"]) -->|"HTTPS GET via CDN"| S3
+```
+
+## S3 semantics worth knowing
+
+- **Bucket**: a globally named container in one region, with its own policies, versioning and lifecycle rules.
+- **Key**: any UTF-8 string up to 1,024 bytes. Choose keys like `users/42/avatars/9f1c.jpg`.
+- **Object size**: up to **5 TB**. A single `PUT` can upload up to 5 GB; beyond that you must use multipart upload (and it is recommended well before).
+- **Consistency**: since **December 2020**, S3 gives **strong read-after-write consistency** for all `PUT`, `DELETE` and `LIST` operations at no extra cost. A successful write is immediately visible to every reader, and listings include new objects at once.
+- **No partial updates**: changing one byte means writing the whole object again. There are no in-place appends in standard S3 and no atomic rename.
+- **Concurrent writes**: last writer wins, unless you use **conditional writes** (`If-None-Match: *` to create only if absent, `If-Match` with an ETag for compare-and-swap).
+- **Versioning** keeps every version of a key; **Object Lock** makes versions undeletable for a retention period (WORM, for compliance).
+- **Throughput**: S3 supports at least 3,500 writes and 5,500 reads per second **per prefix**, and scales by spreading load across prefixes.
+- **Durability**: S3 is designed for 99.999999999% (11 nines) durability by storing data across multiple availability zones.
+
+<KeyNumbers items={[
+  { value: '5 TB', label: 'max object size' },
+  { value: '5 MB to 5 GB', label: 'multipart part size (last part can be smaller)' },
+  { value: '10,000', label: 'max parts per multipart upload' },
+  { value: '11 nines', label: 'S3 designed durability' },
+]} />
+
+## Multipart upload
+
+Large files are split into parts that upload **in parallel**, can be **retried individually**, and are stitched together at the end.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant S as S3
+  C->>S: CreateMultipartUpload (key videos/7.mp4)
+  S-->>C: UploadId
+  par parts in parallel
+    C->>S: UploadPart 1 (100 MB)
+    C->>S: UploadPart 2 (100 MB)
+    C->>S: UploadPart 3 (40 MB)
+  end
+  S-->>C: ETag for each part
+  C->>S: CompleteMultipartUpload (list of part numbers and ETags)
+  S-->>C: 200 OK, object visible
+  Note over C,S: Failed parts are retried alone. Abort or a lifecycle rule cleans up unfinished uploads.
+```
+
+Unfinished multipart uploads keep their parts (and you pay for them) until aborted, so always add a lifecycle rule `AbortIncompleteMultipartUpload`.
+
+## Presigned URLs and direct uploads
+
+A **presigned URL** is a normal S3 URL with a signature, expiry and allowed operation in the query string, created with your server's credentials. Anyone holding it can perform exactly that operation until it expires, without AWS credentials of their own.
+
+Why it matters: **file bytes never pass through your API servers**. Your app only authorises the upload; S3 absorbs the bandwidth.
+
+<Walkthrough
+  title="Direct browser upload with a presigned URL"
+  height={380}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'profile page', x: 9, y: 50, kind: 'client' },
+    { id: 'api', label: 'Media API', sub: 'AWS SDK', x: 36, y: 18, kind: 'service' },
+    { id: 'db', label: 'PostgreSQL', sub: 'media table', x: 36, y: 84, kind: 'db' },
+    { id: 's3', label: 'S3 bucket', sub: 'acme-media', x: 62, y: 50, kind: 'db' },
+    { id: 'queue', label: 'SQS queue', sub: 'media-events', x: 89, y: 18, kind: 'queue' },
+    { id: 'worker', label: 'Thumbnail worker', sub: 'container', x: 89, y: 84, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'browser', to: 'api', label: 'POST /uploads (cat.jpg, image/jpeg)', detail: 'The signed-in user asks to upload a photo. The API checks auth, file type and size limits first.' },
+    { from: 'api', to: 'db', label: "INSERT media ... status='pending'", detail: 'The API reserves a record with a server-chosen key, uploads/u42/7c9e.jpg, so the client cannot pick or overwrite arbitrary paths.' },
+    { from: 'api', to: 'browser', label: '200 presigned PUT URL (15 min)', detail: 'The API signs a PUT for exactly that key and content type, valid for 15 minutes. Signing is a local computation; S3 is not called.' },
+    { from: 'browser', to: 's3', label: 'PUT /uploads/u42/7c9e.jpg?X-Amz-...', detail: 'The browser uploads the bytes straight to S3. The bucket CORS policy must allow PUT from the site origin. Large files would use presigned multipart parts instead.' },
+    { from: 's3', to: 'browser', label: '200 OK ETag', tone: 'ok', detail: 'S3 verifies the signature and expiry and stores the object. Thanks to strong consistency it is readable immediately.' },
+    { from: 's3', to: 'queue', label: 's3:ObjectCreated:Put event', detail: 'An event notification on the uploads/ prefix sends the bucket and key to SQS. Delivery is at least once, so the worker must be idempotent.' },
+    { from: 'queue', to: 'worker', label: 'ReceiveMessage', detail: 'A worker picks up the event. If it crashes, the message becomes visible again after the visibility timeout.' },
+    { from: 'worker', to: 's3', label: 'GET original, PUT thumbs/7c9e_256.jpg', detail: 'The worker downloads the original, resizes it and writes the thumbnail under a different prefix so it does not trigger itself again.' },
+    { from: 'worker', to: 'db', label: "UPDATE media SET status='ready' ...", tone: 'ok', detail: 'Size, dimensions and thumbnail key are saved. The app now lists the photo from the database, never by listing the bucket, and serves it through the CDN.' },
+  ]}
+/>
+
+Security notes: keep the bucket **private** (Block Public Access on), keep expiry short, sign the exact key and content type, and use a **presigned POST** with a `content-length-range` condition if you must enforce a maximum size.
+
+## Storage classes and lifecycle
+
+| Class (S3) | Use it for | Trade-off |
+| --- | --- | --- |
+| Standard | Hot data, served often | Highest storage price, no retrieval fee |
+| Intelligent-Tiering | Unknown or changing access patterns | Small monitoring fee per object, moves data between tiers automatically |
+| Standard-IA / One Zone-IA | Read less than about once a month | Retrieval fee, 30-day minimum; One Zone keeps data in one AZ only |
+| Glacier Instant Retrieval | Archives that still need millisecond reads | Higher retrieval cost, 90-day minimum |
+| Glacier Flexible Retrieval / Deep Archive | Backups and compliance archives | Retrieval takes minutes to hours (Deep Archive within 12 to 48 hours), very cheap storage |
+| Express One Zone | Very low latency, high request rates (ML, analytics scratch) | Single AZ, higher storage price |
+
+**Lifecycle rules** automate moves and deletes, for example:
+
+```json
+{
+  "Rules": [{
+    "ID": "logs-tiering",
+    "Filter": { "Prefix": "logs/" },
+    "Status": "Enabled",
+    "Transitions": [
+      { "Days": 30, "StorageClass": "STANDARD_IA" },
+      { "Days": 180, "StorageClass": "DEEP_ARCHIVE" }
+    ],
+    "Expiration": { "Days": 730 },
+    "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+  }]
+}
+```
+
+GCS (Standard, Nearline, Coldline, Archive) and Azure Blob (Hot, Cool, Cold, Archive) have equivalent tiers.
+
+## Durability: replication vs erasure coding
+
+Object stores never keep just one copy. Two ways to survive disk, server and zone failures:
+
+```mermaid
+%% 3x replication vs a 6+3 erasure code for the same object
+flowchart TB
+  subgraph R ["3x replication: 200% overhead"]
+    O1["object"] --> C1[("copy 1")]
+    O1 --> C2[("copy 2")]
+    O1 --> C3[("copy 3")]
+  end
+  subgraph E ["Erasure coding 6+3: 50% overhead"]
+    O2["object"] --> D["split into 6 data chunks"]
+    D --> PAR["compute 3 parity chunks"]
+    PAR --> SP[("9 chunks on 9 disks or racks")]
+  end
+```
+
+| | Replication (3 copies) | Erasure coding (e.g. 6 data + 3 parity) |
+| --- | --- | --- |
+| Storage overhead | 3x | 1.5x |
+| Failures tolerated | Any 2 copies lost | Any 3 of 9 chunks lost |
+| Read cost | Read one copy | Read several chunks (reconstruct on failure) |
+| Repair cost | Copy one replica | Read many chunks, recompute (CPU and network) |
+| Used for | Hot, small data; HDFS default | Most large-scale object storage (S3, Azure LRC, Ceph EC pools, MinIO) |
+
+Erasure coding is why object storage can be both very durable and cheap. Small objects are often replicated instead, because splitting them is not worth it.
+
+## Architecture: metadata DB plus CDN
+
+```mermaid
+%% Bytes in S3, facts in a database, reads through a CDN
+flowchart LR
+  U(["User"]) -->|"GET image"| CDN["CDN (CloudFront)"]
+  CDN -->|"cache miss, signed by OAC"| S3[("S3 private bucket")]
+  U -->|"GET /api/albums/5"| API["App API"]
+  API --> DB[("Metadata DB: owner, key, size, status, tags")]
+  API -->|"CDN URLs in response"| U
+```
+
+- **Metadata database**: object stores cannot search by owner, tag or date efficiently, and `LIST` is slow and paginated. Store `owner_id`, `key`, `content_type`, `size`, `status`, `created_at` in a database and query that.
+- **CDN in front**: cache public or signed-URL content at the edge. On AWS, CloudFront with **Origin Access Control (OAC)** reads from a private bucket, so users can never bypass the CDN.
+- **Immutable keys**: write a new key for each version (`7c9e_v2.jpg`) instead of overwriting, so CDN caches never serve stale content and you can set long cache lifetimes.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Practically unlimited capacity, pay only for what you store',
+    'Very high durability through multi-AZ erasure coding',
+    'Cheap tiers for cold data, automated by lifecycle rules',
+    'HTTP API works from anywhere, presigned URLs offload uploads and downloads',
+  ]}
+  cons={[
+    'Higher latency than local disk (tens of milliseconds for first byte is normal)',
+    'No in-place edits, appends (outside special classes) or atomic renames',
+    'LIST is slow and paginated; you need your own metadata index',
+    'Egress and per-request charges can dominate cost at scale',
+  ]}
+/>
+
+## Best practices
+
+- Keep buckets **private**; grant access through presigned URLs or a CDN with OAC.
+- Use **presigned uploads** so large files skip your API servers; use **multipart** for anything over about 100 MB.
+- Generate keys on the **server** and spread hot traffic across prefixes.
+- Store searchable metadata in a **database**; never treat `LIST` as a query engine.
+- Enable **versioning** for important data, and **Object Lock** for compliance or ransomware protection.
+- Add **lifecycle rules** for tiering, expiry and aborting incomplete multipart uploads.
+- Make event consumers **idempotent**; S3 notifications are at-least-once and can arrive out of order.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix** stores its media masters and encoded video files in S3 and serves viewers through its own CDN, Open Connect.
+- **Dropbox** built its own exabyte-scale object store, **Magic Pocket**, using erasure coding, after moving most data off S3.
+- **Data lakes and lakehouses** (Snowflake, Databricks, Athena) keep table data as Parquet files in S3, GCS or Azure Blob.
+- **Backups**: database snapshots and WAL archives (pgBackRest, WAL-G) commonly go to object storage.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Conditional writes in S3** (2024): `If-None-Match` support arrived in August 2024 and `If-Match` in November 2024, enabling safe create-if-absent and compare-and-swap without an external lock.
+- **S3 Tables and S3 Metadata** (re:Invent 2024): managed Apache Iceberg tables inside S3, and automatically maintained, queryable metadata tables for objects.
+- **S3 Express One Zone** (launched late 2023) gained support for appending data to existing objects in 2024.
+- **S3 Vectors** (preview in 2025): vector storage and similarity search built into S3 for low-cost embedding storage.
+- **Zero-egress providers** such as Cloudflare R2 and object stores built for AI training data have pushed egress pricing into architecture decisions. MinIO trimmed features from its open-source edition in 2025, pushing some self-hosters toward alternatives such as Ceph.
+</Callout>
+
+## Comparison with related concepts
+
+| | Object storage | CDN | Database |
+| --- | --- | --- | --- |
+| Role | Durable source of truth for bytes | Edge cache for fast reads | Source of truth for structured facts |
+| Access | `GET`/`PUT` whole objects by key | `GET` by URL | Queries, indexes, transactions |
+| Latency | Tens of milliseconds | A few milliseconds near users | Milliseconds |
+| Store here | Images, video, backups, Parquet | Cached copies of public objects | Who owns which object, status, tags |
+
+## Analogy
+
+<Callout type="analogy">
+Object storage is a **giant valet warehouse**. You hand over a box and get a claim ticket (the key); you cannot open a box on the shelf and swap one item, you hand in a whole new box. The warehouse never loses anything, but it is not quick at answering "which boxes belong to Asha?", so you keep your own **ledger** (the metadata database). A **presigned URL** is a one-time pass that lets a courier drop off one specific box without being a member, and the **CDN** is a set of small local lockers holding copies of the most popular boxes.
+</Callout>
+
+## Interview questions
+
+<QA q="How would you design image upload for a social app?">
+1. Client asks the API for an upload. The API authenticates, validates type and size, creates a `pending` metadata row and returns a **presigned PUT** (or presigned multipart URLs for big files) for a server-chosen key.
+2. Client uploads directly to object storage.
+3. An **object-created event** goes to a queue; idempotent workers create thumbnails and other sizes, scan content, and mark the row `ready`.
+4. Reads go through a **CDN** in front of a private bucket, using immutable keys so caches can live for a long time.
+5. Lifecycle rules tier old originals to cheaper classes and clean up abandoned uploads.
+</QA>
+
+<QA q="What are presigned URLs and what are their security risks?">
+A presigned URL embeds a signature, expiry and permitted operation, generated with server credentials, so the holder can perform that one operation without credentials. Risks: anyone with the URL can use it until expiry (leaks via logs or referrers), a long expiry widens the window, and an unconstrained PUT lets users upload huge or wrong-type files. Mitigate with short expiries, server-chosen keys, signed content type, presigned POST with size conditions, and a private bucket.
+</QA>
+
+<QA q="Block, file and object storage: when do you use each?">
+**Block**: a raw disk for one machine, lowest latency, used for databases and VM disks. **File**: a shared POSIX filesystem mounted by many machines, for legacy apps and shared directories. **Object**: whole files over HTTP in a flat namespace, cheapest and most scalable, for media, backups, logs and data lakes. A typical system uses block for its database, object for user files, and file storage only when software needs a shared filesystem.
+</QA>
+
+<QA q="Why use erasure coding instead of replication?">
+Erasure coding splits an object into k data chunks and m parity chunks; any k of the k plus m chunks rebuild it. A 6+3 scheme survives 3 lost chunks at 1.5x storage, versus 3x for triple replication that survives 2 lost copies. The costs are CPU for encoding, reads that touch several nodes, and expensive repair traffic. It suits large, cold or warm objects; replication suits small, hot data.
+</QA>
+
+<QA q="Is S3 strongly consistent?">
+Yes. Since December 2020 S3 provides strong read-after-write consistency for `PUT`s of new and overwritten objects, `DELETE`s, and `LIST` results, automatically and at no cost. Two caveats: concurrent writers to the same key still follow last-writer-wins unless you use conditional writes, and caches in front of S3 (a CDN, your own cache) can still serve old content.
+</QA>
+
+<QA q="Why should you not rely on LIST to find a user's files?">
+`LIST` returns keys in lexicographic order, 1,000 at a time, filtered only by prefix. It cannot filter by owner, tag, date or status, it is slow over millions of objects, and every call costs money. Keep a metadata table in a database indexed by what you query (owner, album, created date) and treat the bucket as a key-to-bytes store.
+</QA>
+
+<QA q="How do you upload a 50 GB file reliably?">
+Use **multipart upload**: create the upload, split the file into parts (for example 100 MB each, at most 10,000 parts), upload parts in parallel and retry failed parts individually, then complete with the list of part ETags. For browsers, have the server presign each part. Add an `AbortIncompleteMultipartUpload` lifecycle rule and optionally S3 Transfer Acceleration for long-distance uploads.
+</QA>
+
+<Callout type="key">
+Object storage = **cheap, durable, flat key-to-bytes storage over HTTP**. Keep bytes in the bucket, facts in a database, and reads behind a CDN. In interviews, mention presigned direct uploads, multipart for large files, event-driven processing, lifecycle tiers, and S3's strong read-after-write consistency.
+</Callout>

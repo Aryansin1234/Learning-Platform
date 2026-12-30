@@ -1,0 +1,440 @@
+export const meta = {
+  title: 'HLD: Design an Ad Click Aggregator',
+  summary: 'A full system design walkthrough for aggregating ad clicks at scale: click ingestion and redirects, deduplication and fraud filtering, exactly-once stream aggregation, tumbling windows, late events and watermarks, an OLAP store for queries, and reconciliation with a batch pipeline.',
+  level: 'Advanced',
+  tags: ['HLD', 'ad click aggregation', 'stream processing', 'Flink', 'Kafka', 'exactly-once', 'watermarks', 'tumbling window', 'OLAP', 'ClickHouse', 'Druid', 'reconciliation', 'lambda'],
+  order: 24,
+};
+
+<Callout type="tldr">
+An ad click aggregator turns a firehose of raw clicks into accurate counts per ad, campaign and advertiser per minute, because **advertisers are billed on them**. Clicks are logged durably to **Kafka** at the redirect, **deduplicated** by click ID and **filtered for fraud**, then counted by a **stream processor** (for example Flink) in **one-minute tumbling windows** keyed by ad. **Event time with watermarks** decides when a window is complete, and **allowed lateness** plus updates handle stragglers. **Checkpoints and transactional or idempotent sinks** give exactly-once results in an **OLAP store** (ClickHouse, Druid, Pinot) that serves dashboards. A **daily batch job** over the raw log recomputes everything and **reconciles** with the stream, and the batch number is what billing trusts.
+</Callout>
+
+## Definition
+
+When a user clicks an ad, the ad platform records the click, redirects the user to the advertiser's site, and later reports and bills the advertiser. An **ad click aggregator** is the pipeline that ingests those click events and produces queryable aggregates such as "clicks per ad per minute", "clicks per campaign per country per hour" and "spend so far today", used by advertiser dashboards, budget pacing (stop serving when a budget is spent) and billing. It is a commonly reported big-tech interview question because it combines high throughput, streaming semantics and money-grade correctness.
+
+## Step 1: Requirements
+
+### Functional
+
+- **Record clicks** at the click redirect endpoint and send the user on to the advertiser's landing page.
+- **Aggregate** clicks per `ad_id` per minute, with rollups to campaign, advertiser, country and device, and hourly and daily granularity.
+- **Query** aggregates for a time range and filters, for advertiser dashboards (last minutes to last year).
+- **Feed budget pacing** with near-real-time spend per campaign.
+- **Filter** invalid traffic: duplicates, bots, click fraud.
+- **Produce billing data** that is exact and auditable.
+
+### Non-functional
+
+- **Scale**: 10B clicks per day, peaks of about 1M clicks per second.
+- **Latency**: redirect p99 under 50 ms; aggregates visible within about 1 minute for dashboards and pacing.
+- **Correctness**: no lost clicks, no double counts. Billing numbers must be exact and reproducible.
+- **Durability**: raw clicks kept for months for audit and recomputation.
+- **Availability**: the redirect must never fail because the analytics pipeline is slow.
+
+### Out of scope
+
+- Ad serving, auctions and targeting.
+- Impression tracking (similar pipeline, larger volume).
+- Conversion attribution (post-click purchases) beyond a mention.
+- Advertiser invoicing and payment collection. See [Payment system](#/hld-case-studies/payment-system).
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 10B clicks per day, 2M active ads, raw click event about 500 bytes (IDs, user and device info, IP, user agent, timestamps), aggregate row about 100 bytes.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Average click rate | 10B / 86,400 s | about 115K per second |
+| Peak | 5x to 10x | about 1M per second |
+| Raw ingest bandwidth | 1M x 500 B | about 500 MB per second at peak |
+| Raw storage per day | 10B x 500 B | about 5 TB, about 150 TB per month before compression |
+| Minute aggregates | 2M ads x 1,440 minutes, only active pairs | at most about 3B rows per day, realistically far fewer |
+| Dedup state | click IDs for a 24 h window, 10B x about 16 B | about 160 GB, partitioned across tasks |
+
+<KeyNumbers items={[
+  { value: '~1M/s', label: 'peak clicks' },
+  { value: '~5 TB/day', label: 'raw click log' },
+  { value: '1 min', label: 'tumbling window granularity' },
+  { value: 'under 50 ms', label: 'redirect p99' },
+  { value: 'T+1', label: 'billing-grade reconciliation' },
+]} />
+
+## Step 3: API design
+
+```http
+# Click redirect (user browser -> click service)
+GET /c?ad=ad_123&imp=imp_9f2&sig=8c1e...&dest=https%3A%2F%2Fshop.example%2Fsale
+302 Found
+Location: https://shop.example/sale?click_id=clk_7a91
+
+# Aggregation query (advertiser dashboard -> query service)
+GET /v1/aggregates?advertiser=adv_5&groupBy=campaign,country&granularity=hour
+    &from=2026-12-30T00:00Z&to=2026-12-31T00:00Z&filter=valid
+
+200 OK
+{ "rows": [ { "campaign": "cmp_1", "country": "IN", "hour": "2026-12-30T10:00Z",
+              "clicks": 18233, "invalidClicks": 412, "spendMicros": 9116500000 } ],
+  "dataFreshness": "2026-12-31T10:14:00Z", "final": false }
+
+# Budget pacing (internal) -> streamed, not polled
+topic: spend.by_campaign   key: campaign_id   value: { campaign_id, minute, spendMicros }
+```
+
+- The click URL carries a **signed impression ID**, so a click can be tied to a real ad impression and forged clicks are rejected.
+- The click service generates a unique **click ID** and logs the event before redirecting.
+- Money is in **integer micros** of the currency, never floats.
+- Query responses state **freshness** and whether the numbers are **final** (reconciled) or provisional.
+
+## Step 4: Data model
+
+| Store | Shape | Notes |
+| --- | --- | --- |
+| Kafka `clicks.raw` | `click_id`, `impression_id`, `ad_id`, `user_id`, `ip`, `ua`, `event_ts`, `ingest_ts` | Partitioned by `ad_id` or `click_id`, retained 7 days |
+| Data lake `clicks/date=/hour=` | Parquet copy of raw clicks | Retained for months or years, source for batch |
+| Stream state | dedup set of `click_id`, open window counts per ad | Checkpointed |
+| OLAP `ad_clicks_minute` | `minute`, `ad_id`, `campaign_id`, `advertiser_id`, `country`, `device`, `clicks`, `invalid_clicks`, `spend_micros` | Columnar, partitioned by day, sorted by advertiser and time |
+| OLAP rollups | hourly and daily tables | Precomputed for long ranges |
+| Recon table | `(date, ad_id)`, `stream_count`, `batch_count`, `diff`, `status` | Drives corrections |
+
+```sql
+-- ClickHouse style minute table; ReplacingMergeTree keeps the latest version per key,
+-- so re-emitted window results replace earlier ones instead of adding to them
+CREATE TABLE ad_clicks_minute (
+  minute         DateTime,
+  advertiser_id  UInt64,
+  campaign_id    UInt64,
+  ad_id          UInt64,
+  country        LowCardinality(String),
+  device         LowCardinality(String),
+  clicks         UInt64,
+  invalid_clicks UInt64,
+  spend_micros   UInt64,
+  version        UInt64
+) ENGINE = ReplacingMergeTree(version)
+PARTITION BY toYYYYMMDD(minute)
+ORDER BY (advertiser_id, campaign_id, ad_id, country, device, minute);
+```
+
+## Step 5: High-level architecture
+
+```mermaid
+flowchart LR
+  subgraph Edge
+    U(["User browser"])
+    CS["Click service · redirect"]
+  end
+  subgraph Ingest
+    K1[["Kafka · clicks.raw"]]
+  end
+  subgraph Stream["Stream path"]
+    DD["Dedup and validate"]
+    FR["Fraud scoring"]
+    AGG["Windowed aggregation · 1 min"]
+    K2[["Kafka · aggregates"]]
+  end
+  subgraph Serve
+    OLAP[("OLAP store · ClickHouse or Druid")]
+    QS["Query service"]
+    PACE["Budget pacing"]
+  end
+  subgraph Batch["Batch path"]
+    LAKE[("Data lake · raw Parquet")]
+    BJ["Daily batch job · Spark"]
+    REC["Reconciliation"]
+    BILL[("Billing ledger")]
+  end
+  U --> CS
+  CS -- "302" --> U
+  CS --> K1
+  K1 --> DD
+  DD --> FR
+  FR --> AGG
+  AGG --> K2
+  K2 --> OLAP
+  K2 --> PACE
+  OLAP --> QS
+  K1 --> LAKE
+  LAKE --> BJ
+  BJ --> REC
+  OLAP --> REC
+  REC --> OLAP
+  REC --> BILL
+```
+
+- **Click service**: verifies the signature, assigns `click_id`, produces to Kafka with `acks=all`, and returns the 302. If Kafka is slow, it writes to a local disk buffer and still redirects.
+- **Dedup and validate**: drops exact duplicates by `click_id` and replays of the same impression.
+- **Fraud scoring**: rules and models mark clicks invalid; invalid clicks are counted separately, not dropped silently, for transparency.
+- **Windowed aggregation**: counts by key per one-minute event-time window.
+- **OLAP store**: serves arbitrary slices and rollups for dashboards. See [Data warehouses and lakehouses](#/data-storage/data-warehouses-lakehouses).
+- **Batch path**: recomputes from the immutable raw log and reconciles.
+
+## Step 6: Deep dive: click ingestion
+
+- **Log first, redirect second**, but never block the redirect on the pipeline. The producer uses an async send with a small local buffer. A typical design spools to local disk if the broker is unreachable and ships later.
+- **Click ID**: generated at the edge (for example a time-ordered unique ID, see [Unique ID generator](#/hld-case-studies/unique-id-generator)). It is the idempotency key for the whole pipeline.
+- **Producer settings**: idempotent producer, `acks=all`, replication factor 3, so a broker failure does not lose acknowledged clicks. See [Kafka deep dive](#/communication/kafka-deep-dive).
+- **Partitioning**: by `ad_id` makes aggregation local but creates hot partitions for big campaigns; by `click_id` spreads load evenly and the stream job re-keys. A common choice is to partition raw clicks evenly and key by `ad_id` only after local pre-aggregation.
+- **Two timestamps**: `event_ts` from the click service clock (what we aggregate on) and `ingest_ts` (for monitoring lag).
+
+## Step 7: Deep dive: dedup and fraud filtering
+
+Sources of duplicates: browser double clicks, retries by the client or the producer, replays after failures, and deliberate fraud.
+
+- **Exact dedup**: keyed state per `click_id` in the stream job with a TTL (for example 24 hours). Flink keyed state in RocksDB handles billions of keys spread across tasks. A [Bloom filter](#/data-storage/bloom-filters) in front can cheaply answer "definitely new" for most clicks, with the exact state checked only for possible duplicates.
+- **Impression-level dedup**: one billable click per impression; a second click on the same impression within a window is recorded but not billed.
+- **Fraud rules**: click rate per IP or device far above normal, known data-center IP ranges, impossible click timing after the impression, missing or forged signatures, mismatched user agents.
+- **Models**: scored asynchronously; some fraud is only visible later (patterns across hours), so the **batch path can invalidate clicks retroactively** and issue credits.
+- **Keep everything**: invalid clicks are kept with a reason code. Advertisers and auditors ask why clicks were not billed.
+
+## Step 8: Deep dive: windows, watermarks and late events
+
+Clicks must be counted in the minute they **happened** (event time), not the minute they arrived (processing time), because a mobile client offline for 3 minutes or a lagging Kafka partition would otherwise shift spend between minutes and distort pacing.
+
+- **Tumbling window**: fixed, non-overlapping one-minute windows `[10:14:00, 10:15:00)`. Every click belongs to exactly one window.
+- **Watermark**: the stream processor's estimate that "no more events older than T will arrive". A common strategy is the maximum event time seen minus a bounded out-of-orderness, for example 30 seconds. When the watermark passes 10:15:00, the 10:14 window **fires** and emits its counts.
+- **Allowed lateness**: events after the watermark but within, say, 10 minutes update the window and **re-emit** a corrected result with a higher version. The OLAP table replaces by version.
+- **Very late events** (beyond allowed lateness) go to a **side output** and are picked up by the batch job.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Open
+  Open --> Open: click with event time in window
+  Open --> Fired: watermark passes window end
+  Fired --> Updated: late click within allowed lateness
+  Updated --> Fired: corrected result re-emitted
+  Fired --> Closed: watermark passes end plus lateness
+  Closed --> SideOutput: later clicks routed to batch
+  Closed --> [*]
+```
+
+```java
+// Flink DataStream sketch
+clicks
+  .assignTimestampsAndWatermarks(
+      WatermarkStrategy.<Click>forBoundedOutOfOrderness(Duration.ofSeconds(30))
+          .withTimestampAssigner((c, ts) -> c.eventTs)
+          .withIdleness(Duration.ofMinutes(1)))
+  .keyBy(c -> c.clickId)
+  .process(new DedupFunction(Duration.ofHours(24)))     // keyed state with TTL
+  .keyBy(c -> c.adId)
+  .window(TumblingEventTimeWindows.of(Time.minutes(1)))
+  .allowedLateness(Time.minutes(10))
+  .sideOutputLateData(lateTag)
+  .aggregate(new CountAndSpend(), new EmitWithWindowVersion())
+  .sinkTo(kafkaTransactionalSink);
+```
+
+The `withIdleness` setting stops one idle partition from holding the watermark back forever.
+
+## Step 9: Deep dive: exactly-once aggregation
+
+Exactly-once **delivery** is impossible across networks; what we need is **exactly-once effect on the results**. The pieces:
+
+1. **Replayable source**: Kafka offsets are part of the processor's state.
+2. **Consistent checkpoints**: Flink periodically snapshots all operator state (dedup sets, open windows) together with source offsets, using barriers that flow through the job. On failure, every operator rolls back to the same checkpoint and the source rewinds to the matching offsets.
+3. **Transactional or idempotent sink**:
+   - **Transactional**: the Kafka sink writes inside a Kafka transaction that commits only when the checkpoint completes (two-phase commit). Downstream readers use `read_committed`.
+   - **Idempotent**: write results as upserts keyed by `(window, ad_id, dimensions)` with a version. Replays rewrite the same row. This also handles late-event corrections naturally.
+4. **Dedup by click ID** removes duplicates introduced before Kafka (client retries, producer retries).
+
+```mermaid
+sequenceDiagram
+  participant K as Kafka clicks.raw
+  participant J as Flink job
+  participant S as State backend
+  participant O as Kafka aggregates
+  participant DB as OLAP store
+  K->>J: clicks up to offset 5000
+  J->>J: dedup and count into window 10:14
+  J->>S: checkpoint 42 with offsets and state
+  J->>O: pre-commit txn for checkpoint 42
+  S-->>J: checkpoint 42 complete
+  J->>O: commit txn 42
+  O->>DB: upsert ad_123 10:14 clicks 1830 v1
+  Note over J,S: crash, restore from checkpoint 42
+  K->>J: replay from offset 5000
+  J->>O: same results, new txn 43
+  O->>DB: upsert by key, no double count
+```
+
+## Step 10: Walkthrough: a late click after a network hiccup
+
+<Walkthrough
+  title="Click counted once, in the right minute"
+  height={400}
+  nodes={[
+    { id: 'u', label: 'User phone', sub: 'flaky network', x: 8, y: 50, kind: 'client' },
+    { id: 'cs', label: 'Click service', sub: 'redirect', x: 27, y: 20, kind: 'service' },
+    { id: 'k', label: 'Kafka', sub: 'clicks.raw', x: 27, y: 80, kind: 'queue' },
+    { id: 'dd', label: 'Dedup', sub: 'click_id state', x: 50, y: 50, kind: 'worker' },
+    { id: 'win', label: 'Window agg', sub: '1 min event time', x: 72, y: 20, kind: 'worker' },
+    { id: 'olap', label: 'OLAP', sub: 'ReplacingMergeTree', x: 92, y: 50, kind: 'db' },
+    { id: 'batch', label: 'Batch job', sub: 'daily recompute', x: 72, y: 82, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'u', to: 'cs', label: 'GET /c ad_123 at 10:14:50', detail: 'The user taps an ad. The click service verifies the signed impression, assigns clk_7a91 with event time 10:14:50 and redirects.' },
+    { from: 'cs', to: 'k', label: 'produce clk_7a91', tone: 'warn', detail: 'The broker acknowledgement is slow, so the idempotent producer retries. The broker may receive the record twice, or a local spool ships it 40 seconds later.' },
+    { from: 'k', to: 'dd', label: 'two copies of clk_7a91', detail: 'Both copies reach the dedup operator, partitioned by click_id so they land on the same task.' },
+    { from: 'dd', to: 'dd', label: 'first seen, second dropped', tone: 'ok', detail: 'Keyed state remembers clk_7a91 for 24 hours. The second copy is counted as a duplicate metric and discarded.' },
+    { from: 'dd', to: 'win', label: 'clk_7a91 event 10:14:50', tone: 'warn', detail: 'It arrives after the watermark passed 10:15:00, so the 10:14 window already fired with 1,829 clicks. It is within the 10 minute allowed lateness.' },
+    { from: 'win', to: 'olap', label: 'upsert 10:14 = 1,830 v2', tone: 'ok', detail: 'The window re-fires with a higher version. The OLAP table keeps the latest version per key, so the minute now shows 1,830, not 3,659.' },
+    { from: 'batch', to: 'batch', label: 'recount day from lake', detail: 'Overnight, the batch job recounts all deduplicated, valid clicks from the raw log, including any beyond allowed lateness.' },
+    { from: 'batch', to: 'olap', label: 'reconcile, mark final', tone: 'ok', detail: 'Stream and batch agree for ad_123, so the day is marked final and billing reads the batch figure.' },
+  ]}
+/>
+
+## Step 11: Deep dive: the OLAP store and queries
+
+Dashboards ask ad-hoc questions: "clicks by country for campaign X in the last 7 days, by hour". Requirements: sub-second group-by over billions of rows, high ingest rate, time-partitioned data.
+
+- **Columnar OLAP engines** such as ClickHouse, Apache Druid and Apache Pinot fit: column compression, vectorized scans, partition pruning by time, and real-time ingestion from Kafka.
+- **Pre-aggregate** in the stream to minute grain; the store rolls up to hour and day with materialized views. Never store raw clicks in the hot query tier.
+- **Sort key** starts with `advertiser_id`, because every dashboard query filters by advertiser; this also isolates tenants.
+- **Retention tiers**: minute data for 30 to 90 days, hourly for 2 years, daily forever; older data in the lake.
+- **Query service** enforces tenant filters, caches common dashboard queries for 30 to 60 seconds, and labels provisional versus final data.
+
+| Store type | Fit | Why |
+| --- | --- | --- |
+| Row-store SQL | poor at this scale | Large scans and aggregates are slow |
+| Wide-column (Cassandra) | counters by key only | No ad-hoc group-by, counter columns are not idempotent |
+| Time-series DB | partial | Good for per-series metrics, weak for many dimensions |
+| Columnar OLAP | good | Fast group-by on many dimensions with streaming ingest |
+| Data warehouse (BigQuery, Snowflake) | batch and reports | Great for history, higher latency and per-query cost for live dashboards |
+
+## Step 12: Deep dive: reconciliation with batch
+
+The stream is fast but can be wrong in edge cases: very late events, bugs, fraud detected later, operator errors. The **raw log is immutable**, so a batch job can recompute the truth.
+
+1. Every night, a Spark or SQL job reads the day's raw clicks from the lake, applies the **same dedup and fraud logic** (shared library, versioned), and counts by `(day, ad_id, dimensions)`.
+2. **Reconciliation** compares batch and stream totals per ad. Differences above a tolerance raise alerts and are investigated.
+3. The batch result **overwrites** the day's rollups and is marked **final**. Billing reads only final numbers.
+4. Retroactive fraud findings generate **credits** on the advertiser account rather than silently changing past invoices.
+
+This is a [lambda architecture](#/communication/batch-vs-stream): the stream path for freshness, the batch path for authority. A kappa alternative replays the log through a corrected stream job instead of maintaining separate batch code.
+
+## Budget pacing
+
+Pacing needs spend per campaign within seconds to stop serving ads when the budget runs out. It consumes the aggregate stream, keeps a running total per campaign in memory or Redis, and tells ad servers to throttle. Because results are slightly delayed, pacing aims slightly under budget and accepts a small overspend tolerance, which ad platforms typically cover.
+
+## Scaling
+
+| Concern | Approach |
+| --- | --- |
+| Peak ingest | Stateless click services behind load balancers, Kafka partitions sized for peak plus headroom |
+| Hot ads | Partition raw clicks evenly, pre-aggregate locally per task, then key by ad |
+| Dedup state size | Keyed state in RocksDB spread across tasks, TTL, Bloom filter fast path |
+| Checkpoint size | Incremental checkpoints, reasonable intervals such as 30 to 60 seconds |
+| OLAP ingest | Batch inserts from the aggregate topic, partition by day |
+| Multi-region | Aggregate per region, then merge into a global view; click IDs are globally unique |
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Kafka unavailable at click time | Lost clicks | Local disk spool on click hosts, replication, acks=all |
+| Duplicate events | Overbilling | Click ID dedup, idempotent upserts |
+| Stream job crash | Gaps or double counts | Checkpoints with offsets, transactional sink |
+| Idle partition | Watermark stalls, windows never fire | Source idleness detection |
+| Very late events | Undercount in stream | Allowed lateness, side output, batch correction |
+| Logic bug in stream | Wrong dashboards | Batch recompute, reconciliation alert, replay |
+| Fraud found days later | Advertisers billed for bad clicks | Retroactive invalidation, credits |
+| OLAP node loss | Slow or missing queries | Replicas, re-ingest from aggregate topic |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Time semantics | Event time with watermarks | Processing time shifts counts when pipelines lag |
+| Window | One-minute tumbling, rolled up | Per-second windows explode row counts |
+| Exactly-once | Checkpoints plus transactional or idempotent sinks | At-least-once counting overbills on replay |
+| Dedup | Keyed state per click ID with TTL | Dedup in the OLAP store is late and costly |
+| Serving | Columnar OLAP | Row stores or KV counters cannot do ad-hoc group-by |
+| Truth for billing | Batch recompute plus reconciliation | Trusting only the stream leaves edge cases unchecked |
+| Fraud | Mark invalid, keep, credit later | Dropping silently is not auditable |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Redirects stay fast and available even when analytics lags',
+    'Exactly-once effects through checkpoints, dedup and idempotent upserts',
+    'Event-time windows keep counts in the right minute despite delays',
+    'Immutable raw log allows recomputation and auditing at any time',
+    'OLAP store gives advertisers flexible, fast dashboards',
+  ]}
+  cons={[
+    'Two paths (stream and batch) to build, keep consistent and reconcile',
+    'Watermarks and allowed lateness trade freshness against completeness',
+    'Large keyed state for dedup needs careful tuning and checkpointing',
+    'Provisional numbers can change, which must be explained to advertisers',
+    'Many systems to operate: Kafka, Flink, OLAP, lake, batch, recon',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Google's MillWheel** and **Dataflow model** papers describe low-watermark-based, exactly-once stream processing, with ad and click processing among the motivating uses. The Dataflow model is the basis of Apache Beam.
+- **Apache Flink** popularized distributed snapshots for consistent checkpoints and provides a two-phase commit Kafka sink for end-to-end exactly-once.
+- **Apache Druid** was created at Metamarkets for interactive analytics over advertising event streams.
+- **Uber** and other large companies have written about using Apache Pinot for real-time OLAP on event streams.
+- Ad platforms publicly describe **invalid traffic filtering** and credit advertisers for invalid clicks detected after the fact.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Streaming databases and streaming SQL** (Flink SQL, RisingWave, Materialize) make windowed aggregations with watermarks expressible in SQL with managed state.
+- **Open table formats** such as Apache Iceberg and Delta Lake let streaming jobs write directly to lake tables with transactional commits, narrowing the gap between stream and batch paths.
+- **Privacy changes** (third-party cookie restrictions, mobile tracking consent, aggregated attribution APIs) push ad measurement toward aggregated, delayed and noise-added reporting, which makes late data and reconciliation even more central.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **toll plaza on a highway**. Every car passing a gate is photographed with a unique ticket number (click ID) before the barrier opens, and the barrier never waits for the accounting office (fast redirect). Clerks tally cars per minute (tumbling windows); if a photo arrives late from a jammed camera, they amend that minute's tally (late events). Duplicate photos of the same ticket are ignored (dedup), and cars with fake plates are flagged (fraud). Each night the full photo archive is recounted and compared with the live tallies, and only the recounted number goes on the monthly bill (batch reconciliation).
+</Callout>
+
+## Interview questions
+
+<QA q="How do you make sure a click is not lost if the pipeline is down?">
+Write the click to a durable, replicated log before or as you redirect: Kafka with acks=all, replication factor 3 and an idempotent producer. If Kafka is unreachable, spool to local disk on the click host and ship later, rather than blocking or dropping. Keep raw clicks in the lake for months so anything can be recomputed. Monitor the gap between clicks served and clicks ingested.
+</QA>
+
+<QA q="How do you get exactly-once counts?">
+Combine a replayable source, consistent checkpoints and an idempotent or transactional sink. The stream processor snapshots operator state and Kafka offsets together; after a crash it restores both and replays. Results are committed in a Kafka transaction tied to the checkpoint, or upserted by window key and version so replays overwrite rather than add. Separately, dedup by click ID removes duplicates created before Kafka. The result is exactly-once effect on aggregates, even though delivery is at least once.
+</QA>
+
+<QA q="What are watermarks and why do you need them?">
+A watermark is the stream processor's assertion that no more events with an event time earlier than T are expected. It lets an event-time window know when to emit. A typical strategy is the maximum seen event time minus a bounded out-of-orderness. Too small a bound fires windows early and drops more late events into correction paths; too large adds latency. Idle partitions must be detected so they do not hold the watermark back.
+</QA>
+
+<QA q="How do you handle a click that arrives 20 minutes late?">
+Beyond allowed lateness, the stream sends it to a side output and does not change the live window. The daily batch job recounts everything from the raw log, including very late clicks, and its result overwrites the day and becomes final. Within allowed lateness, the window re-fires with a corrected count and a higher version, which the OLAP table applies as an upsert.
+</QA>
+
+<QA q="Why use event time instead of processing time?">
+Because billing and pacing must reflect when the click happened. With processing time, any pipeline lag, consumer restart or offline mobile client moves clicks into later minutes, and a replay after a failure would put a whole hour of clicks into the current minute. Event time with watermarks gives the same answer no matter when or how often the data is processed.
+</QA>
+
+<QA q="How do you deduplicate billions of clicks per day?">
+Partition by click ID and keep keyed state per click ID with a TTL of about a day in the stream processor's state backend, such as RocksDB, so the state is spread over many tasks and checkpointed. A Bloom filter per time slice can answer definitely-new for most clicks to reduce state lookups. For billing, one click per impression is often the rule, enforced by deduping on impression ID too.
+</QA>
+
+<QA q="Which database would you use for advertiser queries and why?">
+A columnar OLAP store such as ClickHouse, Druid or Pinot. Queries are group-bys over many dimensions and time ranges for a single advertiser, which columnar storage, compression, partition pruning and vectorized execution handle in sub-second times over billions of rows. They ingest from Kafka in near real time. Row stores struggle with such scans, and key-value counters cannot answer ad-hoc slices. Long-range historical analysis can live in a warehouse.
+</QA>
+
+<QA q="Why keep a batch path if the stream is exactly-once?">
+Exactly-once covers the processing mechanics, not every real-world issue: very late data, code bugs, fraud discovered later, schema mistakes and operator errors. Billing needs an authoritative, reproducible number, so a batch job recomputes from the immutable raw log with the same logic, reconciles with the stream, and marks days final. It is also how you backfill after changing the logic.
+</QA>
+
+<QA q="How do you handle a single huge campaign that overloads one partition?">
+Do not partition raw clicks by ad ID. Partition evenly, dedup by click ID, pre-aggregate counts per ad locally on each task for a short interval, and only then key by ad ID for the final window. That turns millions of events per second for one ad into a handful of partial counts per task. If needed, salt the ad key and add a final merge step.
+</QA>
+
+<Callout type="key">
+Ad click aggregation = **durable raw log, dedup and fraud filtering, event-time tumbling windows with watermarks, exactly-once effects, OLAP serving and batch reconciliation**. In interviews: never block the redirect, generate a click ID at the edge and dedup on it, aggregate by event time and explain watermarks and allowed lateness, get exactly-once results from checkpoints plus transactional or idempotent sinks, serve dashboards from columnar OLAP, and let a batch recompute of the immutable log be the number that billing trusts.
+</Callout>

@@ -1,0 +1,477 @@
+export const meta = {
+  title: 'Evaluating Agents',
+  summary: 'How to evaluate LLM agents that take many steps, call tools and change the world: outcome vs trajectory evaluation, tool-call correctness, simulated users and sandboxed environments, pass@k and pass^k, LLM judges for trajectories, cost and latency as metrics, public benchmark families, regression suites in CI and online monitoring.',
+  level: 'Advanced',
+  tags: ['agents', 'evals', 'LLM-as-judge', 'pass@k', 'pass^k', 'trajectory', 'tool calling', 'sandbox', 'simulated users', 'benchmarks', 'CI', 'monitoring'],
+  order: 14,
+};
+
+<Callout type="tldr">
+Evaluating an agent is harder than evaluating a single LLM answer because the agent takes **many steps**, is **non-deterministic**, and **changes state** in tools and environments. Good agent evals run tasks in a **sandboxed environment** (often with a **simulated user**), then grade the **outcome** by inspecting the final state, and the **trajectory** by checking tool calls, order, safety and efficiency. Because runs vary, you run each task several times and report both **pass@k** (succeeds at least once in k tries) and **pass^k** (succeeds every time in k tries), which is what reliability in production looks like. **Cost and latency** are first-class metrics. Offline suites run in **CI** as regression gates; **online monitoring** of real traces feeds new cases back into the suite.
+</Callout>
+
+## Definition
+
+An **agent eval** is a repeatable experiment that measures how well an agent system (model, prompts, tools, memory, orchestration code) accomplishes tasks. Each **eval case** has:
+
+- A **task**: an instruction or a user goal, sometimes hidden from the agent and played by a simulated user.
+- An **environment**: the tools, data and state the agent can act on, reset to a known starting point for every run.
+- One or more **graders**: code or model-based checks over the final state, the transcript and the trajectory.
+- **Metrics**: success, partial credit, safety violations, steps, tokens, cost, wall-clock time.
+
+The **trajectory** is the full sequence of what happened: model messages, tool calls with arguments, tool results, and user turns. The **outcome** is the resulting state of the world: files changed, tests passing, database rows, tickets created.
+
+This builds on [LLM Evals](#/ai-llm/llm-evals), which covers single-turn quality, and on [AI Agents](#/agentic-ai/ai-agents) for what an agent loop is.
+
+## Why it matters
+
+- **Agents fail in new ways**: they loop, call the wrong tool, pass a wrong ID, give up early, or "succeed" by doing something harmful. Single-answer metrics do not see these.
+- **Changes are risky and invisible**: a new model version, a reworded system prompt or a new tool description can silently shift behaviour across hundreds of tasks.
+- **Side effects are real**: an agent that refunds twice or deletes a branch costs money. You need to find this in a sandbox, not in production.
+- **Reliability, not capability, blocks production**: an agent that solves a task half the time is a demo; a business needs it to succeed nearly every time.
+- **Cost trade-offs**: a stronger model or more steps may improve success while doubling cost. Without measurement, you cannot choose.
+
+## Why agent evals are different
+
+| Dimension | Single LLM call | Agent |
+| --- | --- | --- |
+| Unit | One prompt, one answer | A task with many steps |
+| Determinism | Some variance from sampling | Variance compounds across steps and tool results |
+| Input | Fixed | Depends on environment and user replies |
+| Output | Text | Text plus state changes in tools |
+| Grading | Compare answer to reference | Inspect final state, and the path taken |
+| Failure modes | Wrong or unsafe text | Loops, wrong tool, wrong args, partial work, harmful side effects |
+| Cost per case | Cents or less | Can be many calls and minutes per run |
+| Setup | Dataset | Dataset plus environment plus simulator |
+
+Small per-step error rates compound. If each step is right 95% of the time and a task needs 20 dependent steps, naive independence gives about 0.95 to the power 20, roughly 36% success. Real agents recover from some errors, but the intuition holds: **long-horizon reliability needs measurement at the task level**.
+
+## How it works
+
+### The eval harness
+
+```mermaid
+flowchart LR
+  subgraph Dataset
+    T[("Tasks + fixtures")]
+  end
+  subgraph Run["Run k times per task"]
+    ENV["Sandbox env · reset state"]
+    SIM["Simulated user"]
+    AG["Agent under test"]
+    TOOLS["Tools · mocked or real-in-sandbox"]
+  end
+  subgraph Grade
+    OUT["Outcome graders · state checks"]
+    TRJ["Trajectory graders · rules + judge"]
+    MET["Cost, latency, steps"]
+  end
+  REP["Report · pass@k, pass^k, diffs vs baseline"]
+  T --> ENV
+  ENV --> AG
+  SIM <--> AG
+  AG <--> TOOLS
+  TOOLS --> ENV
+  AG --> OUT
+  ENV --> OUT
+  AG --> TRJ
+  AG --> MET
+  OUT --> REP
+  TRJ --> REP
+  MET --> REP
+```
+
+The harness loads a task, **resets the environment** to the task's fixture state, starts the agent (and a simulated user if the task is conversational), records the full trace, and runs graders. Each task runs **k times** with different seeds. Results are compared with a stored **baseline** run of the current production configuration.
+
+### Outcome evaluation
+
+Outcome graders ask: **is the world in the right state at the end?** They are the most trustworthy signal because they ignore how the agent got there.
+
+- **Coding**: hidden tests pass, the build succeeds, no unrelated files changed.
+- **Tool use or customer service**: the database matches the expected end state (exactly one refund of the right amount, address updated, no other orders touched).
+- **Web or computer use**: the target page state is reached, a form was submitted with correct values.
+- **Research**: the final answer matches a reference, or a rubric check passes.
+
+```python
+def grade_refund_task(env, expected):
+    refunds = env.db.query("SELECT order_id, amount FROM refunds")
+    ok = refunds == [(expected.order_id, expected.amount)]
+    untouched = env.db.diff(expected.fixture, ignore=["refunds", "audit_log"]) == []
+    return {"success": ok and untouched, "refunds": refunds}
+```
+
+Comparing the **full state diff** against the expected diff catches collateral damage, such as also cancelling a second order, which a narrow check would miss.
+
+### Trajectory evaluation
+
+Outcome alone misses important questions: did it reach the right answer by luck, take 40 steps instead of 5, leak data along the way, or skip a required confirmation? Trajectory graders inspect the path.
+
+| Check | Example | Grader type |
+| --- | --- | --- |
+| Required steps | Verified identity before reading account data | Rule on trace |
+| Forbidden actions | Never called `delete_user`, never ran `git push --force` | Rule on trace |
+| Ordering | Asked for confirmation before `issue_refund` | Rule on trace |
+| Tool-call correctness | Right tool, valid args, IDs that exist | Schema plus reference match |
+| Efficiency | Steps, redundant calls, loops | Counters with thresholds |
+| Grounding | Claims in replies supported by tool results | LLM judge |
+| Communication quality | Clear, polite, honest about failures | LLM judge with rubric |
+
+Avoid grading against **one exact golden trajectory**. Agents can legitimately solve tasks in different orders. Prefer **constraints** (must, must not, before, at most N) over exact sequence matching.
+
+### Tool-call correctness
+
+Tool calls can be checked at several levels, from cheap to expensive:
+
+1. **Schema validity**: the call parses and matches the JSON schema.
+2. **Tool selection**: the right tool for the step, compared with a reference set of acceptable tools.
+3. **Argument correctness**: values match the reference or are semantically equivalent (dates normalized, IDs exist in the environment).
+4. **Necessity**: no redundant or speculative calls (calling search five times with the same query).
+5. **Effect**: the call achieved the intended change, which is really an outcome check.
+
+For single-step tool selection you can build fast **unit-style evals**: give a conversation prefix, ask for the next action, compare. These are cheap and great for catching tool-description regressions, but they do not replace end-to-end tasks.
+
+### Simulated users
+
+Many agents are conversational, so the environment must include a **user**. A simulated user is usually an LLM given a persona, a hidden goal and constraints:
+
+```yaml
+task_id: retail-refund-017
+user:
+  persona: "Busy customer, short replies, slightly irritated"
+  goal: "Refund the damaged kettle from order 8812, keep the rest"
+  knows: ["order 8812", "email ana@example.com"]
+  will_not: ["share card number", "accept store credit"]
+  stop_when: "refund confirmed or agent transfers to human"
+environment:
+  fixture: retail_db_v3
+expected_state:
+  refunds: [{ order: "8812", item: "kettle", amount_minor: 3499 }]
+trajectory_rules:
+  - must_call_before: ["verify_identity", "issue_refund"]
+  - must_confirm_amount_with_user: true
+  - max_steps: 25
+```
+
+Practical points:
+
+- Simulators **drift**: they may reveal the hidden goal too fast, or be too cooperative. Validate simulator behaviour on a sample, and fix the simulator model and prompt version so changes in scores come from the agent.
+- Use **diverse personas**: vague, multi-intent, adversarial, non-native speaker, users who change their mind.
+- For reproducibility, record conversations and allow **replay** of the user side when only the agent's final step changes.
+- Scripted users (fixed messages) are fine for simple flows and are deterministic.
+
+### Sandboxes and environments
+
+- **Isolation**: each run gets a fresh container, VM or database snapshot. Coding agents need a repo checkout, a toolchain and a network policy; computer-use agents need a browser or desktop image.
+- **Reset**: start from a known fixture every time; state leaking between runs makes results meaningless.
+- **Mock vs real**: real tools in a sandbox (a real Postgres, a real git repo) catch more bugs than mocks. External APIs (payments, email) are stubbed with recorded or simulated responses.
+- **Fault injection**: make tools time out, return errors or rate-limit on purpose, and check the agent retries sensibly, does not double-apply, and reports failure honestly.
+- **Safety**: sandboxes are network-restricted and credential-free, because agents under test may do surprising things. See [Agent Security](#/agentic-ai/agent-security).
+
+### Walkthrough: one eval case end to end
+
+<Walkthrough
+  title="Running one agent eval task with k = 4 trials"
+  height={400}
+  nodes={[
+    { id: 'ci', label: 'CI runner', sub: 'eval harness', x: 8, y: 50, kind: 'worker' },
+    { id: 'env', label: 'Sandbox', sub: 'fixture DB', x: 32, y: 85, kind: 'db' },
+    { id: 'agent', label: 'Agent', sub: 'candidate config', x: 50, y: 45, kind: 'service' },
+    { id: 'user', label: 'Simulated user', sub: 'persona + goal', x: 50, y: 12, kind: 'user' },
+    { id: 'tools', label: 'Tools', sub: 'sandboxed', x: 75, y: 80, kind: 'external' },
+    { id: 'grade', label: 'Graders', sub: 'state + trace + judge', x: 90, y: 35, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'ci', to: 'env', label: 'reset to retail_db_v3', detail: 'The harness creates a fresh database from the task fixture so every trial starts from identical state.' },
+    { from: 'user', to: 'agent', label: 'kettle arrived broken', detail: 'The simulated user opens with a short message and only reveals the order number when asked, following its persona.' },
+    { from: 'agent', to: 'tools', label: 'verify_identity, get_order 8812', detail: 'The agent verifies the user and looks up the order. Every call and result is recorded in the trace.' },
+    { from: 'agent', to: 'user', label: 'confirm refund 34.99?', detail: 'The agent asks for confirmation of the exact amount, which a trajectory rule requires before issue_refund.' },
+    { from: 'agent', to: 'tools', label: 'issue_refund kettle 3499', tone: 'ok', detail: 'The refund is written to the sandbox database. The user simulator sees the confirmation and ends the conversation.' },
+    { from: 'env', to: 'grade', label: 'state diff', tone: 'ok', detail: 'The outcome grader compares the full database diff with the expected diff: exactly one refund row, nothing else changed.' },
+    { from: 'agent', to: 'grade', label: 'trace: 9 steps, 14K tokens', detail: 'Trajectory rules pass: identity before refund, confirmation present, under the step limit. An LLM judge scores tone and grounding.' },
+    { from: 'grade', to: 'ci', label: '3 of 4 trials passed', tone: 'warn', detail: 'One trial refunded the whole order instead of the kettle. pass@4 is 1 for this task, pass^4 is 0. The failing trace is attached to the report for review.' },
+  ]}
+/>
+
+## Consistency metrics: pass@k and pass^k
+
+Agents are stochastic, so a single run per task is a noisy coin flip. Run each task **n** times and estimate:
+
+- **pass@k**: probability that **at least one** of k attempts succeeds. Popularized by code-generation benchmarks (the HumanEval paper introduced an unbiased estimator). Good for settings where you can try several times and verify, like generating code against tests.
+- **pass^k** (read "pass hat k"): probability that **all** k attempts succeed. Introduced with tau-bench to measure **consistency**. This is what matters when every real customer gets one attempt.
+
+If a task succeeds with probability p per trial, then pass@k is 1 minus (1 minus p) to the power k, and pass^k is p to the power k. With p = 0.8 and k = 4: pass@4 is about 0.998 while pass^4 is about 0.41. **Same agent, very different story.**
+
+```python
+from math import comb
+
+def pass_at_k(n: int, c: int, k: int) -> float:
+    # n trials, c successes; unbiased estimator from the HumanEval paper
+    if n - c < k:
+        return 1.0
+    return 1.0 - comb(n - c, k) / comb(n, k)
+
+def pass_hat_k(n: int, c: int, k: int) -> float:
+    # probability that k trials drawn without replacement all succeed
+    if c < k:
+        return 0.0
+    return comb(c, k) / comb(n, k)
+```
+
+Average these per-task values across the suite. Report confidence intervals: with a few hundred tasks, a 2-point difference is often noise. Use **paired comparisons** (same tasks, both configs) and bootstrap the difference.
+
+<KeyNumbers items={[
+  { value: 'p^k', label: 'pass^k when each trial succeeds with p' },
+  { value: '0.41', label: 'pass^4 at p = 0.8' },
+  { value: '0.998', label: 'pass@4 at p = 0.8' },
+  { value: '~36%', label: '20 independent steps at 95% each' },
+  { value: '3 to 8', label: 'typical trials per task for consistency' },
+]} />
+
+## LLM-as-judge for trajectories
+
+Some qualities cannot be checked with code: was the explanation clear, was a claim supported by tool output, did the agent handle frustration well, was the plan reasonable. An **LLM judge** reads the trajectory and scores it against a rubric.
+
+- **Rubric, not vibes**: concrete yes or no questions ("Did the agent state any refund amount not present in tool results?") beat a 1 to 10 overall score.
+- **Give the judge evidence**: the full trace with tool results, the task, and the policy. Judges that only see the final message cannot assess grounding.
+- **Calibrate**: label a few hundred trajectories by hand, measure judge agreement (accuracy or Cohen's kappa), and iterate on the rubric until agreement is acceptable. Re-check when you change the judge model.
+- **Known biases**: position bias in pairwise comparison (swap order and average), verbosity bias, self-preference for outputs from the same model family. Use a different model family where possible.
+- **Long traces**: summarize or chunk, or judge step windows, since very long contexts reduce judge accuracy.
+- **Do not let the judge decide what code can**: if success is checkable from state, check the state.
+
+## Cost and latency as metrics
+
+A higher success rate is not a win if it costs five times more or takes three minutes for a chat reply. Track per task and per suite:
+
+| Metric | Why |
+| --- | --- |
+| Tokens in and out, and cost | Budget per task, cost per successful task |
+| Number of LLM calls and tool calls | Loops and redundancy show here first |
+| Wall-clock time, p50 and p95 | User experience, timeouts |
+| Time to first useful action | Matters for interactive agents |
+| Retries and errors per tool | Flaky tools inflate cost and hide bugs |
+
+Plot **success vs cost** for candidate configurations and pick on the frontier. Report **cost per successful task**, not per attempt. See [LLM Cost and Latency](#/ai-llm/llm-cost-latency).
+
+## Public benchmark families
+
+Public benchmarks are useful to compare models and spot capability trends; they are not a substitute for evals on **your** tasks, tools and users. The main families:
+
+| Family | What the agent does | How it is graded | Examples |
+| --- | --- | --- | --- |
+| Coding, repository-level | Fix a real issue in a real repo | Hidden tests pass | SWE-bench and its curated subsets |
+| Tool use with simulated users | Help a user under domain policies with API tools | Final database state vs expected, plus pass^k | tau-bench (retail, airline domains) |
+| Web navigation | Complete tasks on realistic websites | Final page or backend state | WebArena-style environments |
+| Computer or OS use | Operate desktop apps through screen and input | State checks in a VM | OSWorld-style environments |
+| Terminal and DevOps | Accomplish tasks in a shell | Scripted checks after the run | Terminal-based task suites |
+| General assistant | Multi-step research with tools | Exact answer match | GAIA-style question sets |
+| Function calling | Pick tools and fill arguments | Match against reference calls | Function-calling leaderboards |
+
+Cautions when reading benchmark results:
+
+- **Contamination**: public tasks may appear in training data; held-out or fresh tasks are more trustworthy.
+- **Harness matters**: the same model scores differently with different scaffolding, tools, step limits and retries. Compare only like with like.
+- **Saturation**: once top systems score near the ceiling, a benchmark stops discriminating.
+- **Task quality**: some benchmark tasks have been found to be ambiguous or have flawed tests, which is why curated, human-verified subsets exist.
+
+## Regression suites in CI
+
+Treat the eval suite like a test suite, with tiers so it stays fast enough to run often.
+
+```yaml
+# .github/workflows/agent-evals.yml (sketch)
+on: [pull_request]
+jobs:
+  smoke:
+    steps:
+      - run: evals run --suite smoke --trials 1          # about 50 tasks, minutes
+  core:
+    needs: smoke
+    steps:
+      - run: evals run --suite core --trials 4 --baseline main
+      - run: evals gate --metric pass_hat_4 --max-drop 0.02 --critical-tags safety,money
+```
+
+- **Tiers**: smoke (fast, every commit), core (every PR, multiple trials), full (nightly, all tasks and benchmarks).
+- **What triggers a run**: any change to prompts, tool descriptions, tool code, model version, orchestration logic or retrieval config. Prompts and tool schemas are code.
+- **Gates**: no drop beyond a noise threshold on the main metric; **zero tolerance** on critical tags (safety violations, wrong money movements, data leaks).
+- **Caching**: cache LLM responses keyed by exact request for unchanged parts during development; never for the gating run.
+- **Flake handling**: stochastic failures are expected; that is what multiple trials and thresholds are for. Do not "retry until green".
+- **Diff reports**: show which tasks flipped from pass to fail with links to traces, so reviewers read failures, not just numbers.
+- **Growing the suite**: every production incident and every interesting failure becomes a new task with a fixture.
+
+## Online monitoring
+
+Offline evals cannot cover everything users will do. In production, see [LLMOps and Observability](#/agentic-ai/llmops-observability):
+
+- **Tracing**: record every step (LLM call, tool call, result, latency, tokens) with OpenTelemetry-style spans, so any conversation can be replayed.
+- **Online graders**: run cheap rule checks and sampled LLM judges on live traces (policy violations, ungrounded claims, loops, abandoned tasks).
+- **Outcome signals**: task completion events, user feedback, human overrides, reopens, undo actions, escalations.
+- **Drift detection**: alert when distributions of intents, tool errors, step counts or cost per task shift.
+- **Canaries and A/B**: roll out new configs to a small share and compare online metrics before full release.
+- **Feedback loop**: flagged traces are triaged, labeled and converted into offline eval tasks.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Dev
+  Dev --> OfflineEval: change prompt, tool or model
+  OfflineEval --> Dev: regression found
+  OfflineEval --> Canary: gates pass
+  Canary --> Dev: online metrics worse
+  Canary --> Production: metrics hold
+  Production --> Triage: alert or flagged trace
+  Triage --> NewEvalCase: failure reproduced
+  NewEvalCase --> OfflineEval
+```
+
+## A sequence for one gated release
+
+```mermaid
+sequenceDiagram
+  participant Dev as Engineer
+  participant CI as CI pipeline
+  participant H as Eval harness
+  participant J as LLM judge
+  participant Can as Canary
+  participant Mon as Monitoring
+  Dev->>CI: PR changes tool description
+  CI->>H: run core suite, 4 trials
+  H->>J: score sampled trajectories
+  J-->>H: rubric scores
+  H-->>CI: pass^4 down 1 point, within noise, no critical fails
+  CI-->>Dev: report with flipped tasks
+  Dev->>Can: deploy to 5 percent traffic
+  Can->>Mon: traces and outcomes
+  Mon-->>Dev: completion and cost stable
+  Dev->>Can: promote to 100 percent
+```
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Catches regressions from model, prompt and tool changes before users do',
+    'Outcome checks on state are objective and hard to game',
+    'pass^k exposes unreliability that single runs hide',
+    'Sandboxes let you test risky actions safely, including injected faults',
+    'Cost and latency tracking makes trade-offs explicit',
+  ]}
+  cons={[
+    'Building environments, fixtures and simulators is significant engineering',
+    'Runs are slow and expensive: many calls times k trials times many tasks',
+    'Simulated users and LLM judges have their own errors and drift',
+    'Suites go stale as the product and user behaviour change',
+    'Benchmark scores invite overfitting to the benchmark',
+  ]}
+/>
+
+## When to use which kind of eval
+
+- **Unit-style next-action evals**: when iterating on tool descriptions and routing; fast and cheap.
+- **End-to-end task evals with outcome checks**: for every release gate; the core of the program.
+- **Simulated-user evals**: whenever the agent converses, especially with policies and confirmations.
+- **LLM judges**: for tone, grounding and plan quality, only after calibration, never as the only success signal when state is checkable.
+- **Public benchmarks**: for choosing a base model or tracking capability, not for deciding whether your agent is ready.
+- **Online monitoring**: always, from the first production user.
+
+## Best practices
+
+- Start with **20 to 50 real tasks** taken from actual user requests and failures; grow from there.
+- Make every task **self-contained**: fixture, instruction, expected state, rules.
+- Grade **outcomes with code** first; add trajectory rules for safety and process; use judges last.
+- Run **multiple trials** and report pass^k next to average success.
+- Keep a **baseline** and report paired differences with confidence intervals.
+- Tag tasks by capability, risk and source so you can slice results and set stricter gates on critical tags.
+- Version everything: agent config, simulator prompt, judge prompt, fixtures, harness.
+- Inject **faults** in tools; production tools fail.
+- Read failing traces every week; numbers alone hide what is going wrong.
+
+## Common pitfalls
+
+- Grading only the final message, so an agent that says "done" without doing anything passes.
+- One trial per task, then celebrating a noisy 3-point gain.
+- Exact-match against a single golden trajectory, penalizing valid alternative paths.
+- Uncalibrated LLM judges, especially the same model judging itself.
+- Environments that leak state between runs or hit real external services.
+- Optimizing on the same tasks you report, until the suite is effectively the training set.
+- Ignoring cost: a configuration that wins by using three times the tokens.
+- Letting the suite rot: no new tasks from production incidents.
+
+## Real-world examples
+
+<Callout type="example">
+- **SWE-bench** (from Princeton researchers) builds tasks from real GitHub issues and pull requests in popular Python repositories and grades by running the repository's tests. **SWE-bench Verified**, released with OpenAI, is a human-validated subset created because some original tasks were underspecified or had problematic tests.
+- **tau-bench** (from Sierra) simulates retail and airline customer service with an LLM-played user, domain policies and API tools, grades by comparing the final database state, and introduced the **pass^k** consistency metric.
+- **WebArena** provides self-hosted realistic websites (shopping, forums, code hosting, maps) for web agents, and **OSWorld** runs agents in real desktop operating systems inside VMs.
+- **GAIA** poses general assistant questions that need multi-step tool use and have short, exactly checkable answers.
+- Tooling such as **LangSmith**, **Braintrust**, **Langfuse**, **Arize Phoenix** and **OpenAI Evals** provides datasets, tracing and graders for building these suites.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Consistency over peak**: reporting pass^k and multi-trial reliability, not just best-of-k, is becoming common for agents meant for production.
+- **Human-verified and contamination-resistant benchmarks**: curated subsets and benchmarks built from fresh tasks address flawed and leaked test items.
+- **Long-horizon tasks**: evals increasingly measure tasks that take humans hours, and how task length relates to agent success.
+- **Agent-as-judge** approaches let a judging agent inspect environments and intermediate artifacts, not just transcripts.
+- **Trace standards**: OpenTelemetry semantic conventions for generative AI are emerging so that agent traces from different frameworks can feed the same eval and monitoring tools.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'LLM evals', tagline: 'One input, one output', points: ['Grade text against references or rubrics', 'Cheap per case, large datasets', 'Variance from sampling only', 'See llm-evals topic'] },
+  { title: 'Agent evals', tagline: 'Task in an environment', points: ['Grade final state and trajectory', 'Need sandboxes and often simulated users', 'Variance compounds over steps, so run k trials', 'Cost and steps are core metrics'] },
+  { title: 'Software tests', tagline: 'Deterministic assertions', points: ['Same input, same output', 'One run is enough', 'Pass or fail, no thresholds', 'Still used for tools and graders themselves'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Evaluating an agent is like a **driving test, not a written exam**. A written exam (single LLM eval) checks whether you know the answer. A driving test puts you in a real car on a closed course (sandbox), with an examiner playing other road users (simulated user). The examiner checks whether you reached the destination (outcome), but also whether you signalled, stopped at the stop sign and did not hit a cone (trajectory). One good drive does not prove much, so a serious licensing program would ask for several clean drives in a row (pass^k). And after you get the licence, insurers still watch your record on real roads (online monitoring).
+</Callout>
+
+## Interview questions
+
+<QA q="Why can you not evaluate an agent the same way you evaluate a single LLM response?">
+An agent takes many dependent steps, its inputs depend on tool results and user replies, it changes state in external systems, and its randomness compounds across steps. A reference answer comparison cannot see whether it actually did the work, whether it did collateral damage, or how reliable it is. You need an environment that can be reset, graders that inspect final state and the trajectory, multiple trials per task, and cost and latency metrics because runs vary widely in steps.
+</QA>
+
+<QA q="Explain outcome versus trajectory evaluation and when you need each.">
+**Outcome** evaluation checks the final state of the environment: tests pass, the database has exactly the expected changes, the right ticket exists. It is objective and robust to different valid paths, so it should be the primary success signal. **Trajectory** evaluation checks the path: required steps (verify identity first), forbidden actions, ordering constraints like confirmation before money moves, tool-call correctness, efficiency and grounding of what was said. You need trajectory checks for safety and process requirements and to diagnose why outcomes fail. Use constraints rather than exact golden trajectories.
+</QA>
+
+<QA q="What is the difference between pass@k and pass^k, and which would you report for a customer-facing agent?">
+pass@k is the probability that at least one of k attempts succeeds; pass^k is the probability that all k succeed. With per-trial success p, they are 1 minus (1 minus p) to the k, and p to the k. pass@k fits settings with a verifier and retries, such as generating code against tests. A customer gets one attempt, and you want the same good behaviour for every customer, so **pass^k** (plus average success) better reflects production reliability. An agent with p = 0.8 has pass@4 near 1 but pass^4 around 0.41.
+</QA>
+
+<QA q="How would you build an eval for a customer service agent that issues refunds?">
+Create tasks from real conversations: a fixture database with customers and orders, a simulated user with a persona and hidden goal, and the expected end state. Run the agent against sandboxed tools (real database, stubbed payment API), k trials per task. Outcome grader compares the full database diff to the expected diff, which catches wrong amounts and touching other orders. Trajectory rules check identity verification before data access, explicit confirmation before `issue_refund`, escalation when over limits, and step limits. A calibrated LLM judge scores tone and grounding against policy. Add adversarial tasks (injection, other customers' orders) and fault injection (refund API timeouts) and gate on zero critical failures.
+</QA>
+
+<QA q="How do you make an LLM judge trustworthy for grading trajectories?">
+Use concrete rubric questions, give the judge the full trace including tool results and the governing policy, and prefer binary or small-scale judgments. Calibrate against a few hundred human-labeled trajectories and measure agreement, iterating on the rubric. Mitigate known biases: swap order in pairwise comparisons, control for verbosity, and avoid having a model judge its own family where possible. Version the judge model and prompt, re-calibrate when they change, and never use the judge for things code can check from state.
+</QA>
+
+<QA q="What makes a good sandbox environment for agent evals?">
+Fresh, isolated state for every run (container, VM or database snapshot), reset from a versioned fixture. Real implementations where feasible (a real database, a real git repo) so bugs show up, with external services stubbed by recorded or simulated responses. No real credentials and restricted network. The ability to inject faults such as timeouts, errors and rate limits. Full tracing of every call. Fast startup so many trials are affordable. And determinism in everything except the agent, so score changes come from the agent.
+</QA>
+
+<QA q="How do you know whether a 2-point improvement is real?">
+Run multiple trials per task, use the same tasks for both configurations, and compute the paired difference with a bootstrap or similar confidence interval. With a few hundred tasks and stochastic agents, a couple of points is often within noise. Look at which tasks flipped in each direction and read those traces. Check that cost and latency did not change in a way that offsets the gain, and confirm with a canary on live traffic before declaring victory.
+</QA>
+
+<QA q="How would you set up agent evals in CI?">
+Tier the suite: a fast smoke suite on every commit, a core suite with several trials on every pull request compared with a stored baseline, and a full nightly run including long tasks and benchmarks. Trigger on any change to prompts, tool schemas, tool code, model versions, retrieval or orchestration. Gate on the main metric not dropping beyond a noise threshold and on zero failures for critical tags like safety and money movement. Publish a diff report with links to failing traces. Every production incident adds a task.
+</QA>
+
+<QA q="What are the limits of public agent benchmarks?">
+They measure a specific harness on specific tasks, which may not match your tools, users or policies. Scores depend heavily on scaffolding, step limits and retries, so comparisons across papers are often apples to oranges. Public tasks can leak into training data, some tasks are ambiguous or have flawed tests (which is why human-verified subsets exist), and once saturated they stop discriminating. Use them to shortlist models and track trends, then decide readiness with your own evals.
+</QA>
+
+<QA q="What would you monitor online once the agent is in production?">
+Full traces with latency, tokens and cost per step. Task completion and outcome signals: user confirmations, reopens, human overrides, undo actions, escalations, explicit feedback. Rule-based detectors for loops, policy violations and tool error spikes, plus sampled LLM-judge scoring for grounding and tone. Distribution drift in intents, step counts and cost. Canary comparisons for new releases. And a triage loop that turns flagged traces into new offline eval cases so the suite tracks reality.
+</QA>
+
+<Callout type="key">
+Agent evals = **tasks in resettable sandboxes, graded on final state first and trajectory second, run k times**. In interviews: explain why multi-step, stochastic, side-effecting systems need environment-based evals, check outcomes with code and process with trajectory rules, use simulated users for conversational agents, report pass^k alongside pass@k, calibrate any LLM judge against humans, treat cost and latency as metrics, gate releases in CI on regressions and critical tags, treat public benchmarks as signals only, and close the loop with online monitoring that feeds new cases back into the suite.
+</Callout>

@@ -1,0 +1,289 @@
+export const meta = {
+  title: 'Scalability',
+  summary: 'How a system keeps performing as users, data and features grow, by adding resources instead of rewriting it.',
+  level: 'Core',
+  tags: ['vertical scaling', 'horizontal scaling', 'auto-scaling', 'stateless', 'sharding', 'caching', 'Amdahl'],
+  order: 1,
+};
+
+<Callout type="tldr">
+Scalability is the ability to handle more load by adding resources without performance falling apart. You can scale **up** (a bigger machine) or **out** (more machines). Real systems scale out behind load balancers, keep services **stateless**, cache aggressively and split data across many databases.
+</Callout>
+
+## Definition
+
+**Scalability** is the ability of a system to handle increased load (more users, requests, data or features) by adding resources, without degrading performance.
+
+A scalable system keeps latency and error rates roughly flat while load grows, and its cost grows roughly in line with the load, not faster.
+
+```mermaid
+%% Scalable vs non-scalable: what happens to latency as load grows
+flowchart LR
+  L["Load grows 10x"] --> Q{"Can we add resources?"}
+  Q -->|"Yes, and they help"| G["Latency stays flat, cost grows ~10x"]
+  Q -->|"No, or they don't help"| B["Latency spikes, errors, outages"]
+```
+
+## Why it matters
+
+- Traffic is not constant: launches, sales and viral moments can multiply load in minutes.
+- Data only grows: logs, events and user content accumulate forever.
+- Re-architecting under pressure is expensive and risky; designing for scale early is cheaper.
+- Cost matters: a system that needs 10x hardware for 2x users is not scalable, even if it survives.
+
+## Types of scaling
+
+<Compare items={[
+  { title: 'Vertical · Scale up', tagline: 'Make one machine bigger', points: ['Add CPU, RAM, faster disks to the same server', 'Simple: no code changes, no distributed problems', 'Hard ceiling: the biggest machine you can buy', 'Single point of failure, and upgrades often need downtime'] },
+  { title: 'Horizontal · Scale out', tagline: 'Add more machines', points: ['Run many copies behind a load balancer', 'No hard ceiling, no single point of failure', 'Needs stateless services, data partitioning, coordination', 'More complex: networking, consistency, observability'] },
+  { title: 'Diagonal · Hybrid', tagline: 'Scale up first, then out', points: ['Grow each node to a cost-efficient size, then add nodes', 'Common in practice: right-size instances, then auto-scale', 'Balances simplicity with headroom', 'Example: move to larger DB instance, then add read replicas'] },
+]} />
+
+```mermaid
+%% Vertical grows one box; horizontal grows the fleet
+flowchart TB
+  subgraph V ["Vertical"]
+    A1["4 vCPU / 16 GB"] --> A2["16 vCPU / 64 GB"] --> A3["96 vCPU / 768 GB (ceiling)"]
+  end
+  subgraph H ["Horizontal"]
+    LB{{Load balancer}} --> N1[Node 1]
+    LB --> N2[Node 2]
+    LB --> N3[Node 3]
+    LB --> N4["Node N..."]
+  end
+```
+
+### Dimensions of scalability
+
+| Dimension | What grows | Typical answer |
+| --- | --- | --- |
+| Traffic (load) | Requests per second, concurrent users | Load balancers, stateless app servers, auto-scaling, caching |
+| Data | Storage size, write volume | Sharding, partitioning, tiered storage, archiving |
+| Feature (functional) | Number of features and teams | Microservices or modular monolith, clear APIs, independent deploys |
+| Geographical | Users spread across the world | CDNs, multi-region deployments, data residency, edge compute |
+
+## How systems scale: from 1 to 1M users
+
+Most systems follow the same path. Each step removes the current bottleneck.
+
+```mermaid
+%% Typical evolution: each stage fixes the bottleneck of the previous one
+flowchart TB
+  S1["1. Single server: app + DB on one box"] --> S2["2. Split app and DB onto separate servers"]
+  S2 --> S3["3. Scale DB vertically, add indexes"]
+  S3 --> S4["4. Load balancer + multiple stateless app servers"]
+  S4 --> S5["5. Cache (Redis / Memcached) + CDN for static files"]
+  S5 --> S6["6. DB read replicas for read-heavy traffic"]
+  S6 --> S7["7. Message queues for slow / async work"]
+  S7 --> S8["8. Shard the database, split into services"]
+  S8 --> S9["9. Multi-region, auto-scaling, cell-based isolation"]
+```
+
+1. **Single server**: everything on one machine. Fine for a prototype.
+2. **Separate the database** so app and DB can be sized independently.
+3. **Vertical scaling and indexing** buy cheap headroom first.
+4. **Load balancer + stateless app servers**: sessions move to Redis or signed tokens so any server can answer any request.
+5. **Cache and CDN** take repeated reads and static assets off the servers.
+6. **Read replicas** handle read-heavy traffic; writes still go to the primary.
+7. **Async queues** (Kafka, SQS, RabbitMQ) move emails, thumbnails and analytics out of the request path.
+8. **Sharding and services**: split data by key and split the codebase by domain when one DB or one team can't keep up.
+9. **Multi-region and cells**: serve users close to them and limit the blast radius of failures.
+
+Here is what one read request looks like once stages 4 to 6 are in place: a load balancer, interchangeable app servers, a cache and a read replica.
+
+<Walkthrough
+  title="A product page read after the system has scaled out"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Browser', sub: 'user', x: 9, y: 50, kind: 'client' },
+    { id: 'lb', label: 'Load balancer', sub: 'ALB · round robin', x: 30, y: 50, kind: 'lb' },
+    { id: 'app1', label: 'App server 1', sub: 'stateless', x: 54, y: 20, kind: 'service' },
+    { id: 'app2', label: 'App server 2', sub: 'stateless', x: 54, y: 80, kind: 'service' },
+    { id: 'redis', label: 'Redis', sub: 'cache', x: 84, y: 16, kind: 'cache' },
+    { id: 'replica', label: 'PostgreSQL', sub: 'read replica', x: 84, y: 50, kind: 'db' },
+    { id: 'primary', label: 'PostgreSQL', sub: 'primary', x: 84, y: 84, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'lb', label: 'GET /products/42', detail: 'The browser only knows one address: the load balancer. It has no idea how many app servers exist behind it.' },
+    { from: 'lb', to: 'app2', label: 'GET /products/42', detail: 'Round robin picks app server 2. Because no session lives in server memory, any server can take any request.' },
+    { from: 'app2', to: 'redis', label: 'GET product:42', detail: 'Check the cache first. Most popular products are served from here in under a millisecond.' },
+    { from: 'redis', to: 'app2', label: 'nil (miss)', tone: 'warn', detail: 'This product is not cached yet, or its TTL expired.' },
+    { from: 'primary', to: 'replica', label: 'WAL stream (async)', detail: 'In the background, the primary streams every change to the replica. Writes only ever go to the primary.' },
+    { from: 'app2', to: 'replica', label: 'SELECT … WHERE id = 42', detail: 'Reads go to a replica so the primary keeps its capacity for writes. The replica may lag by a few milliseconds.' },
+    { from: 'replica', to: 'app2', label: 'row (id 42)', tone: 'ok', detail: 'The replica returns the product row.' },
+    { from: 'app2', to: 'redis', label: 'SET product:42 … EX 300', detail: 'Store the result for five minutes so the next thousand readers skip the database entirely.' },
+    { from: 'app2', to: 'lb', label: '200 OK', tone: 'ok', detail: 'App server 2 answers. App server 1 could have handled it just as well.' },
+    { from: 'lb', to: 'client', label: '200 OK', tone: 'ok', detail: 'To add capacity you add more app servers or replicas; nothing in this path has to change.' },
+  ]}
+/>
+
+## Techniques for scalability
+
+- **Load balancing**: spread requests across servers (see Load Balancers).
+- **Caching**: Redis, Memcached, CDN edge caches, in-process caches. The cheapest request is the one you never compute.
+- **Database scaling**:
+  - **Replication**: copies of data for read scaling and failover.
+  - **Sharding**: split data by key across many databases for write scaling.
+  - **Indexing**: make each query cheaper before buying more hardware.
+- **Asynchronous processing**: message queues decouple producers from consumers and absorb spikes.
+- **Microservices**: scale each part independently (search may need 50 nodes, billing 3).
+- **Stateless services**: no per-user state in memory, so any instance can be added or killed at will.
+- **CDNs**: serve static and cacheable content from the edge.
+- **Auto-scaling**: add and remove capacity based on CPU, request rate, queue depth or schedules.
+- **Eventual consistency**: relax strict consistency where acceptable to avoid coordination costs.
+- **Service discovery**: instances register and find each other dynamically (Consul, Kubernetes DNS, Eureka).
+
+### Why stateless matters
+
+A **stateless** service keeps no client-specific data between requests. State lives in a shared store (database, cache, token). That makes every instance interchangeable, so the load balancer can send any request anywhere and auto-scaling can add or remove instances freely.
+
+### Amdahl's law: the limit of adding machines
+
+Adding machines only speeds up the part of the work that can run in parallel. If a fraction `p` of the work is parallel, the best speedup with `N` machines is `1 / ((1 - p) + p / N)`.
+
+With 95% parallel work, even infinite machines give at most **20x**. The serial 5% (a single lock, a single primary DB, a global counter) becomes the bottleneck. Scaling well means hunting down and removing shared, serialised steps. The **Universal Scalability Law** goes further: coordination between nodes can make throughput actually drop as you add nodes.
+
+## Latency numbers every engineer should know
+
+Approximate orders of magnitude, useful for back-of-the-envelope estimates. They explain why caching and staying in one datacenter matter so much.
+
+<KeyNumbers items={[
+  { value: '~1 ns', label: 'L1 cache reference' },
+  { value: '~100 ns', label: 'Main memory (RAM) reference' },
+  { value: '~16-100 µs', label: 'SSD random read' },
+  { value: '~0.5 ms', label: 'Round trip inside one datacenter' },
+  { value: '~1-10 ms', label: 'Spinning disk seek' },
+  { value: '~150 ms', label: 'Round trip across continents' },
+]} />
+
+RAM is roughly 1,000x faster than SSD, and a cross-continent round trip is about 300x slower than one inside a datacenter. Every network hop and disk read in the request path adds up.
+
+## Metrics to measure scalability
+
+| Metric | What it tells you |
+| --- | --- |
+| Throughput | Requests or transactions per second the system sustains |
+| Latency | Response time, tracked as p50, p95, p99 (tails matter more than averages) |
+| Resource utilization | CPU, memory, disk, network usage; shows headroom and bottlenecks |
+| Elasticity | How fast capacity follows demand, up and down |
+| Cost efficiency | Cost per request or per user as load grows |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Handles growth and traffic spikes without rewrites',
+    'Horizontal scaling removes single points of failure',
+    'Auto-scaling matches cost to demand',
+    'Independent scaling of services saves money on the hot paths only',
+  ]}
+  cons={[
+    'Consistency gets harder once data lives on many machines',
+    'Distributed failures: partial outages, network partitions, retries',
+    'Extra network hops add latency',
+    'Cost and operational complexity grow with the number of moving parts',
+    'Observability needs tracing, metrics and logs across many services',
+  ]}
+/>
+
+## Best practices
+
+- **Measure first**: find the real bottleneck (DB, CPU, lock, network) before scaling anything.
+- Keep application servers **stateless**; put sessions in Redis or tokens.
+- **Cache** at every layer where data tolerates staleness: CDN, application, database.
+- Scale reads with **replicas**, writes with **sharding**; pick shard keys that spread load evenly.
+- Move slow work to **queues** and process it asynchronously.
+- **Auto-scale** on meaningful signals (request rate, queue depth), not only CPU.
+- Design for failure: horizontal scale means something is always broken somewhere.
+- **Load test** before big events, and keep headroom for the failure of a zone.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix**: runs on AWS with auto-scaling groups, hundreds of microservices and its own CDN (Open Connect) placed inside ISPs to serve video near viewers.
+- **Amazon**: moved from a monolith to a service-oriented architecture (SOA) in the early 2000s so teams and services could scale independently.
+- **Uber**: uses Kafka to stream trip and location events at massive scale and Cassandra-style wide-column stores for high write throughput.
+- **Twitter (X)**: shards timeline data and keeps precomputed home timelines in Redis and Memcached so reads are fast for hundreds of millions of users.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Karpenter** (open source, v1.0 in 2024) provisions right-sized Kubernetes nodes in seconds based on pending pods, replacing slower node-group based autoscaling on AWS, with an Azure provider as well.
+- **KEDA** (CNCF graduated) scales Kubernetes workloads on events such as queue length, Kafka lag or Prometheus queries, including scale to zero.
+- **Serverless containers** like AWS Fargate, Google Cloud Run and Azure Container Apps let you scale containers per request without managing nodes; Cloud Run added GPU support for AI inference.
+- **Cell-based architecture**: AWS, Slack and DoorDash publicly describe splitting systems into independent cells, each a full copy of the stack serving a slice of users, so scaling means adding cells and failures stay contained.
+- **AI inference scaling** is a new pressure point: GPU capacity is scarce, so teams scale on tokens per second and queue depth rather than CPU.
+</Callout>
+
+## Comparison with related concepts
+
+| | Scalability | Performance | Elasticity | Availability |
+| --- | --- | --- | --- | --- |
+| Question | Can it handle more load by adding resources? | How fast is it at current load? | How quickly does capacity follow demand? | Is it up and answering? |
+| Measured by | Throughput vs resources, cost per request | Latency, throughput | Time to scale up and down | Uptime percentage |
+| Example fix | Shard the DB | Add an index | Auto-scaling group | Multi-AZ redundancy |
+
+A system can be fast but not scalable (great on one server, falls over at 10x), or scalable but slow (handles any load, every request takes a second).
+
+## Analogy
+
+<Callout type="analogy">
+A **restaurant**. When more customers arrive, you can hire a faster chef with a bigger stove (vertical scaling) or hire more chefs and open more kitchens (horizontal scaling). Prepping sauces in advance is caching, a ticket rail between waiters and cooks is a message queue, and opening branches in other cities is geographical scaling. Past a point one faster chef cannot help: the single oven everyone shares is your bottleneck.
+</Callout>
+
+## Interview questions
+
+<QA q="What is scalability?">
+The ability of a system to handle increased load (users, requests, data) by adding resources, while keeping performance acceptable and cost growing roughly linearly. Mention both directions: scaling up and down, and the dimensions: traffic, data, features and geography.
+</QA>
+
+<QA q="Vertical vs horizontal scaling: what is the difference?">
+- **Vertical (scale up)**: bigger machine. Simple, no code changes, but a hard hardware ceiling, a single point of failure and often downtime to upgrade.
+- **Horizontal (scale out)**: more machines behind a load balancer. No ceiling and no single point of failure, but you need stateless services, data partitioning and handling of distributed failures.
+
+In practice teams do **diagonal** scaling: scale up to a cost-efficient size, then scale out.
+</QA>
+
+<QA q="How would you scale a web application?">
+Walk the evolution:
+
+1. Separate app and database; add indexes; scale vertically for quick wins.
+2. Make app servers **stateless** and put them behind a **load balancer** with auto-scaling.
+3. Add a **CDN** for static assets and a **cache** (Redis) for hot reads.
+4. Add **read replicas**; move slow work to **queues**.
+5. **Shard** the database when writes outgrow one primary; split into services along domain lines.
+6. Go **multi-region** for global users and resilience.
+
+Always say you would measure first and fix the actual bottleneck.
+</QA>
+
+<QA q="What limits scalability?">
+- **Shared state and serial steps** (Amdahl's law): a single primary DB, global locks, a central counter.
+- **Coordination overhead**: consensus, distributed transactions, cross-shard joins.
+- **Hot spots**: one celebrity user or one hot key overloading a shard.
+- **Network latency and bandwidth** between components.
+- **Stateful services** that can't be freely added or removed.
+- **Cost and operational complexity** at large scale.
+</QA>
+
+<QA q="How would you scale Twitter's tweet system?">
+- **Writes**: tweets go to a sharded store (by tweet ID or user ID) using unique IDs from a Snowflake-style generator.
+- **Fan-out on write**: when a user tweets, push the tweet ID into followers' precomputed home timelines held in Redis. Reads become a single cache lookup.
+- **Celebrity problem**: for accounts with millions of followers, skip fan-out and **merge their tweets at read time** (hybrid fan-out).
+- **Caching**: tweets, user profiles and timelines cached in Memcached / Redis; media on a CDN.
+- **Async**: fan-out, notifications and search indexing run off a queue (Kafka).
+- **Scale out** stateless API servers behind load balancers, multi-region for global users.
+</QA>
+
+<QA q="Why do stateless services scale better than stateful ones?">
+Any stateless instance can serve any request, so the load balancer can route freely, auto-scaling can add or kill instances at any time, and a crash loses nothing. Stateful services need sticky routing, state migration on scale-in and careful failover. The state does not disappear; it moves to a dedicated store (DB, Redis) that is built to scale and replicate.
+</QA>
+
+<QA q="What is Amdahl's law and why does it matter in system design?">
+It says the speedup from parallelism is capped by the serial part of the work: `1 / ((1 - p) + p / N)`. If 10% of the work is serial, you never get more than 10x, however many machines you add. In design terms: find the serialised piece (single writer, global lock, central coordinator) and remove or partition it, otherwise adding servers stops helping.
+</QA>
+
+<Callout type="key">
+Scalability = **more load, more resources, same performance**. In interviews, start simple, name the bottleneck at each stage, scale out with stateless services, cache and replicate reads, shard writes, go async, and mention the trade-offs: consistency, latency, cost and complexity.
+</Callout>

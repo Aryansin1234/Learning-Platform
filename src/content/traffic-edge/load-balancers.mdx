@@ -1,0 +1,272 @@
+export const meta = {
+  title: 'Load Balancers',
+  summary: 'The traffic cop in front of your servers: spreads requests, routes around failures and lets you scale out.',
+  level: 'Core',
+  tags: ['L4', 'L7', 'health checks', 'sticky sessions', 'HAProxy', 'Envoy', 'ALB', 'NLB'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A load balancer sits between clients and a pool of servers and decides, request by request, which healthy server should answer. It buys you **availability** (a dead server stops getting traffic), **scalability** (add servers behind it) and **performance** (no single box gets hammered).
+</Callout>
+
+## Definition
+
+A **load balancer (LB)** is a system (hardware, software or cloud-managed service) that sits between clients and servers and distributes incoming traffic across multiple backend servers.
+
+Its three jobs:
+
+- **Availability**: if one server fails, traffic shifts to the others.
+- **Scalability**: handle more requests by adding servers behind the same address.
+- **Performance**: keep response times low by not overloading any one server.
+
+```mermaid
+%% Clients hit one address; the LB fans out to healthy servers only
+flowchart LR
+  U1([Browser]) --> LB
+  U2([Mobile app]) --> LB
+  U3([Partner API]) --> LB
+  LB{{Load balancer}} --> S1[App server 1]
+  LB --> S2[App server 2]
+  LB --> S3[App server 3]
+  LB -. health check fails .-x S4[App server 4]
+  classDef down stroke-dasharray: 4 4,opacity:0.55
+  class S4 down
+```
+
+## Types of load balancers
+
+### By OSI layer
+
+<Compare items={[
+  { title: 'Layer 4 · Transport', tagline: 'Routes on IP address + port', points: ['Sees TCP/UDP packets, not HTTP', 'Very fast, low overhead, handles millions of connections', 'Cannot route by URL, header or cookie', 'Examples: AWS NLB, HAProxy (TCP mode), Google Maglev'] },
+  { title: 'Layer 7 · Application', tagline: 'Routes on HTTP headers, cookies, path, hostname', points: ['Understands the request: `/api/payments` → payment service', 'Can terminate TLS, cache, compress, rewrite', 'More CPU per request, a bit slower', 'Examples: AWS ALB, Nginx, Envoy, Traefik'] },
+]} />
+
+### By deployment type
+
+| Type | What it is | Examples | When to pick |
+| --- | --- | --- | --- |
+| Hardware | Dedicated appliances | F5 BIG-IP, Citrix NetScaler | Legacy data centres, extreme throughput, compliance |
+| Software | Runs on your own servers or containers | HAProxy, Nginx, Envoy, Traefik | Full control, open source, Kubernetes |
+| Cloud-managed | Fully operated by the provider | AWS ALB/NLB, Azure Load Balancer, GCP Cloud Load Balancing | Default choice in the cloud, no ops overhead |
+
+### By scope
+
+- **Internal LB**: balances traffic inside a VPC or private network (microservices, database read pools).
+- **External LB**: faces the internet and handles public traffic.
+- **Global LB (GSLB)**: routes across regions using DNS (Route 53, Cloudflare) or anycast IPs (Google Cloud, AWS Global Accelerator).
+
+```mermaid
+%% Global → regional → internal: load balancing happens at every tier
+flowchart TB
+  user([User in Mumbai]) --> GLB{{Global LB · DNS / anycast}}
+  GLB -->|closest healthy region| R1
+  GLB -.->|failover| R2
+  subgraph R1 [ap-south-1]
+    ELB1{{External L7 LB}} --> API1[API pods]
+    API1 --> ILB1{{Internal LB}} --> SVC1[Order service]
+  end
+  subgraph R2 [eu-west-1]
+    ELB2{{External L7 LB}} --> API2[API pods]
+  end
+```
+
+## Architecture and workflow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant D as DNS
+  participant L as Load balancer
+  participant S as Server 2
+  C->>D: Resolve example.com
+  D-->>C: LB IP address
+  C->>L: HTTPS request
+  Note over L: TLS termination, pick healthy server via algorithm
+  L->>S: Forward request
+  S-->>L: Response
+  L-->>C: Response
+```
+
+1. The **client** sends a request to `https://example.com`.
+2. **DNS** resolves the domain to the load balancer's IP.
+3. The **load balancer** looks at its pool: only servers passing **health checks** are eligible, then the **algorithm** picks one.
+4. Traffic is **routed** to that server.
+5. The **response** flows back through the LB to the client (or directly, in Direct Server Return mode used by some L4 LBs).
+
+<Walkthrough
+  title="One HTTPS request through an L7 load balancer"
+  height={300}
+  nodes={[
+    { id: 'client', label: 'Browser', sub: 'user in Pune', x: 9, y: 50, kind: 'client' },
+    { id: 'dns', label: 'DNS', sub: 'Route 53', x: 36, y: 14, kind: 'external' },
+    { id: 'lb', label: 'Load balancer', sub: 'ALB · L7', x: 40, y: 62, kind: 'lb' },
+    { id: 's1', label: 'App server 1', sub: '10.0.1.11', x: 84, y: 18, kind: 'service' },
+    { id: 's2', label: 'App server 2', sub: '10.0.2.12', x: 84, y: 52, kind: 'service' },
+    { id: 's3', label: 'App server 3', sub: 'failing /healthz', x: 84, y: 86, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'client', to: 'dns', label: 'resolve example.com', detail: 'The browser asks DNS for the IP of example.com. DNS returns the load balancer address, never a backend IP.' },
+    { from: 'dns', to: 'client', label: 'A 203.0.113.10', detail: 'The answer is cached for its TTL. Cloud LBs return several IPs, one per availability zone.' },
+    { from: 'client', to: 'lb', label: 'TLS handshake + GET /cart', detail: 'The browser opens a TLS connection to the LB. The LB holds the certificate and decrypts the request.' },
+    { from: 'lb', to: 's3', label: 'GET /healthz → timeout', tone: 'bad', detail: 'Health checks run all the time in the background. Server 3 failed three probes in a row, so it is out of the pool.' },
+    { from: 'lb', to: 'lb', label: 'pick: least connections', detail: 'Only servers 1 and 2 are eligible. Server 2 has fewer open connections, so the algorithm picks it.' },
+    { from: 'lb', to: 's2', label: 'GET /cart + X-Forwarded-For', detail: 'The LB forwards the request over a pooled connection, adding X-Forwarded-For so the app sees the real client IP.' },
+    { from: 's2', to: 'lb', label: '200 OK', tone: 'ok', detail: 'Server 2 answers. It never talks to the client directly.' },
+    { from: 'lb', to: 'client', label: '200 OK (encrypted)', tone: 'ok', detail: 'The LB re-encrypts the response on the client’s TLS session. To the user, example.com is one machine.' },
+  ]}
+/>
+
+## Load balancing algorithms
+
+| Algorithm | How it picks | Best for | Watch out |
+| --- | --- | --- | --- |
+| Round robin | Next server in rotation | Similar servers, short requests | Ignores how busy servers are |
+| Weighted round robin | Rotation, but bigger servers get more turns | Mixed instance sizes, canary traffic | Weights are static |
+| Least connections | Server with fewest active connections | Long-lived connections (WebSockets, DB) | Needs connection tracking |
+| IP hash | `hash(client IP) % N` | Stickiness without cookies | Remaps most clients when N changes |
+| Power of two choices | Pick 2 at random, take the less loaded | Large fleets, many LB instances | Slightly random, by design |
+| Consistent hashing | Hash ring, see Consistent Hashing | Caches, sharded backends | Needs virtual nodes for balance |
+
+Try it. Switch algorithms, click a server to fail its health check, and watch how traffic redistributes. Notice how **IP hash** reshuffles clients when a server disappears, while **least connections** reacts to slow requests.
+
+<LoadBalancerSim />
+
+## Key features
+
+- **Health checks**: periodic probes (TCP connect, `GET /healthz`) mark servers healthy or unhealthy. Tune interval, timeout and the healthy/unhealthy thresholds.
+- **TLS termination**: decrypt HTTPS at the LB so backends don't spend CPU on it. Re-encrypt to backends when you need end-to-end encryption.
+- **Sticky sessions (session affinity)**: keep a client on the same backend using a cookie or IP hash.
+- **Connection draining (deregistration delay)**: let in-flight requests finish before a server is removed during deploys.
+- **High availability**: run LBs in pairs (active-passive with a floating VIP, or active-active) so the LB is not itself a single point of failure.
+- **Cross-zone load balancing**: spread traffic evenly across all availability zones, not just per zone.
+
+```mermaid
+%% Health checks decide membership, not the algorithm
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy --> Suspect: 1 failed probe
+  Suspect --> Healthy: probe OK
+  Suspect --> Unhealthy: failures ≥ unhealthy threshold
+  Unhealthy --> Healthy: successes ≥ healthy threshold
+  Unhealthy --> [*]: instance terminated
+```
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'High availability and fault tolerance: failed servers are routed around',
+    'Horizontal scalability: add or remove servers without clients noticing',
+    'Security: backends stay hidden behind one public endpoint',
+    'Performance: TLS offload, caching and compression at the edge',
+  ]}
+  cons={[
+    'Single point of failure if the LB itself is not redundant',
+    'One extra network hop of latency',
+    'Complexity and cost, especially hardware appliances',
+    'Sticky sessions can unbalance load and complicate scaling',
+  ]}
+/>
+
+## Best practices
+
+- Always run **at least two LB nodes** (active-passive or active-active), or use a managed LB that does this for you.
+- Put an **auto-scaling group** behind the LB and let health checks gate new instances.
+- Enable **cross-zone load balancing** in multi-AZ deployments.
+- Terminate TLS at the LB, but keep **end-to-end encryption** (re-encrypt or mTLS) for sensitive traffic.
+- **Tune health checks** (interval, timeout, thresholds) to avoid flapping and false positives; check a real dependency-light endpoint.
+- Prefer **stateless backends** over sticky sessions; keep sessions in Redis or a token.
+- Enable **connection draining** so deploys don't drop in-flight requests.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix**: AWS ELB (ALB and NLB) in front of Zuul, its API gateway, which routes to thousands of microservices.
+- **Amazon.com**: on Black Friday, load balancers spread millions of requests per second across server clusters.
+- **Google**: Maglev, a software L4 LB using consistent hashing, fronts most Google services.
+- **Banking app**: an L7 LB routes `/api/payments` to the payment service and `/api/users` to the user service.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Kubernetes Gateway API** has replaced Ingress as the recommended way to describe L7 routing, and the community `ingress-nginx` controller was retired in 2026. Envoy Gateway, Istio, Cilium and cloud controllers all implement it.
+- **eBPF load balancing** (Cilium, Meta's Katran) does L4 balancing in the Linux kernel, skipping kube-proxy and iptables for much higher throughput.
+- **HTTP/3 and QUIC** at the edge: modern LBs terminate QUIC, so connection-ID based routing replaces 5-tuple routing for UDP.
+- **Power of two choices** and **least request** are now defaults in proxies like Envoy, because they behave well with many independent LB instances.
+- **AI gateways / LLM load balancing** route model calls by token cost, latency and provider quota, not just by connection count.
+</Callout>
+
+## Comparison with related concepts
+
+| | Load balancer | Reverse proxy | API gateway | CDN |
+| --- | --- | --- | --- | --- |
+| Main job | Spread traffic over many servers | Front one (or a few) servers | Manage APIs with policies | Serve cached content near users |
+| Typical layer | L4 or L7 | L7 | L7 | L7 at the edge |
+| Extras | Health checks, stickiness | Caching, TLS, compression | Auth, rate limits, transformation | Edge caching, DDoS absorption |
+| Content type | Dynamic | Dynamic and static | API calls | Mostly static |
+
+In practice the lines blur: Nginx and Envoy can be all of the first three at once.
+
+## Analogy
+
+<Callout type="analogy">
+A busy **restaurant**: the waiter (LB) seats guests (requests) at tables (servers). A broken table (unhealthy server) gets skipped. Regulars who want their usual table are sticky sessions. The head office deciding which branch you go to is the global load balancer.
+</Callout>
+
+## Interview questions
+
+<QA q="L4 vs L7 load balancer: what is the difference and when do you use each?">
+An **L4** LB routes on IP and port only. It never looks inside the payload, so it is extremely fast and protocol-agnostic (any TCP/UDP). An **L7** LB parses HTTP, so it can route by path, host, header or cookie, terminate TLS and apply policies.
+
+Use **L4** for raw throughput, non-HTTP protocols (databases, MQTT, gaming over UDP) or as the first tier. Use **L7** for microservice routing, canary releases by header, and anything that needs request awareness. Many systems chain them: L4 (NLB) → L7 (Envoy/ALB).
+</QA>
+
+<QA q="How does a load balancer detect an unhealthy server?">
+With **health checks**:
+
+- **Active**: the LB probes each backend every N seconds (TCP connect, or HTTP `GET /healthz` expecting 200). After X consecutive failures it is marked unhealthy; after Y successes it is back.
+- **Passive (outlier detection)**: the LB watches real traffic. Too many 5xx responses or timeouts eject the host for a while (Envoy outlier detection).
+
+A good health endpoint checks the process can serve, without failing just because a shared downstream is slow, which would take the whole fleet out at once.
+</QA>
+
+<QA q="What are sticky sessions, when do you need them and what are the drawbacks?">
+Sticky sessions pin a client to one backend, usually via an LB-set cookie or IP hash. You need them when the server keeps **in-memory session state** (legacy apps, some WebSocket setups, shopping carts held in memory).
+
+Drawbacks: uneven load (one server gets the heavy users), lost sessions when that server dies, and slower scale-in because you must drain users. The better fix is to make servers **stateless** and keep sessions in Redis or in a signed token.
+</QA>
+
+<QA q="How do you avoid the load balancer becoming a single point of failure?">
+- Run **multiple LB nodes**: active-passive with a floating virtual IP (keepalived/VRRP), or active-active behind DNS or anycast.
+- Use a **managed cloud LB**, which is already distributed across zones.
+- Deploy across **multiple AZs or regions**, with a global LB or DNS failover on top.
+- Keep LB config in code and monitor the LB tier itself.
+</QA>
+
+<QA q="What is the difference between a load balancer, an API gateway and a reverse proxy?">
+- **Reverse proxy**: sits in front of servers and forwards requests for them (TLS, caching, compression). It can front a single server.
+- **Load balancer**: a reverse proxy whose core job is **distributing** traffic across many servers with health checks.
+- **API gateway**: an L7 proxy specialised for APIs. It adds **auth, rate limiting, request transformation, versioning and analytics**.
+
+Nginx and Envoy can play all three roles; the difference is responsibility, not software.
+</QA>
+
+<QA q="How would you design a global load balancing system for a multi-region deployment?">
+1. **Entry**: GeoDNS (latency or geolocation routing) or **anycast** IPs so users reach the nearest point of presence.
+2. **Health**: each region exposes health; the global layer fails a region out automatically.
+3. **Regional tier**: an L4/L7 LB per region, cross-zone enabled, in front of auto-scaled services.
+4. **Data**: decide active-active (multi-region DB, conflict handling) vs active-passive (replicated standby).
+5. **Failover policy**: short DNS TTLs, or anycast to avoid DNS caching; keep capacity headroom so the surviving region can absorb the load.
+</QA>
+
+<QA q="Why is IP-hash load balancing a problem when servers are added or removed?">
+With `hash(ip) % N`, changing N changes the result for most clients. Nearly everyone gets re-routed, losing session affinity and warm caches. **Consistent hashing** (or Maglev hashing) fixes this so only about `1/N` of clients move.
+</QA>
+
+<Callout type="key">
+Load balancer = **traffic distributor with health awareness**. In interviews, always mention L4 vs L7, the algorithm you'd pick and why, health checks, and how you make the LB itself redundant.
+</Callout>

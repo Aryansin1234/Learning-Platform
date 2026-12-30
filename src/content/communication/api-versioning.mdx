@@ -1,0 +1,315 @@
+export const meta = {
+  title: 'API Versioning & Backward Compatibility',
+  summary: 'How to change an API without breaking the clients you cannot update: versioning schemes, additive changes, deprecation headers, protobuf rules and contract tests.',
+  level: 'Intermediate',
+  tags: ['versioning', 'backward compatibility', 'Stripe-Version', 'Sunset', 'Deprecation', 'protobuf', 'Pact', 'OpenAPI', 'expand-contract'],
+  order: 7,
+};
+
+<Callout type="tldr">
+Once an API has clients you do not control (mobile apps, partners, other teams), every change is a potential outage. The best strategy is to **avoid breaking changes**: only add things, and build clients as **tolerant readers**. When a break is unavoidable, ship it as a **new version** (in the URL, a header or a date like Stripe), run old and new side by side, announce the end with **`Deprecation` and `Sunset` headers**, and catch accidental breaks in CI with **schema diffs and contract tests**.
+</Callout>
+
+## Definition
+
+- **API versioning**: a way to let different clients use different, explicitly named variants of an API contract at the same time.
+- **Backward compatibility**: a new server version still works with **old clients**. This is the one that matters most for APIs.
+- **Forward compatibility**: an **old reader** keeps working when it receives data from a newer writer (it ignores fields it does not know). Important for events, messages and mobile apps.
+- **Breaking change**: any change that makes a correct, existing client fail or behave differently.
+
+## Why it matters
+
+- **You cannot force upgrades**: mobile app versions live on phones for years; partner integrations are updated once a year, if ever.
+- **Hyrum's law**: with enough users, every observable behaviour (field order, error text, timing) will be depended on by somebody.
+- Breaking a public API costs revenue and trust; breaking an internal one causes cascading incidents across teams.
+- Interviewers want to hear that you think about **evolution and migration**, not only the first version.
+
+## Breaking vs non-breaking changes
+
+| Change | Breaking? | Why |
+| --- | --- | --- |
+| Add a new endpoint or resource | No | Old clients never call it |
+| Add an optional request parameter | No | Old clients do not send it; server uses a default |
+| Add a field to a response | Usually no | Safe if clients ignore unknown fields (tolerant reader) |
+| Add a new enum value in a response | Often yes | Clients with exhaustive `switch` statements crash; document enums as open |
+| Make an optional request field required | Yes | Old requests now fail validation |
+| Remove or rename a field | Yes | Clients reading it get null or crash |
+| Change a field's type or format (`int` to `string`, cents to dollars) | Yes | Parsing or meaning breaks |
+| Change default behaviour, status codes or error shapes | Yes | Client logic depends on them |
+| Tighten validation or rate limits | Often yes | Previously valid requests fail |
+
+## Versioning strategies
+
+| Strategy | Example | Used by | Pros | Cons |
+| --- | --- | --- | --- | --- |
+| URI path | `GET /v2/orders/42` | Google APIs, Twitter/X, many REST APIs | Obvious, easy routing and caching, visible in logs | Version is part of resource identity; tempts big-bang rewrites |
+| Custom header | `Api-Version: 2` or `X-GitHub-Api-Version: 2022-11-28` | GitHub | Clean URLs, per-request choice | Invisible in a browser, easy to forget, caches need `Vary` |
+| Query parameter | `?api-version=2024-05-01` | Azure | Easy to try in a browser | Mixes versioning with filtering, caching quirks |
+| Media type (content negotiation) | `Accept: application/vnd.acme.order.v2+json` | Older GitHub API | Most 'RESTful', versions each representation | Complex for clients and tooling |
+| Date-based, pinned per account | `Stripe-Version: 2024-09-30.acacia` | Stripe | Clients pinned automatically, upgrade when ready, tiny frequent changes | Server must keep transformation code for every old version |
+| No versions (evolve only) | `@deprecated` fields in a schema | GraphQL APIs (GitHub, Shopify) | One contract, no forks | Needs discipline and usage tracking per field |
+
+There is no single right answer. Many APIs combine a **coarse major version in the path** (`/v1`) that almost never changes with **additive evolution** inside it.
+
+### Stripe's date-based versions
+
+Stripe is the classic reference for versioning done well:
+
+- Each version is a **date** (now with a release name, like `2025-03-31.basil`).
+- The first API call from a new account **pins** its default version. Old integrations keep getting exactly the behaviour they were built against, forever unless they upgrade.
+- A request can override the pin with the **`Stripe-Version`** header, which is how you test an upgrade safely. Webhook endpoints can pin their own version too.
+- Internally, the code only implements the **latest** API. Each breaking change ships with a small **version change module** that knows how to turn the new shape back into the old one. For an old client, responses are passed backwards through the chain of modules, newest to oldest, until they match the pinned date.
+- Since `2024-09-30.acacia`, Stripe releases **monthly versions with no breaking changes** and groups breaking changes into **two named major releases a year** (Acacia, Basil, Clover, ...).
+
+<Walkthrough
+  title="A pinned old client hits a gateway with a version transformation layer"
+  height={320}
+  nodes={[
+    { id: 'client', label: 'Partner app', sub: 'built in 2023', x: 10, y: 40, kind: 'client' },
+    { id: 'gw', label: 'API gateway', sub: 'auth + routing', x: 34, y: 40, kind: 'edge' },
+    { id: 'reg', label: 'Version registry', sub: 'supported + sunset', x: 34, y: 86, kind: 'db' },
+    { id: 'ver', label: 'Version layer', sub: 'change modules', x: 61, y: 40, kind: 'service' },
+    { id: 'core', label: 'Charges API', sub: 'latest only', x: 88, y: 40, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'client', to: 'gw', label: 'POST /v1/charges + Acme-Version', detail: 'The partner sends `Acme-Version: 2023-10-16`, the date it integrated against. Without the header, the gateway would use the version pinned on the account.' },
+    { from: 'gw', to: 'reg', label: 'lookup 2023-10-16', detail: 'The gateway checks that this version still exists and reads its lifecycle: deprecated, with a sunset date set.' },
+    { from: 'reg', to: 'gw', label: 'supported, sunset 2027-03-31', tone: 'warn', detail: 'Still served, but scheduled for removal. The gateway remembers to add deprecation headers to the response.' },
+    { from: 'gw', to: 'ver', label: 'request + version=2023-10-16', detail: 'The request moves to the transformation layer along with the version it must look like.' },
+    { from: 'ver', to: 'ver', label: 'upgrade request: card -> payment_method', detail: 'Request changes are applied oldest to newest. Here an old `card` parameter is mapped to the newer `payment_method` field.' },
+    { from: 'ver', to: 'core', label: 'POST /charges (current schema)', detail: 'The core service only knows the latest contract. It has no if-version branches in its business logic.' },
+    { from: 'core', to: 'ver', label: '200 Charge (latest shape)', tone: 'ok', detail: 'The response uses today’s field names and structure.' },
+    { from: 'ver', to: 'ver', label: 'downgrade: newest -> 2023-10-16', detail: 'Each version change module since 2023-10-16 is reversed in turn, for example re-adding a removed field and renaming `amount_details` back.' },
+    { from: 'ver', to: 'gw', label: '200 Charge (2023-10-16 shape)', tone: 'ok', detail: 'The body is now exactly what this client was built to parse.' },
+    { from: 'gw', to: 'client', label: '200 + Deprecation + Sunset', tone: 'ok', detail: 'The client gets a working response plus machine-readable notice that this version will be turned off, with a link to the migration guide.' },
+  ]}
+/>
+
+## Design for compatibility first
+
+### Additive changes and the tolerant reader
+
+The cheapest version is the one you never create.
+
+- **Add, never change or remove**: new fields, new endpoints, new optional parameters.
+- **Tolerant reader** (Martin Fowler's term, related to Postel's robustness principle): clients **ignore unknown fields**, do not depend on field order, read only what they need, and handle unknown enum values with a default branch.
+- **Server defaults** for new request parameters keep old requests meaning the same thing.
+- **Do not leak internals**: every field you expose is a promise. Start small.
+- **Treat enums as open** and document it.
+
+### Expand and contract for APIs
+
+When you must replace something (rename `name` into `first_name` and `last_name`), do it in phases instead of one breaking release.
+
+```mermaid
+%% Expand-contract: old and new live side by side until usage of the old one is zero
+flowchart LR
+  A["Step 1, expand: add first_name + last_name, keep name"] --> B["Step 2, migrate: SDKs, docs, partners move to new fields"]
+  B --> C["Step 3, deprecate: mark name deprecated, send Deprecation + Sunset"]
+  C --> D["Step 4, measure: track who still reads or sends name"]
+  D -->|"usage is zero or sunset date reached"| E["Step 5, contract: remove name"]
+  D -->|"still in use"| B
+```
+
+The same idea applies to databases (expand-contract migrations) and events. The key step is **measuring** real usage per field or version before removing anything.
+
+## Deprecation and sunset
+
+```mermaid
+%% Lifecycle of an API version or endpoint
+stateDiagram-v2
+  [*] --> Active
+  Active --> Deprecated: successor released, Deprecation header sent
+  Deprecated --> Sunset: Sunset date reached
+  Sunset --> [*]: returns 410 Gone
+  Deprecated --> Deprecated: reminders, usage tracking
+```
+
+Two standard response headers make deprecation machine-readable:
+
+```http
+HTTP/1.1 200 OK
+Deprecation: @1767225599
+Sunset: Wed, 31 Mar 2027 23:59:59 GMT
+Link: <https://developer.acme.com/migrate/2025>; rel="deprecation"; type="text/html"
+```
+
+- **`Deprecation`** (RFC 9745, March 2025): when the resource was or will be deprecated, as a structured date (`@` + Unix seconds). It does not change behaviour; it is a hint.
+- **`Sunset`** (RFC 8594, 2019): the HTTP date after which the resource is expected to stop working. It must not be earlier than the deprecation date.
+- **`Link` with `rel="deprecation"`** points to human-readable migration docs.
+
+A good deprecation policy:
+
+- Publish a **minimum support window** (for example 12 to 24 months for public APIs).
+- **Email owners** of API keys still using the old version, based on actual traffic.
+- Run **brownouts**: short, announced periods where the old version fails, so forgotten integrations surface before the final date.
+- After sunset, return **`410 Gone`** with a body pointing to the migration guide rather than a confusing `404`.
+
+## Protobuf and gRPC compatibility rules
+
+Protobuf identifies fields by **number**, not name, which gives you strong compatibility if you follow the rules:
+
+```protobuf
+message Order {
+  reserved 4, 7;                    // numbers of deleted fields, never reuse
+  reserved "discount_code";         // old names, so JSON mapping stays safe
+  string order_id = 1;
+  int64 total_cents = 2;
+  OrderStatus status = 3;
+  string currency = 5;              // added later: old readers ignore it
+  repeated LineItem items = 6;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;     // zero value must be a safe default
+  ORDER_STATUS_PAID = 1;
+  ORDER_STATUS_SHIPPED = 2;
+}
+```
+
+- **Never change a field's number**, and **never reuse** the number of a deleted field. Mark it `reserved`.
+- **Adding fields is safe**: old readers skip unknown fields (and keep them when re-serialising).
+- **Renaming** a field is safe for binary, but breaks ProtoJSON and code that uses the name. Treat it as breaking for public APIs.
+- **Changing types** is breaking, apart from a few wire-compatible pairs you should still avoid.
+- **Moving a field into or out of a `oneof`** is not safe.
+- Enums need a **zero value** like `UNSPECIFIED`, and readers must handle unknown values.
+- Put the major version in the **package name** (`acme.orders.v1`, then `v2` alongside it), as Google's API guidelines recommend.
+- Run **`buf breaking`** in CI to compare every change against the last released schema.
+
+## Contract testing with Pact
+
+Schema diffs catch structural breaks. **Consumer-driven contract tests** catch the case where the provider still matches its schema but changed something a specific consumer relies on.
+
+```mermaid
+%% Consumer-driven contract testing: consumers publish expectations, providers verify them before deploying
+sequenceDiagram
+  autonumber
+  participant C as Web app consumer
+  participant B as Pact Broker
+  participant P as Order API provider
+  C->>C: Unit test against Pact mock server
+  C->>B: Publish pact: GET /orders/42 needs id, status, total
+  P->>B: Fetch pacts for all consumers
+  P->>P: Replay each interaction against the real provider
+  P->>B: Publish verification result
+  C->>B: can-i-deploy web-app to production?
+  B-->>C: Yes, verified against the deployed provider version
+```
+
+- The **consumer** writes tests that describe the requests it makes and the response fields it needs. Pact records them as a **pact file**.
+- The **provider** CI downloads all consumers' pacts and replays them against itself. If a change breaks any consumer, the provider build fails before release.
+- **`can-i-deploy`** checks the broker's matrix of verified versions before each deploy.
+- Pact works best between teams in one organisation. For public APIs, rely on OpenAPI or Protobuf diffs plus usage data.
+
+## OpenAPI as the contract
+
+- Keep an **OpenAPI** document as the source of truth, either written first (design-first) or generated from code, and check it in.
+- Run a **breaking-change diff** (for example `oasdiff`) in CI against the last released spec.
+- Generate **SDKs, docs, mocks and validation** from it so they cannot drift.
+- Mark deprecated operations and fields with `deprecated: true`.
+
+## Advantages and disadvantages of explicit versions
+
+<ProsCons
+  pros={[
+    'Old clients keep working while new ones get improvements',
+    'Clear communication: clients know exactly what contract they use',
+    'Lets you fix design mistakes that additive changes cannot',
+    'Per-account pinning (Stripe style) makes upgrades opt-in and testable',
+  ]}
+  cons={[
+    'Every live version is code to maintain, test and secure',
+    'Major path versions tend to become big-bang rewrites that nobody migrates to',
+    'Fragmented documentation and SDKs',
+    'Clients still eventually have to migrate, which costs them time',
+  ]}
+/>
+
+## Best practices
+
+- Prefer **additive evolution**; version only for real breaking changes.
+- Pick **one** versioning scheme and use it consistently across the API.
+- Keep **business logic on the latest version only**; translate old versions at the edge.
+- **Measure usage** per version and per field before deprecating, and track who the callers are.
+- Communicate with **`Deprecation` and `Sunset` headers**, changelogs, emails and brownouts.
+- Automate compatibility checks: **`oasdiff`**, **`buf breaking`**, GraphQL schema checks, and **Pact** for internal consumers.
+- Document **enums as open**, make clients tolerant readers, and give SDKs a sane default version.
+- Version **events and webhooks** too; they are APIs with even less control over readers.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **Stripe**: date-based versions pinned per account, the `Stripe-Version` header for testing upgrades, and twice-yearly major releases since 2024.
+- **GitHub REST API**: moved from media-type versioning (`application/vnd.github.v3+json`) to a date header, `X-GitHub-Api-Version: 2022-11-28`. Its GraphQL API evolves with field deprecations instead of versions.
+- **Azure**: every request carries `?api-version=YYYY-MM-DD`, and each service publishes the versions it supports.
+- **Google Cloud APIs**: major version in the path and package (`v1`, `v1beta1`), with Protobuf compatibility rules described in Google's API Improvement Proposals.
+
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+
+- **RFC 9745 (March 2025)** standardised the `Deprecation` response header and the `deprecation` link relation, complementing the `Sunset` header from RFC 8594. Gateways and API platforms are starting to emit both.
+- **Stripe's release model** (since `2024-09-30.acacia`) combines safe monthly versions with twice-yearly named majors: Acacia, Basil, Clover, Dahlia and Endive so far. It has become a reference for SaaS APIs.
+- **OpenAPI 3.2 (September 2025)** is backward compatible with 3.1 and adds hierarchical tags, streaming responses, and support for the `QUERY` method. Overlays and Arazzo (multi-step workflows) are maturing alongside it.
+- **Protobuf Editions** let schemas change individual feature defaults over time instead of a hard proto2 to proto3 jump. Buf's `buf breaking` checks have become a common CI gate.
+- **AI agents as API clients**: agents calling APIs through tool protocols depend heavily on accurate, stable schemas, which raises the cost of silent breaking changes.
+
+</Callout>
+
+## Comparison with related concepts
+
+| | API versioning | Feature flags | Schema registry compatibility |
+| --- | --- | --- | --- |
+| Controls | Which contract a client sees | Which behaviour a user sees | Which message schemas producers may publish |
+| Audience | External or internal API clients | End users, cohorts | Producers and consumers of events |
+| Lifetime | Months to years | Days to weeks | Life of the topic |
+| Typical tool | Gateway, version modules, path routing | LaunchDarkly, Unleash, OpenFeature | Confluent Schema Registry, Apicurio, Buf Schema Registry |
+
+## Analogy
+
+<Callout type="analogy">
+An API is like a **power socket**. You can make the power station bigger, greener and cheaper without anyone noticing, as long as the socket shape stays the same (additive changes). If you must change the plug, you sell adapters (version transformation layer), announce the date the old sockets will be removed (Sunset), and keep both kinds in the wall for a long time.
+</Callout>
+
+## Interview questions
+
+<QA q="What counts as a breaking API change?">
+Anything that makes an existing, correct client fail or behave differently: removing or renaming fields or endpoints, changing types or units, making optional inputs required, tightening validation, changing defaults, status codes or error formats, and adding enum values that clients do not handle. Adding endpoints, optional parameters and response fields is non-breaking **if** clients are tolerant readers.
+</QA>
+
+<QA q="URI versioning vs header versioning: which would you choose?">
+**URI versioning** (`/v1/...`) is visible, trivial to route at a gateway and cache-friendly. It suits public APIs where clarity matters. **Header versioning** keeps URLs stable and allows fine-grained or date-based versions, but is easy to forget and needs `Vary` for caches.
+
+A practical answer: a **major version in the path** that changes very rarely, plus **additive evolution** inside it. For APIs with many paying integrators, consider **date-based pinned versions** like Stripe, which make upgrades opt-in per account.
+</QA>
+
+<QA q="How does Stripe support hundreds of old API versions without hundreds of code paths?">
+Business logic only implements the **latest** version. Each breaking change ships with a **version change module** that describes how to transform the new response (and request) into the old shape. When a request arrives pinned to an old date, the request is upgraded to the current shape, handled, and the response is passed backwards through each module, newest to oldest, until it matches that date. Accounts are pinned to their first version, and the `Stripe-Version` header overrides it for testing.
+</QA>
+
+<QA q="How do you safely remove a field from a public API?">
+1. **Expand**: add the replacement and document it.
+2. **Deprecate**: mark the old field deprecated in the spec, send `Deprecation`, `Sunset` and a `Link` to migration docs.
+3. **Measure**: log which clients still read or send the field.
+4. **Communicate**: email those owners, run brownouts before the date.
+5. **Contract**: remove it after the sunset date (or only in the next major version), returning clear errors.
+</QA>
+
+<QA q="What are the compatibility rules for Protobuf schemas?">
+Never change or reuse field **numbers**; mark deleted ones (and names) as `reserved`. Adding fields is safe because unknown fields are skipped. Do not change field types, move fields in or out of a `oneof`, or rename fields used in JSON mapping. Enums need a zero `UNSPECIFIED` value and readers must handle unknown values. Put the major version in the package (`orders.v1`), and enforce all this with `buf breaking` in CI.
+</QA>
+
+<QA q="What is consumer-driven contract testing and when is it useful?">
+Each **consumer** writes tests declaring the requests it makes and the response fields it relies on; Pact turns them into a contract file published to a broker. The **provider** replays all consumers' contracts against itself in CI, so a change that breaks any real consumer fails the provider's build. `can-i-deploy` checks compatibility before release. It is most useful for **internal microservices** where you know the consumers; for public APIs, use schema diffs and usage analytics instead.
+</QA>
+
+<QA q="What is the tolerant reader pattern?">
+Clients read only the fields they need, **ignore unknown fields**, do not rely on field order, and handle unexpected enum values with a safe default. It lets servers add fields and values without breaking anyone, and it is what makes 'additive changes are non-breaking' actually true. Strict schema validation that rejects unknown fields on the client side defeats it.
+</QA>
+
+<Callout type="key">
+Compatibility is cheaper than versioning: **add, do not change**, and make clients **tolerant readers**. When you must break, version explicitly, keep business logic on the latest version and **translate old versions at the edge**, announce with **`Deprecation` and `Sunset`**, measure usage before removing anything, and let **`oasdiff`, `buf breaking` and Pact** catch breaks in CI.
+</Callout>

@@ -1,0 +1,281 @@
+export const meta = {
+  title: 'Hybrid & Multi-cloud',
+  summary: 'Run workloads across on-premises data centres and more than one public cloud, and understand what that buys you and what it costs.',
+  level: 'Advanced',
+  tags: ['hybrid cloud', 'multi-cloud', 'disaster recovery', 'egress', 'data gravity', 'Anthos', 'Azure Arc', 'EKS Anywhere', 'interconnect', 'federation'],
+  order: 9,
+};
+
+<Callout type="tldr">
+**Hybrid cloud** combines on-premises infrastructure with public cloud; **multi-cloud** uses two or more public cloud providers. Teams do it for **compliance, resilience, avoiding lock-in, best-of-breed services or because of acquisitions**. The bill comes as **egress fees, duplicated tooling, harder networking and identity, and a lowest-common-denominator design**. Most successful setups keep each workload mostly in one place and use a second environment for specific reasons, such as disaster recovery.
+</Callout>
+
+## Definition
+
+- **Hybrid cloud**: on-premises data centres or edge sites plus one or more public clouds, connected and managed as one estate.
+- **Multi-cloud**: workloads spread over two or more public clouds (AWS, Azure, Google Cloud, Oracle, others), with or without on-premises.
+- **Polycloud / best of breed**: each workload runs on the cloud that suits it best (analytics on BigQuery, identity on Entra ID, core apps on AWS), without trying to make any single app portable.
+- **Portable multi-cloud**: the same application can run on several clouds, usually through Kubernetes and Terraform.
+
+```mermaid
+%% Hybrid connects on-prem to cloud; multi-cloud spans providers
+flowchart LR
+  subgraph ONP [On-premises data centre]
+    MF["Mainframe, core banking"]
+    K1[Kubernetes cluster]
+  end
+  subgraph AWS [AWS]
+    EKS[EKS services]
+    RDS[(Aurora)]
+  end
+  subgraph GCP [Google Cloud]
+    BQ[(BigQuery analytics)]
+    GKE[GKE standby]
+  end
+  ONP <-->|"Direct Connect (private)"| AWS
+  AWS <-->|"cross-cloud interconnect or VPN"| GCP
+  ONP <-->|"Cloud Interconnect"| GCP
+  MGMT{{"Common layer: Terraform, Kubernetes, identity federation, observability"}} -.-> ONP & AWS & GCP
+```
+
+## Why organisations do it
+
+| Motivation | Example | Is it a good reason? |
+| --- | --- | --- |
+| **Compliance and data residency** | Patient data must stay in-country or on-premises | Often a hard requirement |
+| **Resilience** | Survive a full provider outage, not only a region outage | Valid for critical systems, but expensive |
+| **Avoiding lock-in / negotiating leverage** | Keep the option to move | Usually cheaper to accept some lock-in and keep an exit plan |
+| **Best-of-breed services** | Google for data and AI, Azure for Microsoft workloads | Common and practical |
+| **Mergers and acquisitions** | Acquired company runs on a different cloud | Very common; migration takes years |
+| **Latency and edge** | Factories, stores, telco sites need local compute | Hybrid or edge is the only option |
+| **Existing investment** | Data centre lease and hardware still paid for | Valid during a transition |
+
+## Costs and challenges
+
+- **Egress fees**: moving data out of a cloud is charged per GB, while ingress is usually free. Chatty cross-cloud calls or replicating large datasets get expensive fast.
+- **Data gravity**: large datasets attract the apps and services that use them. Moving compute away from data adds latency and egress, so the data usually decides where workloads live.
+- **Duplicated skills and tooling**: different IAM models, networking, consoles, quotas and failure modes; teams must learn each.
+- **Lowest common denominator**: to stay portable you avoid managed services (DynamoDB, Spanner, Cosmos DB) and run more yourself, giving up the main benefit of cloud.
+- **Networking complexity**: overlapping CIDRs, routing, DNS, firewall rules and private connectivity across providers.
+- **Security and identity**: more control planes to secure, policies to keep in sync, and audit logs to correlate.
+- **Testing DR**: an untested standby in another cloud is usually broken when you need it.
+
+## Patterns
+
+### Active-passive DR across clouds
+
+The primary runs in one cloud; a smaller **warm standby** runs in another with data replicated asynchronously. On failure, the standby is promoted and DNS sends users to it.
+
+```mermaid
+%% Warm standby in a second cloud with DNS failover
+flowchart LR
+  U([Users]) --> DNS{{"DNS failover routing"}}
+  DNS -->|"PRIMARY, healthy"| AWS["AWS: EKS + Aurora PostgreSQL"]
+  DNS -.->|"SECONDARY, on failure"| GCP["GCP: GKE scaled down + PostgreSQL replica"]
+  AWS -->|"async replication (CDC / logical)"| GCP
+  HC[Health checks] --> AWS
+  HC --> GCP
+  HC --> DNS
+```
+
+### Cloud bursting
+
+Steady load runs on-premises (or on one cloud); when demand exceeds capacity, extra work overflows to public cloud. Works best for **stateless batch or compute jobs** (rendering, simulations, CI) where data can be shipped with the job. It is hard for interactive apps because of data gravity and latency.
+
+```mermaid
+%% Bursting: overflow to cloud when the local queue grows
+flowchart LR
+  JOBS[Job queue] --> SCHED{Local capacity free?}
+  SCHED -->|yes| ONP[On-prem cluster]
+  SCHED -->|no| CLOUD["Cloud spot instances"]
+  CLOUD --> OUT[(Results to object storage)]
+  ONP --> OUT
+```
+
+### Other patterns
+
+- **Partitioned by workload (polycloud)**: each app lives in one cloud; only integration traffic crosses. The most common and cheapest form.
+- **Data stays, compute moves**: keep regulated data on-premises, run stateless front ends in cloud and call back over private links.
+- **Active-active across clouds**: both serve traffic with multi-writer data. Rare, because it needs conflict-free data design and doubles operational load.
+- **SaaS control plane, customer data plane**: vendor runs management in its cloud, workloads run in the customer's cloud or data centre.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| **Kubernetes** | Common runtime across clouds and on-premises; manifests and Helm charts carry over |
+| **Google GKE Enterprise (formerly Anthos)** | Manage and configure GKE and attached clusters on other clouds and on-premises from one fleet |
+| **Azure Arc** | Project servers, Kubernetes clusters and data services anywhere into Azure management, policy and RBAC |
+| **EKS Anywhere / EKS Hybrid Nodes / Outposts** | Run EKS clusters on your hardware, attach on-premises nodes to a cloud EKS control plane, or have AWS hardware in your data centre |
+| **Azure Local / Google Distributed Cloud** | Provider-managed stacks on-premises or at the edge |
+| **Terraform / OpenTofu / Pulumi** | One workflow for provisioning all clouds, though resources are still provider-specific |
+| **Crossplane, Argo CD, Flux** | Kubernetes-native provisioning and GitOps across clusters |
+| **HashiCorp Vault, Consul, Cilium Cluster Mesh** | Secrets, service discovery and networking across environments |
+
+## Networking and identity
+
+### Connectivity
+
+- **Site-to-site IPsec VPN** over the internet: quick and cheap, limited bandwidth and variable latency.
+- **Dedicated private links**: AWS Direct Connect, Azure ExpressRoute, Google Cloud Interconnect, Oracle FastConnect. Higher bandwidth, predictable latency, usually lower egress rates.
+- **Cloud-to-cloud**: Google Cross-Cloud Interconnect, Oracle and Azure interconnect, or a neutral exchange such as Equinix Fabric or Megaport where all clouds meet.
+- Plan **non-overlapping IP ranges** early, and design **DNS** so names resolve across environments (conditional forwarding, Route 53 Resolver endpoints, Cloud DNS forwarding).
+
+### Identity federation
+
+- **People**: one identity provider (Entra ID, Okta, Google) with SAML or OIDC single sign-on into every cloud console and CLI, instead of separate users per cloud.
+- **Workloads**: avoid copying long-lived keys between clouds. Use **workload identity federation**: a pod in GKE or an AWS role presents a signed OIDC token, which the other cloud exchanges for short-lived credentials (GCP Workload Identity Federation, AWS IAM OIDC providers, Azure federated credentials). **AWS IAM Roles Anywhere** does the same with X.509 certificates for on-premises servers. **SPIFFE / SPIRE** gives workloads a cloud-neutral identity.
+
+## Failover walkthrough
+
+A warm standby on Google Cloud takes over when the AWS primary stops responding. DNS failover is automatic; promoting the database is a deliberate, one-way step, which many teams gate behind a human decision to avoid split brain.
+
+<Walkthrough
+  title="DR failover from AWS primary to GCP standby"
+  height={360}
+  nodes={[
+    { id: 'user', label: 'Users', sub: 'web and mobile', x: 9, y: 50, kind: 'user' },
+    { id: 'hc', label: 'Health checkers', sub: 'many locations', x: 36, y: 14, kind: 'edge' },
+    { id: 'dns', label: 'DNS', sub: 'failover records, TTL 60', x: 36, y: 62, kind: 'edge' },
+    { id: 'aws', label: 'AWS primary', sub: 'EKS + Aurora, us-east-1', x: 80, y: 22, kind: 'service' },
+    { id: 'gcp', label: 'GCP standby', sub: 'GKE + PG replica', x: 80, y: 80, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'aws', to: 'gcp', label: 'async replication (CDC)', detail: 'In normal operation, changes stream continuously from Aurora to a PostgreSQL replica on GCP. Replica lag defines how much data you could lose (RPO).' },
+    { from: 'hc', to: 'gcp', label: 'GET /health → 200', tone: 'ok', detail: 'The standby is checked too, so DNS never fails over to a site that is also down.' },
+    { from: 'hc', to: 'aws', label: 'GET /health → timeout (3x)', tone: 'bad', detail: 'Checks every 10 to 30 seconds from many locations. After the failure threshold is reached in most locations, the primary is marked unhealthy.' },
+    { from: 'hc', to: 'dns', label: 'primary record: Unhealthy', tone: 'warn', detail: 'The PRIMARY failover record stops being returned; DNS starts answering with the SECONDARY record.' },
+    { from: 'gcp', to: 'gcp', label: 'promote replica, scale GKE up', tone: 'warn', detail: 'A runbook, run from outside AWS, promotes the replica to read-write and scales the GKE deployments and node pools to full size.' },
+    { from: 'user', to: 'dns', label: 'A? api.example.com', detail: 'Once cached answers expire after the 60 second TTL, clients query again. Some clients cache longer than the TTL, which stretches recovery.' },
+    { from: 'dns', to: 'user', label: 'A 34.120.8.15 (SECONDARY)', detail: 'The answer now points at the Google Cloud load balancer.' },
+    { from: 'user', to: 'gcp', label: 'HTTPS GET /orders', detail: 'Requests reach the standby. The TLS certificate for api.example.com must already be deployed there.' },
+    { from: 'gcp', to: 'user', label: '200 OK', tone: 'ok', detail: 'Service is restored. Recovery time (RTO) is health-check detection plus TTL plus promotion and scale-up time.' },
+  ]}
+/>
+
+```mermaid
+%% Failover timeline: detection, DNS switch, promotion
+sequenceDiagram
+  autonumber
+  participant HC as Health checks
+  participant D as DNS
+  participant A as AWS primary
+  participant G as GCP standby
+  participant U as Users
+  A->>G: continuous async replication
+  HC->>A: probe fails 3 times
+  HC->>D: mark PRIMARY unhealthy
+  Note over G: promote replica, scale up
+  U->>D: resolve after TTL expiry
+  D-->>U: SECONDARY address
+  U->>G: requests served from GCP
+  Note over A,G: Later: rebuild AWS as replica, fail back in a planned window
+```
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Meets residency and regulatory rules that one cloud cannot',
+    'Survives a full provider outage when DR is built and tested',
+    'Use the best service from each provider',
+    'Negotiating leverage and a credible exit plan',
+    'Keeps existing on-premises investment useful during migration',
+  ]}
+  cons={[
+    'Egress fees and duplicated infrastructure cost',
+    'More skills, tooling, security policies and audit surfaces',
+    'Pushes designs towards self-managed, lowest-common-denominator services',
+    'Complex networking, DNS and identity across providers',
+    'DR across clouds is hard to keep tested and in sync',
+  ]}
+/>
+
+## Best practices
+
+- Start from a **specific requirement** (regulation, DR target, acquisition), not from 'avoid lock-in' in general.
+- Keep each workload **primarily in one place**; minimise chatty cross-cloud calls.
+- **Put data first**: decide where data lives, then place compute next to it.
+- Standardise the **common layer**: Terraform or OpenTofu, Kubernetes, GitOps, OpenTelemetry, a single identity provider, central logging and policy.
+- Use **private interconnects** for steady traffic and model **egress costs** before designing.
+- For DR, define **RTO and RPO**, automate failover runbooks, keep DNS and the runbook tooling independent of the primary cloud, and **run game days** regularly.
+
+## Real-world examples
+
+<Callout type="example">
+- **Banks and insurers** keep core ledgers on-premises or in a private cloud, and run digital channels and analytics in public cloud.
+- **Retail and manufacturing** run edge clusters in stores and factories (EKS Anywhere, Azure Local, Google Distributed Cloud) that sync with a central cloud.
+- **Enterprises after acquisitions** commonly end up on AWS and Azure at once and manage both with Terraform and Azure Arc or GKE Enterprise.
+- **Oracle Database@Azure, @Google Cloud and @AWS** run Oracle Exadata inside other providers' data centres, a sign of providers cooperating on multi-cloud.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Egress fee waivers for leaving**: Google Cloud (January 2024), then AWS and Microsoft Azure (March 2024) waived data transfer charges for customers moving data out to another provider, under regulatory pressure.
+- **EU Data Act**: in force from September 2025, it requires providers to make switching easier and to phase out switching charges entirely by January 2027.
+- **Provider-built cross-cloud links**: Google Cross-Cloud Interconnect connects directly to AWS, Azure and Oracle, and in late 2025 AWS and Google announced a jointly engineered private interconnect between their clouds (in preview).
+- **Hybrid Kubernetes from the providers**: Amazon EKS Hybrid Nodes (late 2024) attach on-premises servers to a cloud-managed EKS control plane; Azure Stack HCI was renamed **Azure Local** (late 2024).
+- **Sovereign cloud offerings** (AWS European Sovereign Cloud, Microsoft and Google sovereign options) are a new driver for hybrid designs in Europe.
+</Callout>
+
+## Comparison with related concepts
+
+| | Multi-region (one cloud) | Multi-cloud | Hybrid |
+| --- | --- | --- | --- |
+| Protects against | Region failure | Provider-wide failure, lock-in | Depends on design; mainly compliance and locality |
+| Same APIs and tools | Yes | No | No |
+| Managed services usable | All of them | Only provider-specific per side | Limited on-premises |
+| Complexity | Medium | High | High |
+| Typical use | Default for high availability | DR, best-of-breed, M&A | Regulated data, edge, legacy |
+
+Multi-region in one cloud covers the vast majority of availability needs at much lower complexity than multi-cloud.
+
+## Analogy
+
+<Callout type="analogy">
+Multi-cloud is like a company with **offices in buildings owned by different landlords**. If one landlord shuts the building, you can move staff to another, but only if desks, keys and phone lines are already set up there. Every move of boxes between buildings costs a courier fee (egress), and each landlord has different rules. Hybrid is keeping your **own head office** while renting extra floors when you need them.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between hybrid cloud and multi-cloud?">
+**Hybrid** combines private infrastructure (on-premises data centres, edge sites) with public cloud. **Multi-cloud** uses two or more public cloud providers. They often overlap: an enterprise can be hybrid and multi-cloud at the same time. The design questions are similar: connectivity, identity, consistent tooling and where data lives.
+</QA>
+
+<QA q="A CTO wants multi-cloud to avoid lock-in. How do you respond?">
+Ask what risk they want to reduce. Full portability means avoiding managed services, building on Kubernetes and self-run databases, duplicating skills, and paying egress, which often costs more than the lock-in it prevents. Alternatives: stay in one cloud with **multi-region** HA, keep an **exit plan** (IaC, containerised apps, data export tested), use open interfaces where cheap (Kubernetes, PostgreSQL, OpenTelemetry), and use a second cloud only for specific workloads or DR where the business case is clear.
+</QA>
+
+<QA q="How would you design DR from AWS to GCP?">
+1. Set **RTO and RPO** targets with the business.
+2. Replicate data asynchronously (database CDC or logical replication, object storage sync), monitoring lag.
+3. Keep a **warm standby** on GCP: same container images, infra in Terraform, small node pools ready to scale.
+4. Use **DNS failover** with health checks on both sites, short TTLs, certificates already deployed. Prefer DNS and runbook tooling that do not depend on the primary cloud.
+5. Automate promotion, but guard it against split brain (fence the old primary, often with a human approval).
+6. Test with regular failover drills and plan the **failback** path.
+</QA>
+
+<QA q="What is data gravity and why does it matter in multi-cloud designs?">
+Data gravity means large datasets attract the applications and services that use them, because moving data is slow and expensive (egress, bandwidth, latency, compliance). In multi-cloud, it means you should place compute next to data and avoid architectures where one cloud constantly queries data in another. It also makes migrations and DR harder: the larger the data, the earlier and more continuously it must be replicated.
+</QA>
+
+<QA q="How do workloads in one cloud authenticate to another without static keys?">
+With **workload identity federation**. The source workload gets a signed identity token from its own platform (a Kubernetes service account token, an AWS role session, an OIDC token from GitHub Actions). The target cloud is configured to trust that issuer and exchanges the token for **short-lived credentials** scoped to a role. GCP Workload Identity Federation, AWS IAM OIDC identity providers and Azure federated credentials all support this; **IAM Roles Anywhere** does it with X.509 certificates for servers outside AWS.
+</QA>
+
+<QA q="What networking options connect on-premises to cloud and clouds to each other?">
+- **IPsec VPN** over the internet: fast to set up, cheap, but limited throughput and variable latency.
+- **Dedicated interconnects**: Direct Connect, ExpressRoute, Cloud Interconnect, FastConnect, for steady high-bandwidth private traffic and often lower transfer rates.
+- **Cloud-to-cloud**: Google Cross-Cloud Interconnect, provider partnerships, or exchanges like Equinix Fabric and Megaport.
+
+Plan non-overlapping CIDRs, redundant links in separate locations, and cross-environment DNS resolution.
+</QA>
+
+<QA q="When does cloud bursting work and when does it not?">
+It works for **stateless, batch or compute-heavy** jobs whose inputs are small or already available in the cloud: rendering, simulations, CI builds, scientific workloads. It fails for **interactive, data-heavy** applications: latency between sites, egress for data access and keeping state consistent make overflow impractical. You also need the same images, security policies and network access ready in the cloud before the burst.
+</QA>
+
+<Callout type="key">
+Hybrid and multi-cloud are **tools for specific needs** (compliance, DR, acquisitions, best-of-breed), not defaults. In interviews, name the motivation, then cover data gravity and egress, connectivity, identity federation, a common tooling layer, and a tested DR plan with RTO and RPO.
+</Callout>

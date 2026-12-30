@@ -1,0 +1,276 @@
+export const meta = {
+  title: 'Fault Tolerance',
+  summary: 'Keeping a system working correctly when parts of it break, by detecting, isolating and recovering from failures.',
+  level: 'Core',
+  tags: ['redundancy', 'failover', 'replication', 'high availability', 'chaos engineering', 'circuit breaker', 'nines'],
+  order: 2,
+};
+
+<Callout type="tldr">
+A fault-tolerant system keeps operating correctly when hardware, software or network components fail. The recipe is always the same: **redundancy** so there is a spare, **detection** so you know something broke, **isolation** so the failure does not spread, and **recovery** so the system heals itself.
+</Callout>
+
+## Definition
+
+**Fault tolerance** is the ability of a system to continue operating correctly even when some of its components fail.
+
+It rests on three abilities:
+
+- **Detect**: notice a failure quickly (health checks, heartbeats, error rates).
+- **Isolate**: stop it spreading (bulkheads, circuit breakers, separate zones).
+- **Recover**: switch to a spare or repair automatically (failover, restart, replay).
+
+```mermaid
+%% Detect, isolate, recover: the fault tolerance loop
+flowchart LR
+  F(["Component fails"]) --> D["Detect: heartbeat / health check"]
+  D --> I["Isolate: remove from pool, open circuit"]
+  I --> R["Recover: failover, restart, re-replicate"]
+  R --> N(["Normal operation"])
+  N -. next failure .-> F
+```
+
+### Fault, error, failure
+
+- A **fault** is the root defect (a dead disk, a bug, a cut cable).
+- An **error** is the wrong internal state it causes.
+- A **failure** is when the user sees wrong or missing service.
+
+Fault tolerance stops faults from becoming failures.
+
+## Fault tolerance vs high availability
+
+<Compare items={[
+  { title: 'Fault tolerance', tagline: 'Zero visible impact', points: ['Keeps working through a failure with no interruption', 'Usually fully redundant, hot spares, lockstep or replicated state', 'Expensive: you pay for capacity that sits idle', 'Examples: aircraft flight control, RAID 1 mirror, synchronous DB replica'] },
+  { title: 'High availability', tagline: 'Minimal downtime', points: ['Recovers quickly, but a short blip is acceptable', 'Failover takes seconds to minutes', 'Cheaper: standby can be smaller or shared', 'Example: RDS Multi-AZ failover in about 60-120 seconds'] },
+]} />
+
+In practice the terms are often used loosely. Interviewers want to hear the difference: fault tolerance aims for **no interruption**, high availability aims for **little interruption**.
+
+## Measuring availability: the nines
+
+<KeyNumbers items={[
+  { value: '99%', label: '~3.65 days downtime / year' },
+  { value: '99.9%', label: '~8.77 hours downtime / year' },
+  { value: '99.99%', label: '~52.6 minutes downtime / year' },
+  { value: '99.999%', label: '~5.26 minutes downtime / year' },
+]} />
+
+### Series vs parallel availability
+
+How you connect components changes the total availability.
+
+```mermaid
+%% Series multiplies availability down; parallel multiplies failure down
+flowchart LR
+  subgraph S ["Series: all must work"]
+    direction LR
+    A1["LB 99.9%"] --> A2["App 99.9%"] --> A3["DB 99.9%"]
+  end
+  subgraph P ["Parallel: one is enough"]
+    direction TB
+    B1["Replica A 99.9%"]
+    B2["Replica B 99.9%"]
+  end
+```
+
+- **Series** (every component must be up): multiply availabilities. `0.999 × 0.999 × 0.999 ≈ 99.7%`. Each dependency **lowers** total availability.
+- **Parallel** (any one copy is enough): multiply the failure chances. `1 - (0.001 × 0.001) = 99.9999%`. Redundancy **raises** availability.
+
+This is why long chains of synchronous calls hurt and why redundancy at every tier helps. The parallel math assumes failures are **independent**; two replicas on the same rack or the same buggy config fail together.
+
+## Techniques for fault tolerance
+
+| Technique | How it helps | Example |
+| --- | --- | --- |
+| Redundancy | Spare components take over | RAID disks, multiple servers, dual power supplies |
+| Replication | Copies of data on several nodes | DB replicas, Kafka partitions with replication factor 3 |
+| Load balancing | Routes around unhealthy nodes | ALB health checks remove dead instances |
+| Failover | Standby is promoted when primary dies | AWS RDS Multi-AZ, Redis Sentinel |
+| Monitoring and self-healing | Detect and restart automatically | Kubernetes restarts crashed pods, auto-scaling replaces instances |
+| Checkpointing and rollback | Resume from last good state | Spark and Flink checkpoints, DB transaction logs |
+| Consensus | Replicas agree on one truth despite failures | Paxos, Raft (etcd), ZooKeeper (ZAB) |
+| Chaos testing | Break things on purpose to prove recovery works | Netflix Chaos Monkey, AWS Fault Injection Service |
+
+### Failover in action
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant App
+  participant DNS as DB endpoint (DNS)
+  participant P as Primary (AZ-a)
+  participant S as Standby (AZ-b)
+  App->>DNS: Connect to db.example
+  DNS-->>App: Primary IP
+  App->>P: Write
+  P->>S: Synchronous replication
+  S-->>P: Ack
+  P-->>App: Commit OK
+  Note over P: AZ-a outage
+  Note over S: Health monitor detects failure, promotes standby
+  DNS->>DNS: Point endpoint to standby
+  App->>DNS: Reconnect
+  DNS-->>App: Standby IP
+  App->>S: Write continues
+```
+
+Step through the same failover below, the way a managed database such as Amazon RDS Multi-AZ performs it.
+
+<Walkthrough
+  title="Primary database fails, standby takes over"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'App server', sub: 'connection pool', x: 9, y: 50, kind: 'service' },
+    { id: 'dns', label: 'DB endpoint', sub: 'DNS · TTL 5 s', x: 36, y: 18, kind: 'external' },
+    { id: 'mon', label: 'Health monitor', sub: 'control plane', x: 36, y: 82, kind: 'worker' },
+    { id: 'primary', label: 'Primary', sub: 'AZ-a · 10.0.1.20', x: 76, y: 22, kind: 'db' },
+    { id: 'standby', label: 'Standby', sub: 'AZ-b · 10.0.2.20', x: 76, y: 78, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'primary', label: 'INSERT INTO orders …', detail: 'Normal operation: the app resolved db.example to the primary and sends writes there.' },
+    { from: 'primary', to: 'standby', label: 'replicate WAL (sync)', detail: 'The primary ships the change to the standby in another availability zone before confirming.' },
+    { from: 'standby', to: 'primary', label: 'ack', tone: 'ok', detail: 'The standby has the change on disk, so no committed write can be lost if the primary dies now.' },
+    { from: 'primary', to: 'app', label: 'COMMIT OK', tone: 'ok', detail: 'Only now does the app see success.' },
+    { from: 'mon', to: 'primary', label: 'health probe → no reply', tone: 'bad', detail: 'AZ-a has an outage. The monitor misses several probes in a row and declares the primary dead. A single miss is not enough, to avoid flapping.' },
+    { from: 'mon', to: 'standby', label: 'promote to primary', detail: 'The standby finishes applying any received WAL, leaves recovery mode and starts accepting writes.' },
+    { from: 'mon', to: 'dns', label: 'db.example → 10.0.2.20', detail: 'The endpoint record is flipped to the new primary. The name the app uses never changes.' },
+    { from: 'app', to: 'dns', label: 'resolve db.example', tone: 'warn', detail: 'Old connections broke with errors. The pool reconnects, which forces a fresh DNS lookup.' },
+    { from: 'dns', to: 'app', label: 'A 10.0.2.20', detail: 'The short TTL means the app gets the new address within seconds. A typical RDS Multi-AZ failover takes about one to two minutes end to end.' },
+    { from: 'app', to: 'standby', label: 'retry INSERT (idempotent)', tone: 'ok', detail: 'The app retries the failed request with an idempotency key, so a write that may have landed is not applied twice.' },
+  ]}
+/>
+
+### Isolation patterns
+
+- **Circuit breaker**: stop calling a failing dependency for a while, return a fallback, then probe again.
+- **Bulkheads**: separate thread pools, connection pools or cells so one overloaded part cannot drain the rest.
+- **Timeouts and retries with backoff and jitter**: never wait forever, never retry in a synchronized storm.
+- **Graceful degradation**: turn off recommendations but keep checkout working.
+
+```mermaid
+%% Circuit breaker states
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure rate over threshold
+  Open --> HalfOpen: cool-down timer expires
+  HalfOpen --> Closed: trial requests succeed
+  HalfOpen --> Open: trial request fails
+```
+
+## Levels of fault tolerance
+
+- **Hardware**: redundant disks (RAID), power supplies, network cards, ECC memory.
+- **Software**: process supervisors, restarts, exception handling, checkpoints.
+- **Network**: multiple network paths, redundant switches and links, multi-homing, anycast.
+- **Application**: retries, idempotency, circuit breakers, fallbacks, replicated state, multi-region deployments.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Service keeps running through hardware, software and network failures',
+    'Protects revenue and user trust; meets SLAs',
+    'Self-healing reduces 3 a.m. pages and manual recovery',
+    'Forces clean designs: stateless services, idempotent operations',
+  ]}
+  cons={[
+    'Cost: redundant hardware and idle standby capacity',
+    'Complexity: replication, failover logic, consensus',
+    'CAP trade-offs: under partition you must choose consistency or availability',
+    'Hard to test: rare failures are hard to reproduce without chaos engineering',
+    'Failover itself can fail or cause split-brain if done wrong',
+  ]}
+/>
+
+## Best practices
+
+- **No single point of failure**: every tier (DNS, LB, app, cache, DB) has at least two of everything.
+- **Spread across zones and regions** so one datacenter outage is survivable.
+- **Automate recovery**: health checks, auto-scaling groups, Kubernetes controllers, automated DB failover.
+- Use **circuit breakers, timeouts and bulkheads** to contain failures.
+- Make operations **idempotent** so retries are safe.
+- Practice **chaos engineering** and game days; a failover you have never tested is a hope, not a plan.
+- **Static stability**: design so the system keeps working during a failure without needing to make changes (pre-provision capacity instead of launching instances in a crisis).
+- Monitor the **monitoring**: alerting that dies with the system is useless.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix Chaos Monkey**: randomly terminates production instances so engineers must build services that survive losing any server. Later tools (Chaos Kong) simulated losing a whole AWS region.
+- **Google Search**: queries are served from many datacenters; if one fails, traffic is shifted to others and users rarely notice.
+- **AWS RDS Multi-AZ**: a synchronous standby in another availability zone is promoted automatically if the primary fails.
+- **Airplanes**: multiple redundant hydraulic, electrical and flight-control systems, often triple redundant with voting, so no single failure brings the plane down.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Cell-based architecture**: AWS published guidance (2023) on splitting services into independent cells so a bad deploy or poison request only hits a fraction of customers. Slack and DoorDash have described similar moves.
+- **Static stability**: AWS Builders' Library popularised designing data planes that keep working when their control plane is down, now a common resilience review question.
+- **Managed chaos engineering**: AWS Fault Injection Service added a scenario library including AZ power interruption and cross-region connectivity tests; Azure Chaos Studio and open-source tools like LitmusChaos and Chaos Mesh cover Kubernetes.
+- **Zonal shift and autoshift**: Amazon Application Recovery Controller can move load balancer traffic away from an impaired availability zone, either on command or automatically.
+- **Resilience as code**: SLOs, error budgets and automated recovery runbooks checked into the repo and tested in CI.
+</Callout>
+
+## Comparison with related concepts
+
+| | Fault tolerance | High availability | Disaster recovery | Resilience |
+| --- | --- | --- | --- | --- |
+| Goal | No interruption when parts fail | Minimal downtime | Restore after a major disaster | Absorb and adapt to any stress |
+| Typical scope | Component or node | Service | Region or whole site | Whole system and organisation |
+| Measured by | Failures survived without impact | Uptime percentage | RTO and RPO | Recovery time, blast radius |
+| Example | RAID 1, synchronous replica | Multi-AZ with auto failover | Backups restored in another region | Cells, chaos testing, degradation |
+
+## Analogy
+
+<Callout type="analogy">
+A **car with multiple braking systems**. If the main hydraulic brakes fail, the second circuit still stops the car, and the handbrake is a last resort. The dashboard warning light is your monitoring. You do not stop driving because one circuit failed; you keep going safely and fix it later.
+</Callout>
+
+## Interview questions
+
+<QA q="What is fault tolerance?">
+The ability of a system to keep operating correctly when some components fail. It is achieved by **redundancy** (spares), **detection** (health checks, heartbeats), **isolation** (circuit breakers, bulkheads, separate zones) and **automatic recovery** (failover, restart, re-replication).
+</QA>
+
+<QA q="What is the difference between fault tolerance and high availability?">
+- **Fault tolerance**: zero visible impact. The system keeps working through the failure, usually with fully redundant, hot components.
+- **High availability**: minimal downtime. A short interruption during failover (seconds to minutes) is acceptable.
+
+Fault tolerance costs more because the spare capacity must be ready instantly. Most web systems target high availability and make specific critical paths fault tolerant.
+</QA>
+
+<QA q="How would you build a fault-tolerant system?">
+1. **Remove single points of failure**: at least two of every component, across multiple availability zones.
+2. **Replicate data** (synchronously for critical data, asynchronously elsewhere) and automate failover.
+3. **Load balance with health checks** so dead nodes are removed automatically.
+4. **Contain failures** with timeouts, retries with backoff, circuit breakers and bulkheads.
+5. Make writes **idempotent** so retries are safe.
+6. Use **consensus** (etcd, ZooKeeper) for leader election and config.
+7. **Monitor, alert and self-heal**; test it all with **chaos engineering**.
+</QA>
+
+<QA q="Give a real-world example of fault tolerance.">
+**Netflix**: services run across multiple AWS availability zones behind load balancers, with fallbacks for non-critical features. Chaos Monkey kills instances in production to prove the system survives. **AWS RDS Multi-AZ** keeps a synchronous standby in another zone and promotes it automatically on failure. Outside software, **aircraft** use triple-redundant flight computers that vote on outputs.
+</QA>
+
+<QA q="What are the trade-offs of fault tolerance?">
+- **Cost**: redundant hardware and standby capacity.
+- **Complexity**: replication, failover, consensus and their edge cases (split-brain).
+- **Consistency vs availability** (CAP): during a partition you either reject requests or risk stale data.
+- **Latency**: synchronous replication adds write latency.
+- **Testing**: rare failures are hard to reproduce, so you need chaos engineering.
+</QA>
+
+<QA q="Three services each have 99.9% availability and a request needs all three. What is the overall availability, and how do you improve it?">
+In series, multiply: `0.999 × 0.999 × 0.999 ≈ 99.7%`, about 26 hours of downtime a year instead of 8.77. To improve it: run each service **redundantly in parallel** (two independent copies at 99.9% give about 99.9999%), remove synchronous dependencies from the critical path (queues, caching, fallbacks), and make sure the copies fail independently (different zones).
+</QA>
+
+<QA q="What is static stability?">
+A system is statically stable if it keeps working during a failure **without having to change anything**. For example, run enough capacity in each of three zones that losing one zone needs no new instances, rather than relying on auto-scaling during an outage when the control plane may itself be impaired. Data planes should keep serving with the last known good config even if the control plane is down.
+</QA>
+
+<Callout type="key">
+Fault tolerance = **redundancy + detection + isolation + automatic recovery**. In interviews, say "no single point of failure", spread across zones, explain failover and its risks (split-brain), contain failures with circuit breakers and timeouts, and prove it with chaos testing.
+</Callout>

@@ -1,0 +1,535 @@
+export const meta = {
+  title: 'Big Tech System Design Question Bank',
+  summary: 'Commonly reported system design and LLD questions at Google, Meta, Amazon, Microsoft, Apple, Netflix, Uber, Airbnb, Stripe, LinkedIn, X, AI labs and Indian product companies, each linked to a full design walkthrough.',
+  level: 'Core',
+  tags: ['interview', 'question bank', 'FAANG', 'system design', 'LLD', 'machine coding', 'preparation'],
+  order: 2,
+};
+
+<Callout type="tldr">
+Most big tech system design questions are variations of about **25 core problems**: feeds, chat, storage, video, geo, payments, booking, search, counters, queues and, increasingly, **AI assistants**. Companies tend to ask problems close to their own products. Learn the building blocks, then practise the core problems below; each one links to a full walkthrough on this site. Everything about what a company asks is **commonly reported by candidates**, not official, and changes over time and between teams.
+</Callout>
+
+## How to use this page
+
+1. Learn the **framework** first: [The System Design Interview Framework](#/interview-prep/system-design-framework).
+2. Make sure the **building blocks** are solid: [caching](#/data-storage/caching), [sharding](#/data-storage/database-sharding), [replication](#/data-storage/replication), [message queues](#/communication/message-queues), [load balancers](#/traffic-edge/load-balancers), [consistent hashing](#/data-storage/consistent-hashing), [estimation](#/foundations/estimation).
+3. Pick the **company section** for your target loop and practise its questions out loud, timed.
+4. Cross-check with the **theme table**: problems in the same theme share 80% of the design, so one good feed design covers Twitter, Instagram and LinkedIn variants.
+5. Read [What each level is expected to show](#/interview-prep/leveling-expectations) to calibrate depth.
+
+<Callout type="warning">
+Interview formats differ by team, level, location and year. The emphasis notes below summarise what candidates **commonly report** in public interview write-ups and forums. They are not official descriptions of any company's process. Always ask your recruiter what the loop contains.
+</Callout>
+
+<KeyNumbers items={[
+  { value: '~25', label: 'core problems cover most reported questions' },
+  { value: '6', label: 'themes: feeds, messaging, storage, geo, payments, AI' },
+  { value: '1-2', label: 'system design rounds in a typical senior loop' },
+  { value: '45-60 min', label: 'typical round length' },
+  { value: '10-15', label: 'problems worth practising end to end' },
+]} />
+
+```mermaid
+%% Most questions reduce to a few themes, and each theme to a few building blocks
+flowchart LR
+  subgraph Themes
+    F["Feeds and social"]
+    M["Messaging and real time"]
+    S["Storage and files"]
+    G["Geo and maps"]
+    P["Payments and booking"]
+    A["AI and LLM"]
+  end
+  subgraph Blocks["Building blocks"]
+    C["Cache"]
+    Q["Queue or log"]
+    SH["Sharded store"]
+    WS["WebSockets"]
+    GI["Geo index"]
+    TX["Transactions and idempotency"]
+    V["Vector search"]
+  end
+  F --> C
+  F --> Q
+  F --> SH
+  M --> WS
+  M --> Q
+  S --> SH
+  G --> GI
+  G --> C
+  P --> TX
+  P --> Q
+  A --> V
+  A --> C
+```
+
+## Google
+
+**Commonly reported emphasis**: distributed systems fundamentals at very large scale, clear reasoning about consistency and replication, data-intensive problems (indexing, crawling, storage), and estimation. Rounds are often described as open-ended, with interviewers probing one area deeply.
+
+Frequently reported questions:
+
+- Design YouTube or a video platform: [Video streaming](#/hld-case-studies/video-streaming)
+- Design Google Docs collaborative editing: [Google Docs](#/hld-case-studies/google-docs)
+- Design Google Maps or ETA routing: [Google Maps](#/hld-case-studies/google-maps)
+- Design a web crawler: [Web crawler](#/hld-case-studies/web-crawler)
+- Design search autocomplete: [Search autocomplete](#/hld-case-studies/search-autocomplete)
+- Design Google Drive: [Dropbox](#/hld-case-studies/dropbox)
+- Design a distributed key-value store: [Distributed KV store](#/hld-case-studies/distributed-kv-store)
+- Design a distributed file system: [Distributed file system](#/hld-case-studies/distributed-file-system)
+- Design an ad click aggregator: [Ad click aggregator](#/hld-case-studies/ad-click-aggregator)
+
+**What to emphasise**: quantitative estimates, partitioning and replication choices ([Consistency models](#/foundations/consistency-models), [Consensus and Raft](#/foundations/consensus-raft)), and how the system behaves under failure.
+
+## Meta
+
+**Commonly reported emphasis**: social products at billions of users, read-heavy fan-out, real-time features and pragmatic product trade-offs. Candidates commonly report two flavours of design round: classic **system design** (infrastructure-oriented) and **product design or product architecture** (API, data model and client-facing behaviour of a product feature).
+
+Frequently reported questions:
+
+- Design the Facebook news feed: [News feed](#/hld-case-studies/news-feed)
+- Design Instagram: [Instagram](#/hld-case-studies/instagram)
+- Design Messenger or WhatsApp: [Chat](#/hld-case-studies/chat-whatsapp)
+- Design live comments on a video: [Live comments](#/hld-case-studies/live-comments)
+- Design trending hashtags or top-K: [Top-K heavy hitters](#/hld-case-studies/top-k-heavy-hitters)
+- Design Facebook search typeahead: [Search autocomplete](#/hld-case-studies/search-autocomplete)
+- Design a notification system: [Notification system](#/hld-case-studies/notification-system)
+- Design nearby friends or places: [Proximity service](#/hld-case-studies/proximity-service)
+- Design an ad click aggregator: [Ad click aggregator](#/hld-case-studies/ad-click-aggregator)
+- Design an events or ticketing feature: [Ticketmaster](#/hld-case-studies/ticketmaster)
+
+**What to emphasise**: fan-out strategies and the celebrity problem, caching hot content, [hot keys](#/data-storage/hotspot-keys), realistic API and pagination design for product rounds, and [WebSockets](#/communication/websockets) for real time.
+
+## Amazon
+
+**Commonly reported emphasis**: every round is commonly reported to include **Leadership Principles** behavioural questions alongside the technical portion. Design questions often centre on e-commerce, high availability, operational excellence and service-oriented design.
+
+Frequently reported questions:
+
+- Design the Amazon checkout and order pipeline: [E-commerce checkout](#/hld-case-studies/ecommerce-checkout)
+- Design a flash sale or limited inventory system: [Ticketmaster](#/hld-case-studies/ticketmaster)
+- Design a payment system: [Payment system](#/hld-case-studies/payment-system)
+- Design a distributed message queue like SQS: [Distributed message queue](#/hld-case-studies/distributed-message-queue)
+- Design a notification service: [Notification system](#/hld-case-studies/notification-system)
+- Design a distributed cache: [Distributed cache](#/hld-case-studies/distributed-cache)
+- Design a rate limiter: [Rate limiting](#/traffic-edge/rate-limiting)
+- Design a product recommendation system: [AI system design interviews](#/interview-prep/ai-system-design-interviews)
+- Design a hotel or reservation system: [Hotel booking](#/hld-case-studies/hotel-booking)
+
+**What to emphasise**: availability and graceful degradation ([Resilience patterns](#/architecture-ops/resilience-patterns)), [idempotency](#/communication/idempotency) for orders, [distributed transactions](#/architecture-ops/distributed-transactions) and sagas, operational metrics and ownership. Tie design choices to customer impact.
+
+## Microsoft
+
+**Commonly reported emphasis**: varies widely by organisation (Azure, Office, Teams, Xbox). Loops are commonly reported to mix coding with design, and design rounds often use products in the Microsoft portfolio as the prompt.
+
+Frequently reported questions:
+
+- Design Teams chat: [Chat](#/hld-case-studies/chat-whatsapp)
+- Design Teams video calls: [Video conferencing](#/hld-case-studies/video-conferencing)
+- Design OneDrive file sync: [Dropbox](#/hld-case-studies/dropbox)
+- Design Office co-authoring: [Google Docs](#/hld-case-studies/google-docs)
+- Design a cloud job scheduler: [Job scheduler](#/hld-case-studies/job-scheduler)
+- Design a metrics and monitoring system: [Metrics monitoring](#/hld-case-studies/metrics-monitoring)
+- Design a URL shortener: [URL shortener](#/hld-case-studies/url-shortener)
+- Design a distributed cache: [Distributed cache](#/hld-case-studies/distributed-cache)
+
+**What to emphasise**: multi-tenancy, enterprise concerns ([AuthN and AuthZ](#/security/authn-authz), compliance), sync and conflict resolution ([CRDTs](#/foundations/crdts-local-first)), and reliability.
+
+## Apple
+
+**Commonly reported emphasis**: interviews are commonly described as highly team-specific, with less standardisation than other big tech loops. Privacy, on-device versus server-side trade-offs and client-server sync come up often.
+
+Frequently reported questions:
+
+- Design iCloud photo or file sync: [Dropbox](#/hld-case-studies/dropbox)
+- Design iMessage with end-to-end encryption: [Chat](#/hld-case-studies/chat-whatsapp), [Encryption](#/security/encryption-tls-mtls)
+- Design a push notification service: [Notification system](#/hld-case-studies/notification-system)
+- Design Apple Maps: [Google Maps](#/hld-case-studies/google-maps)
+- Design a payments wallet flow: [Payment system](#/hld-case-studies/payment-system)
+- Design an app store or software update delivery: [CDN](#/traffic-edge/cdn), [Mobile client releases](#/delivery/mobile-client-releases)
+- Design a distributed file system: [Distributed file system](#/hld-case-studies/distributed-file-system)
+
+**What to emphasise**: privacy by design ([Privacy and compliance](#/security/privacy-compliance)), offline-first sync, battery and bandwidth on the client, and key management.
+
+## Netflix
+
+**Commonly reported emphasis**: senior-heavy hiring, culture fit, and deep discussions on resilience, streaming delivery and experimentation. Netflix is well known for chaos engineering and for its own CDN, Open Connect.
+
+Frequently reported questions:
+
+- Design Netflix video streaming: [Video streaming](#/hld-case-studies/video-streaming)
+- Design a CDN: [CDN](#/traffic-edge/cdn)
+- Design a recommendation system: [AI system design interviews](#/interview-prep/ai-system-design-interviews)
+- Design an A/B testing platform: [Feature flags](#/architecture-ops/feature-flags)
+- Design a metrics and alerting system: [Metrics monitoring](#/hld-case-studies/metrics-monitoring)
+- Design a live event stream with comments: [Live comments](#/hld-case-studies/live-comments)
+- Design a distributed job scheduler: [Job scheduler](#/hld-case-studies/job-scheduler)
+
+**What to emphasise**: [fault tolerance](#/foundations/fault-tolerance), regional failover ([Multi-region](#/architecture-ops/multi-region)), [progressive delivery](#/delivery/progressive-delivery), and data pipelines for personalisation.
+
+## Uber
+
+**Commonly reported emphasis**: real-time geo systems, high write rates from location updates, marketplace matching and reliability of trip and payment state.
+
+Frequently reported questions:
+
+- Design Uber or Lyft: [Ride-hailing](#/hld-case-studies/ride-hailing)
+- Design nearby drivers search: [Proximity service](#/hld-case-studies/proximity-service)
+- Design ETA and routing: [Google Maps](#/hld-case-studies/google-maps)
+- Design Uber Eats or food delivery: [Ride-hailing](#/hld-case-studies/ride-hailing), [Proximity service](#/hld-case-studies/proximity-service)
+- Design surge pricing: [Batch vs stream](#/communication/batch-vs-stream)
+- Design trip payments: [Payment system](#/hld-case-studies/payment-system)
+- Design a notification system: [Notification system](#/hld-case-studies/notification-system)
+- Design a unique ID generator: [Unique ID generator](#/hld-case-studies/unique-id-generator)
+
+**What to emphasise**: geo indexing (geohash, quadtree, H3), location update ingestion, state machines for trips, and consistency on dispatch so one driver is never assigned twice.
+
+## Airbnb
+
+**Commonly reported emphasis**: marketplace search and booking correctness, payments across currencies, and product-minded design. Airbnb engineering has published widely on idempotency for payments.
+
+Frequently reported questions:
+
+- Design Airbnb booking: [Hotel booking](#/hld-case-studies/hotel-booking)
+- Design listing search with filters and maps: [Search engines](#/data-storage/search-engines), [Proximity service](#/hld-case-studies/proximity-service)
+- Design a payments platform: [Payment system](#/hld-case-studies/payment-system)
+- Design host-guest messaging: [Chat](#/hld-case-studies/chat-whatsapp)
+- Design a reviews system: [News feed](#/hld-case-studies/news-feed)
+- Design an availability calendar: [Hotel booking](#/hld-case-studies/hotel-booking)
+- Design a notification system: [Notification system](#/hld-case-studies/notification-system)
+
+**What to emphasise**: preventing double booking (locks, conditional writes), [idempotency](#/communication/idempotency), search indexing with [change data capture](#/data-storage/change-data-capture).
+
+## Stripe
+
+**Commonly reported emphasis**: correctness and API design over raw scale. Candidates commonly report practical rounds, such as integrating with an API, debugging an existing codebase or building a small working system, in addition to classic design. Stripe is well known for idempotency keys and dated API versions.
+
+Frequently reported questions:
+
+- Design a payment processing system: [Payment system](#/hld-case-studies/payment-system)
+- Design idempotent APIs: [Idempotency](#/communication/idempotency)
+- Design a webhook delivery system: [Webhooks at scale](#/traffic-edge/webhooks-at-scale), [Webhooks](#/communication/webhooks)
+- Design a rate limiter for an API: [Rate limiting](#/traffic-edge/rate-limiting)
+- Design a double-entry ledger: [Payment system](#/hld-case-studies/payment-system)
+- Design API versioning: [API versioning](#/communication/api-versioning)
+- Design a job scheduler for payouts: [Job scheduler](#/hld-case-studies/job-scheduler)
+- Design fraud detection: [AI system design interviews](#/interview-prep/ai-system-design-interviews)
+
+**What to emphasise**: exactly-once effects through idempotency, reconciliation, auditability, retries with backoff, and clear, versioned API contracts.
+
+## LinkedIn
+
+**Commonly reported emphasis**: social graph, feed, search and data infrastructure. LinkedIn is where Apache Kafka was originally created.
+
+Frequently reported questions:
+
+- Design the LinkedIn feed: [News feed](#/hld-case-studies/news-feed)
+- Design degrees of connection: [Graph databases](#/data-storage/graph-databases)
+- Design who viewed your profile: [Ad click aggregator](#/hld-case-studies/ad-click-aggregator)
+- Design people or job search typeahead: [Search autocomplete](#/hld-case-studies/search-autocomplete)
+- Design LinkedIn messaging: [Chat](#/hld-case-studies/chat-whatsapp)
+- Design a distributed log like Kafka: [Kafka deep dive](#/communication/kafka-deep-dive), [Distributed message queue](#/hld-case-studies/distributed-message-queue)
+- Design a notification system: [Notification system](#/hld-case-studies/notification-system)
+- Design job recommendations: [AI system design interviews](#/interview-prep/ai-system-design-interviews)
+
+**What to emphasise**: graph partitioning, stream processing, and ranking pipelines.
+
+## X / Twitter
+
+**Commonly reported emphasis**: timelines at high fan-out, trending detection, search over a firehose and ID generation. Twitter published the Snowflake ID scheme.
+
+Frequently reported questions:
+
+- Design the Twitter home timeline: [News feed](#/hld-case-studies/news-feed)
+- Design trending topics: [Top-K heavy hitters](#/hld-case-studies/top-k-heavy-hitters)
+- Design tweet search: [Search engines](#/data-storage/search-engines)
+- Design a unique ID generator like Snowflake: [Unique ID generator](#/hld-case-studies/unique-id-generator)
+- Design a URL shortener like t.co: [URL shortener](#/hld-case-studies/url-shortener)
+- Design live reactions on a broadcast: [Live comments](#/hld-case-studies/live-comments)
+- Design a notification system: [Notification system](#/hld-case-studies/notification-system)
+
+**What to emphasise**: hybrid push and pull fan-out, [Kafka](#/communication/kafka-deep-dive) pipelines, and caching timelines.
+
+## OpenAI, Anthropic and other AI-first companies
+
+**Commonly reported emphasis**: practical engineering, systems that serve large models reliably, and product systems built on LLMs. Candidates commonly report practical coding and debugging rounds and design prompts about inference, evaluation and safety. Details vary a lot and change quickly.
+
+Frequently reported questions:
+
+- Design ChatGPT or a chat assistant: [Design ChatGPT](#/agentic-ai/design-chatgpt)
+- Design an LLM inference serving platform: [LLM inference serving](#/ai-llm/llm-inference-serving)
+- Design a RAG assistant over company documents: [Design a RAG assistant](#/agentic-ai/design-rag-assistant)
+- Design a coding agent: [Design a coding agent](#/agentic-ai/design-coding-agent)
+- Design an LLM evaluation platform: [LLM evals](#/ai-llm/llm-evals), [Agent evals](#/agentic-ai/agent-evals)
+- Design an API gateway with token-based rate limits: [LLM gateway](#/agentic-ai/llm-gateway), [Rate limiting](#/traffic-edge/rate-limiting)
+- Design content safety filtering: [LLM guardrails](#/ai-llm/llm-guardrails)
+- Design a GPU job scheduler for training: [Job scheduler](#/hld-case-studies/job-scheduler)
+- Design a customer support agent: [Design a support agent](#/agentic-ai/design-support-agent)
+
+**What to emphasise**: GPU utilisation and batching, streaming responses, KV cache memory, cost per token ([LLM cost and latency](#/ai-llm/llm-cost-latency)), evals and safety. See [AI system design interviews](#/interview-prep/ai-system-design-interviews).
+
+## Indian product companies
+
+Indian product companies are commonly reported to include a **machine coding round** (build a working LLD solution in 60-120 minutes) in addition to HLD, and questions often reflect their own business.
+
+### Flipkart
+
+- Design a flash sale for a big sale event: [Ticketmaster](#/hld-case-studies/ticketmaster), [Rate limiting](#/traffic-edge/rate-limiting)
+- Design checkout and inventory reservation: [E-commerce checkout](#/hld-case-studies/ecommerce-checkout)
+- Design product search and autocomplete: [Search autocomplete](#/hld-case-studies/search-autocomplete), [Search engines](#/data-storage/search-engines)
+- Design order notifications: [Notification system](#/hld-case-studies/notification-system)
+- Design a recommendation system: [AI system design interviews](#/interview-prep/ai-system-design-interviews)
+- Machine coding: [Splitwise](#/low-level-design/lld-splitwise), [Parking lot](#/low-level-design/parking-lot), [Snake and ladder](#/low-level-design/lld-snake-ladder)
+
+**What to emphasise**: overselling prevention under burst load, queue-based admission and caching.
+
+### Swiggy and Zomato
+
+- Design food delivery end to end: [Ride-hailing](#/hld-case-studies/ride-hailing)
+- Design restaurant discovery nearby: [Proximity service](#/hld-case-studies/proximity-service)
+- Design live order tracking: [WebSockets](#/communication/websockets)
+- Design delivery ETA prediction: [Google Maps](#/hld-case-studies/google-maps)
+- Design delivery partner assignment: [Ride-hailing](#/hld-case-studies/ride-hailing)
+- Design order and payment flows: [Payment system](#/hld-case-studies/payment-system)
+- Machine coding: [BookMyShow](#/low-level-design/lld-bookmyshow), [Rate limiter](#/low-level-design/lld-rate-limiter)
+
+**What to emphasise**: order state machines, peak-hour scaling, geo sharding by city.
+
+### Razorpay
+
+- Design a payment gateway: [Payment system](#/hld-case-studies/payment-system)
+- Design merchant webhooks: [Webhooks at scale](#/traffic-edge/webhooks-at-scale)
+- Design idempotent payment APIs: [Idempotency](#/communication/idempotency)
+- Design reconciliation and settlement: [Batch vs stream](#/communication/batch-vs-stream)
+- Design a rate limiter: [Rate limiting](#/traffic-edge/rate-limiting)
+- Design a ledger: [Distributed transactions](#/architecture-ops/distributed-transactions)
+- Machine coding: [Logging framework](#/low-level-design/lld-logging-framework), [LRU cache](#/low-level-design/lld-lru-cache)
+
+**What to emphasise**: handling bank and UPI timeouts with unknown outcomes, retries, reconciliation and audit trails.
+
+## How a common question escalates
+
+Most interviewers start simple and add constraints. The same prompt tests different levels depending on how far the follow-ups go.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant I as Interviewer
+  participant C as Candidate
+  I->>C: Design a Twitter timeline
+  C-->>I: Requirements, estimates, basic pull design
+  I->>C: Reads are too slow at 300K QPS
+  C-->>I: Precomputed timelines with fan-out on write
+  I->>C: A user with 100M followers tweets
+  C-->>I: Hybrid fan-out, pull celebrities at read time
+  I->>C: A cache cluster fails
+  C-->>I: Rebuild from storage, degrade to pull
+  I->>C: Add ranking
+  C-->>I: Candidate generation plus ranking service
+```
+
+## Walkthrough: the most asked question, read path
+
+The home timeline is reported at Meta, X, LinkedIn and Instagram in some form. Step through the hybrid fan-out read path.
+
+<Walkthrough
+  title="Home timeline read with hybrid fan-out"
+  height={380}
+  nodes={[
+    { id: 'app', label: 'Mobile app', sub: 'opens home', x: 8, y: 50, kind: 'client' },
+    { id: 'gw', label: 'API gateway', sub: 'auth, rate limit', x: 28, y: 50, kind: 'edge' },
+    { id: 'tl', label: 'Timeline service', sub: 'merges sources', x: 50, y: 50, kind: 'service' },
+    { id: 'cache', label: 'Timeline cache', sub: 'Redis lists', x: 75, y: 15, kind: 'cache' },
+    { id: 'celeb', label: 'Celebrity posts', sub: 'pulled at read', x: 75, y: 50, kind: 'db' },
+    { id: 'rank', label: 'Ranking service', sub: 'scores items', x: 75, y: 85, kind: 'worker' },
+    { id: 'posts', label: 'Post store', sub: 'hydrate bodies', x: 93, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'gw', label: 'GET /feed', detail: 'The client asks for the first page with a cursor. The gateway authenticates the user and applies a per-user rate limit.' },
+    { from: 'gw', to: 'tl', label: 'feed for user 42', detail: 'The timeline service is stateless and horizontally scaled.' },
+    { from: 'tl', to: 'cache', label: 'LRANGE timeline:42', tone: 'ok', detail: 'Post ids pushed by fan-out on write for normal accounts the user follows. This is a single fast read.' },
+    { from: 'tl', to: 'celeb', label: 'recent posts of followed celebrities', tone: 'warn', detail: 'Accounts with huge follower counts are not fanned out, because one post would mean millions of writes. Their recent posts are pulled and merged at read time.' },
+    { from: 'tl', to: 'rank', label: 'score candidates', detail: 'The merged candidate list is scored by a ranking model using engagement features. Chronological feeds skip this step.' },
+    { from: 'tl', to: 'posts', label: 'multi-get bodies', detail: 'Ids are hydrated into full posts from a cache in front of the post store, with author and media URLs.' },
+    { from: 'tl', to: 'app', label: '20 items and next cursor', tone: 'ok', detail: 'The page returns with a cursor. Media loads separately from the CDN.' },
+  ]}
+/>
+
+## Questions grouped by theme
+
+| Theme | Question | Walkthrough | Core idea |
+| --- | --- | --- | --- |
+| Feeds | Twitter, Facebook, LinkedIn feed | [News feed](#/hld-case-studies/news-feed) | Fan-out on write vs read |
+| Feeds | Instagram | [Instagram](#/hld-case-studies/instagram) | Media pipeline plus feed |
+| Feeds | Trending topics | [Top-K heavy hitters](#/hld-case-studies/top-k-heavy-hitters) | Count-min sketch, windows |
+| Feeds | Leaderboard | [Leaderboard](#/hld-case-studies/leaderboard) | Sorted sets, sharded ranks |
+| Feeds | Ad click counting | [Ad click aggregator](#/hld-case-studies/ad-click-aggregator) | Stream aggregation, exactly-once |
+| Messaging | WhatsApp, Messenger | [Chat](#/hld-case-studies/chat-whatsapp) | Connections, delivery receipts |
+| Messaging | Live comments | [Live comments](#/hld-case-studies/live-comments) | Pub/sub fan-out to viewers |
+| Messaging | Notifications | [Notification system](#/hld-case-studies/notification-system) | Queues, providers, preferences |
+| Messaging | Zoom, Teams calls | [Video conferencing](#/hld-case-studies/video-conferencing) | SFU, WebRTC |
+| Messaging | Message queue | [Distributed message queue](#/hld-case-studies/distributed-message-queue) | Partitioned log, offsets |
+| Storage | Dropbox, Drive | [Dropbox](#/hld-case-studies/dropbox) | Chunking, dedupe, sync |
+| Storage | Key-value store | [Distributed KV store](#/hld-case-studies/distributed-kv-store) | Consistent hashing, quorums |
+| Storage | Distributed cache | [Distributed cache](#/hld-case-studies/distributed-cache) | Eviction, sharding, hot keys |
+| Storage | GFS, HDFS | [Distributed file system](#/hld-case-studies/distributed-file-system) | Metadata master, chunk servers |
+| Storage | URL shortener, Pastebin | [URL shortener](#/hld-case-studies/url-shortener) | ID generation, caching |
+| Storage | YouTube, Netflix | [Video streaming](#/hld-case-studies/video-streaming) | Transcoding, CDN, ABR |
+| Storage | Google Docs | [Google Docs](#/hld-case-studies/google-docs) | OT or CRDT |
+| Storage | Web crawler | [Web crawler](#/hld-case-studies/web-crawler) | Frontier, politeness, dedupe |
+| Storage | Autocomplete | [Search autocomplete](#/hld-case-studies/search-autocomplete) | Trie, top-K per prefix |
+| Geo | Uber, Lyft | [Ride-hailing](#/hld-case-studies/ride-hailing) | Location ingest, matching |
+| Geo | Yelp, nearby | [Proximity service](#/hld-case-studies/proximity-service) | Geohash, quadtree |
+| Geo | Google Maps | [Google Maps](#/hld-case-studies/google-maps) | Graph routing, tiles |
+| Payments | Payment system | [Payment system](#/hld-case-studies/payment-system) | Idempotency, ledger |
+| Payments | Checkout | [E-commerce checkout](#/hld-case-studies/ecommerce-checkout) | Saga, inventory reservation |
+| Payments | Ticketmaster, flash sale | [Ticketmaster](#/hld-case-studies/ticketmaster) | Holds, queues, contention |
+| Payments | Hotel booking | [Hotel booking](#/hld-case-studies/hotel-booking) | Double-booking prevention |
+| Payments | Stock exchange | [Stock exchange](#/hld-case-studies/stock-exchange) | Matching engine, sequencing |
+| Infra | Rate limiter | [Rate limiting](#/traffic-edge/rate-limiting) | Token bucket, distributed counters |
+| Infra | Job scheduler | [Job scheduler](#/hld-case-studies/job-scheduler) | Leases, retries |
+| Infra | Unique IDs | [Unique ID generator](#/hld-case-studies/unique-id-generator) | Snowflake |
+| Infra | Monitoring | [Metrics monitoring](#/hld-case-studies/metrics-monitoring) | Time-series storage |
+| Infra | Online judge | [Online judge](#/hld-case-studies/online-judge) | Sandboxed execution |
+| AI | ChatGPT | [Design ChatGPT](#/agentic-ai/design-chatgpt) | Streaming, inference, memory |
+| AI | RAG assistant | [Design a RAG assistant](#/agentic-ai/design-rag-assistant) | Retrieval, grounding, evals |
+| AI | Coding agent | [Design a coding agent](#/agentic-ai/design-coding-agent) | Tool loop, sandboxes |
+| AI | Support agent | [Design a support agent](#/agentic-ai/design-support-agent) | Tools, handoff, guardrails |
+| AI | Model serving | [LLM inference serving](#/ai-llm/llm-inference-serving) | Batching, KV cache |
+
+## Low-level design questions
+
+LLD rounds (also called object-oriented design or machine coding) ask you to model classes and often write working code. They are commonly reported at Amazon, Microsoft, Uber and very commonly at Indian product companies.
+
+| Question | Walkthrough | What it tests |
+| --- | --- | --- |
+| Parking lot | [Parking lot](#/low-level-design/parking-lot) | Entities, strategy pattern for spot allocation |
+| LRU cache | [LRU cache](#/low-level-design/lld-lru-cache) | Hash map plus doubly linked list, O(1) operations |
+| Rate limiter | [Rate limiter](#/low-level-design/lld-rate-limiter) | Algorithms, thread safety |
+| Elevator | [Elevator](#/low-level-design/lld-elevator) | State machines, scheduling |
+| BookMyShow | [BookMyShow](#/low-level-design/lld-bookmyshow) | Seat locking, concurrency |
+| Splitwise | [Splitwise](#/low-level-design/lld-splitwise) | Balance simplification, modelling |
+| Snake and ladder | [Snake and ladder](#/low-level-design/lld-snake-ladder) | Clean game modelling, extensibility |
+| Logging framework | [Logging framework](#/low-level-design/lld-logging-framework) | Chain of responsibility, sinks |
+
+Foundations for LLD: [SOLID principles](#/low-level-design/solid-principles), [Design patterns](#/low-level-design/design-patterns), [Concurrency basics](#/low-level-design/concurrency-basics). Follow the [LLD track](#/path/lld-track).
+
+```java
+// A pattern most LLD answers need: an interface for the variable policy
+public interface SpotAllocationStrategy {
+    Optional<ParkingSpot> allocate(Vehicle vehicle, List<ParkingFloor> floors);
+}
+
+public final class NearestFirstStrategy implements SpotAllocationStrategy {
+    @Override
+    public Optional<ParkingSpot> allocate(Vehicle vehicle, List<ParkingFloor> floors) {
+        return floors.stream()
+            .flatMap(f -> f.freeSpots(vehicle.size()).stream())
+            .findFirst();
+    }
+}
+```
+
+## A preparation loop
+
+```mermaid
+stateDiagram-v2
+  [*] --> Blocks: learn building blocks
+  Blocks --> Problem: pick a question
+  Problem --> Timed: solve out loud in 45 min
+  Timed --> Compare: compare with walkthrough
+  Compare --> Gaps: list missing ideas
+  Gaps --> Blocks: weak concept
+  Gaps --> Problem: next question
+  Gaps --> Mock: 10 or more problems done
+  Mock --> [*]
+```
+
+## Advantages and disadvantages of a question bank
+
+<ProsCons
+  pros={[
+    'Shows which problems recur, so practice time goes where it pays',
+    'Themes reveal shared patterns, so one design transfers to many prompts',
+    'Company context hints at the deep dive an interviewer is likely to push',
+    'Links each question to a full walkthrough for self-review',
+  ]}
+  cons={[
+    'Memorised answers fail when the interviewer changes one constraint',
+    'Reported questions are anecdotal and go out of date',
+    'Teams within one company differ more than companies differ',
+    'Can encourage breadth at the expense of real depth',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- Twitter publicly described the **Snowflake** ID scheme, which is why unique ID generation is a common follow-up in timeline questions.
+- **Kafka** was created at LinkedIn and later open-sourced through Apache, which is why log-based messaging is a common LinkedIn-style topic.
+- **Netflix Open Connect** is Netflix's own CDN, placing caches inside ISP networks.
+- **Stripe** documents idempotency keys and dated API versions publicly, and both concepts appear in payments interviews widely.
+- Flipkart's **Big Billion Days** sale is a well-known Indian example of extreme burst traffic for e-commerce.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **AI prompts are spreading** beyond AI companies: "add a RAG-based help assistant" or "design a recommendation system with embeddings" now appear in general loops. See [AI system design interviews](#/interview-prep/ai-system-design-interviews).
+- **Practical rounds** (debugging, extending an existing codebase, integrating with an API) are commonly reported to be growing alongside whiteboard design.
+- **Cost-awareness**: interviewers increasingly ask what a design costs, especially for GPU-heavy systems. See [LLM cost and latency](#/ai-llm/llm-cost-latency).
+- **Agentic systems**: prompts about agents with tools, memory and safety controls are a newer category. See [AI agents](#/agentic-ai/ai-agents) and [Agent security](#/agentic-ai/agent-security).
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A question bank is like a cookbook of classic dishes. A chef who has mastered ten base sauces can improvise hundreds of dishes. Memorising recipes word for word fails the moment the customer asks for no butter. Learn why each step exists, and you can cook whatever the interviewer orders.
+</Callout>
+
+## The 10 most asked questions, with answer outlines
+
+<QA q="Design a URL shortener">
+Requirements: create short link, redirect, optional expiry and analytics; reads about 100x writes. Estimates: about 1K writes and 100K reads per second, 7 base62 characters. Key choices: counter-range or key-generation service for IDs, KV store sharded by code, Redis and CDN for redirects, 302 so clicks are counted, async click events through Kafka. Deep dives: ID uniqueness, hot links, expiry. Full walkthrough: [URL shortener](#/hld-case-studies/url-shortener).
+</QA>
+
+<QA q="Design a news feed or Twitter timeline">
+Requirements: post, follow, home timeline, low read latency. Key choice: fan-out on write into per-user timeline caches for fast reads, fan-out on read for celebrities (hybrid). Stores: posts in a sharded wide-column store, social graph in two tables, timelines in Redis. Deep dives: celebrity problem, ranking, cache rebuild, pagination. Walkthrough: [News feed](#/hld-case-studies/news-feed).
+</QA>
+
+<QA q="Design a chat system like WhatsApp">
+Requirements: 1:1 and group messaging, delivery and read receipts, offline delivery, presence. Key choices: persistent WebSocket connections to gateway servers, a session registry mapping users to gateways, messages persisted per conversation in a wide-column store, offline queue plus push notifications. Deep dives: ordering per conversation, group fan-out, end-to-end encryption. Walkthrough: [Chat](#/hld-case-studies/chat-whatsapp).
+</QA>
+
+<QA q="Design a rate limiter">
+Requirements: limit requests per user or API key, low latency, distributed. Algorithms: token bucket, leaky bucket, fixed and sliding windows; token bucket is the common default. Store counters in Redis with atomic Lua scripts, run the check at the gateway, return 429 with retry headers. Deep dives: race conditions, multi-region counters, fail-open vs fail-closed. See [Rate limiting](#/traffic-edge/rate-limiting) and [LLD rate limiter](#/low-level-design/lld-rate-limiter).
+</QA>
+
+<QA q="Design a notification system">
+Requirements: push, SMS and email, templates, user preferences, retries, high volume. Key choices: API accepts requests and writes to a queue per channel, workers call providers (APNs, FCM, email and SMS vendors), preferences and rate limits checked before sending, deduplication with idempotency keys, delivery status tracking. Deep dives: retry and backoff, provider failover, priority queues. Walkthrough: [Notification system](#/hld-case-studies/notification-system).
+</QA>
+
+<QA q="Design YouTube or Netflix">
+Requirements: upload, transcode, stream, low buffering globally. Key choices: resumable uploads to object storage, a transcoding DAG producing multiple bitrates and segments, adaptive bitrate streaming (HLS or DASH), CDN serving segments, metadata in SQL plus cache. Deep dives: transcoding pipeline, CDN placement, view counts. Walkthrough: [Video streaming](#/hld-case-studies/video-streaming).
+</QA>
+
+<QA q="Design Uber">
+Requirements: riders request, drivers stream location every few seconds, match nearby, track trip, pay. Key choices: location updates into an in-memory geo index (geohash or H3 cells) sharded by region, matching service with offers and timeouts, trip state machine persisted durably, payments asynchronous after trip. Deep dives: geo index updates at high write rate, preventing double assignment, ETA. Walkthrough: [Ride-hailing](#/hld-case-studies/ride-hailing).
+</QA>
+
+<QA q="Design a web crawler">
+Requirements: crawl billions of pages, politeness, dedupe, freshness. Key choices: URL frontier with per-host queues and priorities, fetchers with DNS cache and robots.txt handling, content dedupe via fingerprints, URL-seen check with a Bloom filter, storage in object storage. Deep dives: politeness, traps, recrawl scheduling. Walkthrough: [Web crawler](#/hld-case-studies/web-crawler) and [Bloom filters](#/data-storage/bloom-filters).
+</QA>
+
+<QA q="Design a distributed key-value store or cache">
+Requirements: get and put, high availability, horizontal scale, tunable consistency. Key choices: consistent hashing with virtual nodes, replication factor 3, quorum reads and writes (R plus W greater than N for strong reads), LSM-tree storage engine, gossip for membership, hinted handoff and anti-entropy for repair. Deep dives: conflicts, rebalancing, hot keys. See [Distributed KV store](#/hld-case-studies/distributed-kv-store), [Distributed cache](#/hld-case-studies/distributed-cache), [Quorums](#/foundations/quorums-and-split-brain).
+</QA>
+
+<QA q="Design a payment system">
+Requirements: charge, refund, never double-charge, auditable, integrate with external processors. Key choices: idempotency keys on every API, a payment state machine, a double-entry ledger in a strongly consistent SQL store, async calls to payment service providers with retries, webhooks for results, daily reconciliation. Deep dives: unknown outcomes after timeouts, exactly-once effects, reconciliation. Walkthrough: [Payment system](#/hld-case-studies/payment-system).
+</QA>
+
+<Callout type="key">
+Companies ask problems close to their own products, but nearly all of them reduce to about 25 core designs across six themes. Master the building blocks, practise the core problems timed and out loud, use the company sections to predict the deep dive, and never rely on memorised answers: interviewers change one constraint to see whether you can reason.
+</Callout>

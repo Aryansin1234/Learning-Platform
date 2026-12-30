@@ -1,0 +1,390 @@
+export const meta = {
+  title: 'Feature Flags at Scale',
+  summary: 'Flag types, how SDKs evaluate flags locally with streamed rules, consistent percentage rollouts, kill switches, managing flag debt, and the OpenFeature standard.',
+  level: 'Intermediate',
+  tags: ['feature flags', 'feature toggles', 'kill switch', 'progressive rollout', 'targeting', 'OpenFeature', 'flagd', 'LaunchDarkly', 'Unleash', 'flag debt'],
+  order: 16,
+};
+
+<Callout type="tldr">
+A **feature flag** is a runtime decision point: the code asks "is this on for this user?" and gets an answer from a flag system, so behaviour changes **without a deploy**. At scale, SDKs keep the full rule set **in memory**, receive updates by **streaming**, and evaluate locally in microseconds. Percentage rollouts use **deterministic hashing** so a user stays in the same bucket. Flags are powerful but create **debt**: every flag needs a type, an owner and a removal plan.
+</Callout>
+
+## Definition
+
+- **Feature flag** (feature toggle, feature switch): a named configuration value, evaluated at runtime against a **context** (user, tenant, region, device), that selects which code path or value the application uses.
+- **Variation** (variant): the possible values of a flag. Boolean flags have two; multivariate flags can return strings, numbers or JSON objects.
+- **Targeting rules**: ordered conditions such as "email ends with @example.com" or "plan is enterprise" that pick a variation.
+- **Rollout**: a percentage split between variations, decided by hashing a stable key.
+- **Kill switch**: a flag whose only job is to turn something off fast during an incident.
+
+Flags **decouple deployment from release**: code ships dark, then is turned on gradually, by cohort, independent of the deploy pipeline. The deploy side is covered in [Deployment Strategies](#/architecture-ops/deployment-strategies).
+
+## Why it matters
+
+- **Safer releases**: expose a feature to 1% of users, watch metrics, and turn it off in seconds if something breaks.
+- **Trunk-based development**: unfinished work merges to main behind a flag, avoiding long-lived branches and painful merges.
+- **Incident control**: kill switches shed expensive features (recommendations, search suggestions) under load, a form of graceful degradation (see [Resilience Patterns](#/architecture-ops/resilience-patterns)).
+- **Experimentation**: A/B tests use the same assignment mechanism with metrics attached.
+- **Entitlements**: plan-based features (enterprise only, beta programme) without separate builds.
+
+## Flag types
+
+The widely used taxonomy from Pete Hodgson's article on Martin Fowler's site classifies flags by **how long they live** and **how dynamic** their decision is:
+
+| Type | Purpose | Lifetime | Dynamism | Example |
+| --- | --- | --- | --- | --- |
+| Release | Hide incomplete or risky code until it is ready | Days to weeks | Changes per rollout stage | `new-checkout-flow` |
+| Experiment | A/B or multivariate test | Weeks | Per user, sticky | `pricing-page-variant` |
+| Ops | Operational control, kill switch, degrade under load | Can be permanent | Toggled during incidents | `disable-recommendations` |
+| Permission | Entitlements and plan-based access | Long-lived | Per user or tenant | `sso-enabled` |
+
+The type determines how you manage it: release flags must be **removed** soon after full rollout; ops and permission flags are long-lived and belong in the product's configuration model.
+
+## How it works
+
+### Evaluation architecture
+
+```mermaid
+%% Server-side SDKs evaluate locally from a streamed copy of all rules
+flowchart LR
+  ADMIN([Engineer / PM]) --> UI["Flag dashboard"]
+  UI --> API["Flag service API"]
+  API --> STORE[("Flag rules store")]
+  API --> STREAM["Streaming endpoint · SSE"]
+  STREAM --> RELAY["Relay proxy / edge cache"]
+  RELAY --> SDK1["Server SDK · checkout service"]
+  RELAY --> SDK2["Server SDK · search service"]
+  STREAM --> EVAL["Remote evaluation API"]
+  EVAL --> CSDK["Client SDK · browser / mobile"]
+  SDK1 -.->|"evaluation events"| EVENTS[("Analytics / experiments")]
+  CSDK -.-> EVENTS
+```
+
+There are two evaluation models:
+
+- **Local evaluation (server-side SDKs)**: on startup the SDK downloads the **full rule set** for an environment, keeps it in memory and evaluates every call locally. A lookup is a hash map read plus a few rule checks, so it costs microseconds and needs no network call per request. Updates arrive over a **streaming** connection (Server-Sent Events in LaunchDarkly, for example) or by **polling** (Unleash server SDKs poll every few seconds by default).
+- **Remote evaluation (client-side SDKs)**: browsers and mobile apps are untrusted, so they must not receive all rules (which may list customer names or unreleased features). The client sends its context to an evaluation endpoint and receives **only the evaluated values** for that user, which it caches and refreshes on change.
+
+### SDK caching, streaming and fallbacks
+
+A production SDK is built to keep working when the flag service is down:
+
+1. **Initialise** with a timeout. If the service is unreachable, start with **code defaults** or a **persisted cache** (local file, Redis) rather than blocking startup.
+2. **Stream** changes. A rule change propagates to every connected SDK, typically within a second or so.
+3. **Reconnect** with backoff when the stream drops, and keep serving the **last known good** rules meanwhile.
+4. **Never throw** on evaluation. An unknown flag or type mismatch returns the default value and logs an error.
+5. **Batch events** (which variation each user saw) asynchronously, so evaluation never waits on analytics.
+
+A **relay proxy** (LaunchDarkly Relay Proxy, Unleash Edge, or a self-hosted flagd) sits close to services, holds one upstream connection, and fans out to thousands of SDKs. It cuts egress, survives upstream outages, and is the usual answer for large fleets and serverless functions that cannot keep a long-lived stream.
+
+### Targeting rules
+
+Rules are evaluated **in order**, first match wins:
+
+1. **Flag off?** Return the off variation.
+2. **Individual targets**: specific user or tenant keys (internal testers, a customer with a known bug).
+3. **Rules**: attribute conditions (`country in [DE, FR]`, `plan == enterprise`, `appVersion >= 5.2`), or membership in a **segment** (reusable group such as "beta testers").
+4. **Default rule**: often a percentage rollout.
+5. **Prerequisites**: a flag can depend on another flag being on (for example the new checkout requires the new cart).
+
+### Consistent percentage rollouts
+
+A 10% rollout must be **sticky**: the same user should see the same variation on every request, from every server, without storing an assignment. The standard approach is deterministic hashing:
+
+```ts
+import { createHash } from 'node:crypto';
+
+// Map (flag, salt, user) to a stable bucket in [0, 100000)
+function bucket(flagKey: string, salt: string, userKey: string): number {
+  const digest = createHash('sha1').update(`${flagKey}.${salt}.${userKey}`).digest('hex');
+  const n = parseInt(digest.slice(0, 15), 16);       // first 60 bits of the hash
+  return Math.floor((n / 0xfffffffffffffff) * 100000);
+}
+
+function variationFor(userKey: string): 'on' | 'off' {
+  // 10% rollout: buckets 0..9999 get 'on'
+  return bucket('new-checkout', 'a1b2c3', userKey) < 10000 ? 'on' : 'off';
+}
+```
+
+Properties that matter:
+
+- **Deterministic**: no database of assignments; any SDK instance gets the same answer.
+- **Monotonic rollouts**: raising 10% to 25% keeps the original 10% in the "on" group, because their buckets are still under the threshold.
+- **Independent per flag**: including the flag key (and a salt) in the hash means the same 10% of users do not get every experiment.
+- **Choose the bucketing key carefully**: use a user ID for user features, a tenant or organisation ID when the whole account must behave the same, and a device or anonymous ID before login (then decide what happens when the user logs in).
+- Unleash uses MurmurHash3 with a group ID for the same purpose; LaunchDarkly uses a SHA-1 based bucket. The algorithm matters less than consistency across all SDKs.
+
+### Kill switches
+
+A kill switch is an ops flag wrapped around an expensive or risky dependency:
+
+```python
+from openfeature import api
+
+client = api.get_client()
+
+def product_page(ctx, product_id):
+    page = render_core(product_id)
+    # Kill switch: default True means "feature stays on" if the flag system is unreachable
+    if client.get_boolean_value("recommendations-enabled", True, ctx):
+        try:
+            page.recs = recommendations.fetch(product_id, timeout=0.15)
+        except TimeoutError:
+            page.recs = []
+    return page
+```
+
+Design rules: choose the **default for the failure case** deliberately (should the feature be on or off if flags cannot load?), keep the guarded path small, test both states in CI, and document kill switches in runbooks so on-call engineers know they exist. Combine them with circuit breakers: the breaker reacts automatically, the kill switch is the human override.
+
+### A flag change in flight
+
+```mermaid
+%% Turning off a feature during an incident: no deploy involved
+sequenceDiagram
+  autonumber
+  participant E as On-call engineer
+  participant F as Flag service
+  participant R as Relay proxy
+  participant S as Checkout service SDK
+  participant U as User
+  U->>S: POST /checkout
+  S->>S: evaluate new-payment-flow = on
+  S-->>U: 500 from new payment path
+  E->>F: set new-payment-flow off
+  F-->>R: SSE patch event
+  R-->>S: SSE patch event
+  S->>S: update in-memory rules
+  U->>S: POST /checkout
+  S->>S: evaluate new-payment-flow = off
+  S-->>U: 200 via old path
+```
+
+<Walkthrough
+  title="Progressive rollout, then a kill switch"
+  height={380}
+  nodes={[
+    { id: 'pm', label: 'Engineer', sub: 'flag dashboard', x: 9, y: 16, kind: 'user' },
+    { id: 'fs', label: 'Flag service', sub: 'rules + audit log', x: 40, y: 16, kind: 'external' },
+    { id: 'relay', label: 'Relay proxy', sub: 'in each region', x: 72, y: 16, kind: 'cache' },
+    { id: 'svc', label: 'Checkout service', sub: 'server SDK, in-memory', x: 72, y: 80, kind: 'service' },
+    { id: 'user', label: 'User u-8812', sub: 'bucket 07341', x: 30, y: 80, kind: 'client' },
+    { id: 'obs', label: 'Metrics', sub: 'errors by variation', x: 94, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'relay', to: 'svc', label: 'stream: full rule set on connect', detail: 'At startup the SDK receives every flag for the production environment and stores them in memory. From now on evaluations are local.' },
+    { from: 'pm', to: 'fs', label: 'new-payment-flow: rollout 10%', detail: 'The release flag goes from internal users only to 10% of all users. The change is written to the audit log with who and why.' },
+    { from: 'fs', to: 'relay', label: 'SSE patch: version 42', detail: 'Only the changed flag is pushed, tagged with a version so out-of-order updates are ignored.' },
+    { from: 'relay', to: 'svc', label: 'patch applied in memory', tone: 'ok', detail: 'Propagation is typically sub-second. No restart, no deploy.' },
+    { from: 'user', to: 'svc', label: 'POST /checkout', detail: 'The SDK hashes flag key, salt and user key. Bucket 07341 is under 10000, so this user gets the new flow, on every server, every time.' },
+    { from: 'svc', to: 'obs', label: 'payment errors 4.1% on variation on', tone: 'bad', detail: 'Metrics are split by variation. The new path fails far more often than the old one at 0.3%.' },
+    { from: 'pm', to: 'fs', label: 'kill switch: flag off', tone: 'warn', detail: 'On-call turns the flag off. This is faster and safer than a rollback deploy because the binary does not change.' },
+    { from: 'relay', to: 'svc', label: 'patch: version 43, off', tone: 'ok', detail: 'Within a second every instance serves the old payment path. The team fixes the bug and later resumes the rollout at 1%.' },
+  ]}
+/>
+
+### Flag lifecycle
+
+```mermaid
+%% A release flag should move toward removal, not live forever
+stateDiagram-v2
+  [*] --> Created
+  Created: Created · default off, owner, expiry
+  Internal: Internal users only
+  Rollout: Percentage rollout 1 to 50%
+  Full: 100% on, flag still in code
+  Cleanup: Remove code path and flag
+  Archived: Archived
+  Created --> Internal
+  Internal --> Rollout
+  Rollout --> Full
+  Rollout --> Internal: regression, flag off
+  Full --> Cleanup
+  Cleanup --> Archived
+  Archived --> [*]
+```
+
+## Flag debt
+
+Every flag doubles the number of possible code paths. Ten independent boolean flags give 1,024 combinations nobody has tested. Stale flags also hide dead code, confuse new engineers, and can be **dangerous** when reused.
+
+How teams keep debt under control:
+
+- **Owner and expiry** required at creation; the flag tool or a bot opens a ticket or PR when the expiry passes.
+- **Stale detection**: flags at 100% or 0% for weeks, or not evaluated at all recently, are flagged as candidates for removal.
+- **Code references**: tools scan repos for flag keys, so you can see where a flag is used before deleting it.
+- **Automated removal**: refactoring tools such as Uber's open-source **Piranha** remove stale flag branches automatically and open a PR.
+- **Limits**: some teams cap the number of active release flags per service.
+- **Never reuse a flag name** for a different purpose.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Release and roll back features in seconds without deploying',
+    'Small blast radius through cohort targeting and percentage rollouts',
+    'Enables trunk-based development and continuous deployment',
+    'Kill switches give on-call a fast, safe incident lever',
+    'Same mechanism powers entitlements and A/B experiments',
+  ]}
+  cons={[
+    'Combinatorial code paths and testing burden',
+    'Flag debt: dead code and stale flags accumulate without discipline',
+    'A new runtime dependency: outages or bad rules can break production',
+    'Flag changes are production changes and need audit, review and access control',
+    'Client-side flags can leak unreleased features if rules are exposed',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Use** for risky changes to user-facing behaviour, gradual rollouts, kill switches around expensive dependencies, beta programmes, and experiments.
+- **Use** when practising trunk-based development, to hide unfinished work.
+- **Avoid** for changes that cannot coexist with the old path, such as one-way database migrations; use expand and contract instead.
+- **Avoid** using flags as a general configuration database for secrets or large data. Use a config service or secrets manager (see [Secrets Management](#/security/secrets-management)).
+- **Avoid** wrapping tiny, low-risk changes: the flag costs more than the risk it removes.
+
+## Best practices
+
+- **Classify every flag** (release, experiment, ops, permission) and apply lifecycle rules per type.
+- **Evaluate once per request** at the edge of your code and pass the result down, instead of checking the same flag deep in many places.
+- **Pick safe defaults** and make the SDK fail open or closed deliberately.
+- **Treat flag changes as deploys**: approvals for production, audit logs, change notifications to incident channels, and the ability to see "what changed in the last hour".
+- **Correlate flags with telemetry**: add the evaluated variation to spans and logs (OpenTelemetry has semantic conventions for feature flag evaluation) so you can split error rates by variation.
+- **Test both paths** in CI, at least for flags currently in rollout.
+- **Use a relay proxy** for large fleets, serverless and multi-region setups.
+- **Delete flags** as part of the definition of done for a feature.
+
+## Common pitfalls
+
+- **Repurposing old flags**: Knight Capital in 2012 reused a flag that had once activated obsolete code. One of eight servers had not received the new deployment, ran the old code path, and the firm lost about 440 million dollars in roughly 45 minutes.
+- **Unprotected rollouts**: Google Cloud's June 2025 incident postmortem noted that a new code path in Service Control was not behind a feature flag, so it could not be disabled quickly or rolled out gradually.
+- **Startup blocking** on the flag service, turning its outage into yours.
+- **Non-sticky bucketing** (random per request), which makes users flip between variations.
+- **Bucketing on the wrong key**, so different users in the same company see different behaviour.
+- **Shipping all rules to the browser**, exposing customer names and unreleased features.
+
+## Real-world examples
+
+<Callout type="example">
+- **Facebook / Meta** uses **Gatekeeper** to release features to employees, then to small percentages and specific regions, and its configuration system can push changes across the fleet quickly.
+- **Etsy** open-sourced its Feature API early in the continuous deployment movement, deploying many times a day with features hidden behind flags.
+- **Uber** built **Flipr** for dynamic configuration and flags, and **Piranha** to delete stale flag code automatically.
+- **LaunchDarkly**, **Unleash**, **Flagsmith**, **Statsig**, **Split** (now part of Harness) and **GrowthBook** are common commercial and open-source flag platforms.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **OpenFeature**, a CNCF incubating project, standardises the flag evaluation API across languages. Applications code against one API, and **providers** plug in LaunchDarkly, Unleash, Flagsmith, flagd or an in-house system. It defines evaluation context, hooks (for logging, telemetry and validation) and provider events.
+- **flagd** is OpenFeature's open-source flag daemon: rules in JSON, targeting via JsonLogic, and a `fractional` operator for consistent percentage splits.
+- **OFREP** (OpenFeature Remote Evaluation Protocol) defines a vendor-neutral HTTP API for remote evaluation, so client SDKs can talk to any compliant flag service.
+- **Flags meet observability**: OpenTelemetry semantic conventions for feature flag events let traces show which variation served a request.
+- **Flags for AI features**: teams gate model versions, prompts and AI features behind flags and experiments to roll out and compare them safely.
+</Callout>
+
+Using OpenFeature with flagd in Node.js:
+
+```ts
+import { OpenFeature } from '@openfeature/server-sdk';
+import { FlagdProvider } from '@openfeature/flagd-provider';
+
+await OpenFeature.setProviderAndWait(new FlagdProvider({ host: 'localhost', port: 8013 }));
+const client = OpenFeature.getClient('checkout');
+
+const useNewFlow = await client.getBooleanValue('new-checkout', false, {
+  targetingKey: user.id,
+  email: user.email,
+  plan: user.plan,
+});
+```
+
+And the matching flagd definition, with internal users always on and a 10% rollout for everyone else:
+
+```json
+{
+  "flags": {
+    "new-checkout": {
+      "state": "ENABLED",
+      "variants": { "on": true, "off": false },
+      "defaultVariant": "off",
+      "targeting": {
+        "if": [
+          { "ends_with": [{ "var": "email" }, "@example.com"] },
+          "on",
+          { "fractional": [["on", 10], ["off", 90]] }
+        ]
+      }
+    }
+  }
+}
+```
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Feature flag', tagline: 'Runtime switch in code', points: ['Same binary contains both paths', 'Targets users, tenants, segments', 'Toggles in seconds without deploy', 'Controls feature exposure'] },
+  { title: 'Canary release', tagline: 'New binary gets a traffic share', points: ['Routing done by load balancer or mesh', 'Tests the build: crashes, latency, leaks', 'Random share of traffic, not specific users', 'Rollback shifts traffic back'] },
+  { title: 'Dynamic config', tagline: 'Tunable values at runtime', points: ['Timeouts, limits, pool sizes', 'Usually same value for everyone', 'Long-lived, part of operations', 'Flags are a specialised form of it'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Feature flags are like the **light switches and dimmers in a building** that is already wired. The electrician (deploy) runs all the cables once. Afterwards, anyone with access can turn a room's lights on, dim them to 10%, or light only the rooms for certain tenants, without calling the electrician again. A **kill switch** is the breaker in the hallway. And a building full of forgotten switches labelled "test 2019" is flag debt: nobody dares touch them, and someone eventually flips the wrong one.
+</Callout>
+
+## Interview questions
+
+<QA q="How would you design a feature flag system for thousands of services?">
+- **Control plane**: a flag service with an API and UI, storing rules per environment, with RBAC, approvals and an **audit log**.
+- **Distribution**: a **streaming** channel (SSE or gRPC streams) pushing rule changes, with versioning so SDKs ignore stale updates. **Relay proxies** per region or cluster fan out to SDKs and cache rules so upstream outages do not matter.
+- **Server SDKs**: download the full rule set, evaluate **locally in memory** in microseconds, fall back to persisted cache or code defaults, never block startup or throw.
+- **Client SDKs**: use **remote evaluation** so only evaluated values reach browsers and phones.
+- **Bucketing**: deterministic hashing of flag key, salt and a chosen context key.
+- **Events**: asynchronous, batched evaluation events for analytics and experiments, sampled if needed.
+- **Governance**: flag types, owners, expiry dates, stale detection and code references.
+</QA>
+
+<QA q="How do percentage rollouts stay consistent for a user across servers?">
+They use **deterministic hashing** instead of random choice or stored assignments. The SDK hashes a string such as `flagKey.salt.userKey` (SHA-1 or MurmurHash), maps the result to a bucket from 0 to 99,999 (or 1 to 100), and compares it with the rollout threshold. Every SDK instance computes the same bucket for the same input, so the user sees the same variation everywhere. Increasing the percentage only raises the threshold, so users already in the rollout stay in. Including the flag key in the hash keeps flags independent, so the same users are not always the first to get every feature.
+</QA>
+
+<QA q="What happens if the feature flag service goes down?">
+Nothing visible, if the system is designed well. Server SDKs keep evaluating from the **in-memory** rule set they already have and reconnect with backoff. New instances start from a **persisted cache** or relay proxy, or from **code defaults** after a short initialisation timeout. The main risk is that you cannot **change** flags during the outage, which matters if you need a kill switch in the middle of an incident; relay proxies and multi-region flag services reduce that risk. Defaults must be chosen deliberately: for a kill switch around a non-critical feature, the default often keeps the system in its safest state.
+</QA>
+
+<QA q="What are the main types of feature flags and how should their lifecycles differ?">
+- **Release flags**: hide incomplete work. Short-lived; remove within days or weeks of reaching 100%.
+- **Experiment flags**: A/B tests. Live for the experiment duration, then removed once a winner is chosen.
+- **Ops flags**: kill switches and degradation controls. Can be permanent but must be documented and tested.
+- **Permission flags**: entitlements by plan or customer. Long-lived, effectively part of the product model.
+
+Applying the same rules to all of them fails: short-lived ones accumulate as debt, and long-lived ones get deleted by over-eager cleanup.
+</QA>
+
+<QA q="What is flag debt and how do you manage it?">
+Flag debt is the cost of flags that stay in code after they are no longer needed: dead code paths, combinatorial testing, confusion, and risk of accidental reactivation (the Knight Capital failure involved a reused flag). Manage it with an **owner and expiry** on every flag, **stale detection** (flags at 100% for weeks or not evaluated recently), **code reference scanning**, automated cleanup PRs (Uber's Piranha), limits on active release flags, and making flag removal part of the feature's definition of done.
+</QA>
+
+<QA q="Why should client-side SDKs not download all flag rules?">
+Browsers and mobile apps are **untrusted** environments. A full rule set can reveal targeting attributes, customer names, unreleased feature names and internal segments to anyone opening developer tools. Client SDKs therefore send the user context to a **remote evaluation** endpoint and receive only the evaluated values for that user. This also keeps payloads small on mobile networks. The cost is a network round trip at startup and on context changes, mitigated by caching the last values locally and bootstrapping them from the server-rendered page.
+</QA>
+
+<QA q="What is OpenFeature and why would you adopt it?">
+OpenFeature is a CNCF incubating project that defines a **vendor-neutral API and SDKs** for flag evaluation. Application code calls `getBooleanValue` and similar methods with an evaluation context; a **provider** connects that API to a specific backend (LaunchDarkly, Unleash, Flagsmith, flagd or a custom system). Benefits: no vendor lock-in in application code, the ability to migrate or run multiple providers, consistent **hooks** for logging and telemetry across languages, and a shared vocabulary. It standardises evaluation, not flag management UIs, so you still choose a backend for rules and governance.
+</QA>
+
+<QA q="How do you test code that has feature flags?">
+- **Unit tests** for both variations of any flag in active rollout, using an in-memory or test provider to force values.
+- **Integration and end-to-end tests** for the production default and the target state, not every combination.
+- **Pairwise or risk-based selection** when several flags interact, since full combinations explode.
+- **Contract with defaults**: test that the system works when the flag service is unreachable.
+- **Production verification**: roll out to internal users first and compare metrics split by variation.
+- Remove flags quickly, because the cheapest test is the one you no longer need.
+</QA>
+
+<Callout type="key">
+Feature flags separate **deploy from release**. At scale, server SDKs **evaluate locally** from rules streamed through relay proxies, client SDKs use **remote evaluation**, and percentage rollouts use **deterministic hashing** for sticky, monotonic assignment. In interviews, cover flag types and lifecycles, failure defaults and kill switches, governance and audit, **flag debt** cleanup, and **OpenFeature** as the vendor-neutral API.
+</Callout>

@@ -1,0 +1,264 @@
+export const meta = {
+  title: 'Zero Trust Architecture',
+  summary: 'Never trust the network, always verify: every request is checked against user identity, device health and policy, wherever it comes from.',
+  level: 'Intermediate',
+  tags: ['zero trust', 'NIST 800-207', 'BeyondCorp', 'ZTNA', 'identity-aware proxy', 'microsegmentation', 'SPIFFE', 'SPIRE'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Zero trust drops the idea that anything inside the corporate network is safe. Every request, from a person or a service, is **authenticated, authorized and encrypted** based on **identity, device posture and context**, at the moment of access, and checked again over time. Access goes to **specific applications**, not to whole networks.
+</Callout>
+
+## Definition
+
+**Zero trust** is a security model built on the principle **never trust, always verify**. Network location (office LAN, VPN, VPC) grants no implicit trust. **NIST SP 800-207** (2020) defines a **zero trust architecture (ZTA)** as an enterprise plan that uses these ideas for components, workflows and access policies.
+
+Core tenets, in plain words:
+
+- All data sources and services are **resources**; the network is assumed hostile.
+- Every connection is **secured** (encrypted and authenticated) regardless of location.
+- Access is granted **per session** and **per resource**, with **least privilege**.
+- Decisions use **dynamic policy**: who the user is, which device, its health, location, time and behaviour.
+- The organisation **monitors** asset health and **continuously re-evaluates** trust.
+
+## Why it matters
+
+The old **castle and moat** model puts a firewall around the network and trusts everything inside. It fails because:
+
+- **Attackers who get in move sideways** freely (lateral movement), as in most ransomware cases.
+- **Work is not inside the castle**: remote staff, SaaS apps, multiple clouds and contractors.
+- **VPNs** give whole-network access to anyone with valid credentials, and VPN appliances themselves have been a frequent entry point.
+
+```mermaid
+%% Perimeter model vs zero trust model
+flowchart LR
+  subgraph Old ["Perimeter model"]
+    V([Remote user]) -->|"VPN login once"| FW{{"Firewall / VPN"}}
+    FW --> NET["Flat internal network"]
+    NET --> A1[HR app]
+    NET --> A2[Database]
+    NET --> A3[Wiki]
+  end
+  subgraph New ["Zero trust model"]
+    U([User + device]) --> PEP{{"Policy enforcement point"}}
+    PEP -->|"allowed: wiki only"| B3[Wiki]
+    PEP -.->|"denied"| B1[HR app]
+  end
+```
+
+## NIST SP 800-207 components
+
+```mermaid
+%% Control plane decides, data plane enforces
+flowchart TB
+  subgraph CP ["Control plane"]
+    PE["Policy engine (PE) · makes the decision"]
+    PA["Policy administrator (PA) · executes it"]
+    PE <--> PA
+  end
+  S(["Subject · user or service on a device"]) --> PEP{{"Policy enforcement point (PEP)"}}
+  PEP --> R[(Enterprise resource)]
+  PA <-->|"open or close session"| PEP
+  IDM["Identity provider"] --> PE
+  CDM["Device inventory / MDM / EDR"] --> PE
+  TI["Threat intelligence"] --> PE
+  LOG["Activity logs / SIEM"] --> PE
+  POL["Access policies"] --> PE
+```
+
+| Component | Role | Real examples |
+| --- | --- | --- |
+| Policy engine (PE) | Decides allow or deny using policy plus signals | Google Access Context Manager, Okta policies, OPA |
+| Policy administrator (PA) | Turns decisions into session setup or teardown, issues tokens | IAP control plane, Zscaler cloud, Cloudflare Access |
+| Policy enforcement point (PEP) | Sits in the path and allows, blocks or ends connections | Identity-aware proxy, ZTNA connector, Envoy sidecar |
+| Signals | Feed the decision | IdP, MDM (Intune, Jamf), EDR (CrowdStrike), SIEM |
+
+The PE and PA together form the **policy decision point (PDP)**.
+
+## How it works: identity-aware access
+
+**BeyondCorp** is Google's zero trust implementation, described in papers from 2014. Employees reach internal apps from any network through an **access proxy**. There is no privileged corporate network, and the decision depends on the user, the device inventory record and its state.
+
+<Walkthrough
+  title="Employee opens an internal app through an identity-aware proxy"
+  height={360}
+  nodes={[
+    { id: 'laptop', label: 'Laptop browser', sub: 'Asha, home Wi-Fi', x: 9, y: 50, kind: 'client' },
+    { id: 'iap', label: 'Identity-aware proxy', sub: 'PEP', x: 36, y: 50, kind: 'edge' },
+    { id: 'idp', label: 'Okta', sub: 'IdP · SSO', x: 36, y: 14, kind: 'external' },
+    { id: 'posture', label: 'Device posture', sub: 'MDM / EDR', x: 36, y: 86, kind: 'external' },
+    { id: 'pe', label: 'Policy engine', sub: 'PDP', x: 66, y: 16, kind: 'service' },
+    { id: 'app', label: 'Internal wiki', sub: 'no public IP', x: 88, y: 62, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'laptop', to: 'iap', label: 'GET https://wiki.corp.example', detail: 'No VPN. The wiki hostname resolves to the proxy. The wiki itself only accepts connections from the proxy or its connector.' },
+    { from: 'iap', to: 'laptop', label: '302 to IdP (no session)', tone: 'warn', detail: 'There is no valid session cookie, so the proxy sends the browser to the identity provider using OIDC or SAML.' },
+    { from: 'laptop', to: 'idp', label: 'SSO login + passkey (WebAuthn)', detail: 'Asha signs in with a phishing-resistant passkey. The IdP records strength of authentication, not just success.' },
+    { from: 'idp', to: 'iap', label: 'id_token: asha, groups=eng', tone: 'ok', detail: 'Via the browser redirect and code exchange, the proxy gets a signed token with her identity, groups and how she authenticated.' },
+    { from: 'iap', to: 'posture', label: 'lookup device cert CN=LT-4471', detail: 'The device presents a client certificate or agent token. The proxy asks the inventory and EDR what they know about this laptop.' },
+    { from: 'posture', to: 'iap', label: 'managed, disk encrypted, OS current', tone: 'ok', detail: 'The laptop is company-managed, has disk encryption, a recent OS patch level and no active EDR alerts.' },
+    { from: 'iap', to: 'pe', label: 'decide(user, groups, device, app)', detail: 'The proxy sends all signals to the policy engine, along with context such as location and risk score.' },
+    { from: 'pe', to: 'iap', label: 'ALLOW, re-evaluate in 15 min', tone: 'ok', detail: 'Policy: engineering group on a compliant device may use the wiki. The decision is short-lived and will be re-checked.' },
+    { from: 'iap', to: 'app', label: 'GET / + signed identity JWT', detail: 'The proxy forwards the request with a signed header asserting the user. The wiki verifies it rather than trusting the source IP.' },
+    { from: 'app', to: 'iap', label: '200 OK', tone: 'ok', detail: 'The page returns through the proxy. If her EDR raises an alert later, the next evaluation revokes the session.' },
+  ]}
+/>
+
+## Key building blocks
+
+### Strong identity
+
+- **Single sign-on** through one IdP (Okta, Entra ID, Google) with **phishing-resistant MFA** (passkeys, FIDO2 keys).
+- **Short sessions** and step-up authentication for sensitive actions.
+
+### Device posture
+
+- Is the device **managed** and known in inventory? Is the disk encrypted, the OS patched, the EDR running?
+- Usually proven with a **device certificate** or an endpoint agent. Unmanaged devices may get limited, browser-only access.
+
+### Microsegmentation
+
+Inside data centres and clouds, divide workloads into small zones with **default-deny** rules, so a compromised service can only reach what it truly needs.
+
+- **Network level**: security groups, Kubernetes NetworkPolicies, Cilium, Illumio.
+- **Identity level**: service mesh authorization (Istio `AuthorizationPolicy`) based on workload identity, not IPs.
+
+### Workload identity with SPIFFE and SPIRE
+
+Services need identity too. **SPIFFE** is a standard for workload identity: each workload gets an ID like `spiffe://prod.example.com/ns/payments/sa/api` and a short-lived **SVID**, as an X.509 certificate (for mTLS) or a JWT. **SPIRE** is the reference implementation: it **attests** a workload (which node, which Kubernetes service account, which binary) and then issues and rotates its SVID automatically. Both are CNCF graduated projects.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as Workload (payments pod)
+  participant AG as SPIRE agent (on node)
+  participant SV as SPIRE server
+  AG->>SV: Node attestation (cloud instance identity or k8s PSAT)
+  SV-->>AG: Node SVID + registration entries
+  W->>AG: Workload API call (Unix socket)
+  Note over AG: Attest workload via kernel (pid, k8s namespace, service account)
+  AG-->>W: X.509 SVID spiffe://prod/ns/payments/sa/api (TTL 1h)
+  Note over W: Use SVID for mTLS, agent rotates it before expiry
+```
+
+### Continuous verification
+
+Trust is not decided once at login. Sessions are re-evaluated when signals change: a new location, a device falling out of compliance, an EDR alert, impossible travel. Shared Signals frameworks (CAEP) let IdPs and apps tell each other to revoke sessions in near real time.
+
+## ZTNA vs VPN
+
+<Compare items={[
+  { title: 'Traditional VPN', tagline: 'Connect to the network, then roam', points: ['One login, then broad network access', 'Trust based on being on the network', 'VPN gateway is exposed to the internet', 'Hard to apply per-app policy and device checks', 'Hairpins traffic through a central concentrator'] },
+  { title: 'ZTNA', tagline: 'Connect to one app, after every check', points: ['Access per application, never the whole network', 'Decision uses identity, device posture and context', 'Apps are hidden: outbound-only connectors, no inbound ports', 'Continuous re-evaluation of the session', 'Examples: Zscaler Private Access, Cloudflare Access, Google IAP, Tailscale'] },
+]} />
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Limits lateral movement: a stolen login or a compromised pod reaches little',
+    'Works the same for office, home, cloud and SaaS',
+    'Fine-grained, auditable access per user, device and app',
+    'Hides internal apps from the internet behind a proxy',
+    'Strong fit for compliance and for contractors with limited access',
+  ]}
+  cons={[
+    'A journey, not a product: inventory, identity and policy work take years',
+    'Legacy apps and non-HTTP protocols are hard to put behind a proxy',
+    'IdP and policy engine become critical dependencies',
+    'Poorly tuned policies frustrate users or block work',
+    'Vendor marketing blurs what is real zero trust',
+  ]}
+/>
+
+## Best practices
+
+- Start with an **inventory** of users, devices, applications and data flows. You cannot protect what you cannot list.
+- Centralise **identity** with phishing-resistant MFA, then put the most sensitive apps behind an **identity-aware proxy** first.
+- Add **device posture** checks and differentiate managed and unmanaged devices.
+- Replace broad VPN access app by app; keep the VPN for the long tail until it is empty.
+- Use **workload identity and mTLS** (SPIFFE, mesh) for service-to-service traffic, with default-deny authorization.
+- Log every decision and feed it back into detection.
+- Follow a maturity model (CISA Zero Trust Maturity Model) to plan stages.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google BeyondCorp**: employees work from any network without a VPN; access depends on user and device state. Offered commercially as BeyondCorp Enterprise (now Chrome Enterprise Premium) and IAP.
+- **Cloudflare** replaced its internal VPN with Cloudflare Access and hardware security keys; this helped it resist a 2022 phishing campaign that compromised other companies.
+- **US federal government**: OMB memo M-22-09 (2022) required agencies to move toward zero trust, including phishing-resistant MFA.
+- **Kubernetes platforms** use Istio or Linkerd mTLS with SPIFFE identities and authorization policies between services.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **VPN appliances under attack**: in 2024 and 2025 critical flaws in widely used VPN and edge gateways (for example Ivanti Connect Secure and Palo Alto GlobalProtect in 2024) were mass-exploited, pushing many organisations to accelerate ZTNA.
+- **NIST practice guide**: NIST's National Cybersecurity Center of Excellence published SP 1800-35 in 2025, showing many example zero trust builds from commercial vendors.
+- **SSE and SASE convergence**: ZTNA, secure web gateway and CASB are increasingly sold as one Security Service Edge platform, often bundled with SD-WAN as SASE.
+- **Passkeys** and phishing-resistant MFA are now standard requirements in zero trust programmes.
+- **Non-human and AI agent identities**: extending zero trust to workloads and AI agents (short-lived, scoped credentials, workload identity) is a growing focus.
+</Callout>
+
+## Comparison with related concepts
+
+| | Perimeter security | Zero trust | Microsegmentation | Service mesh |
+| --- | --- | --- | --- | --- |
+| Trust basis | Network location | Identity + device + context | Workload labels and rules | Workload identity (mTLS) |
+| Scope | Whole network | Users and workloads | East-west traffic | Service-to-service calls |
+| Granularity | Coarse | Per request or session | Per workload group | Per service and route |
+| Relationship | What zero trust replaces | The overall model | One technique within it | One way to implement it for services |
+
+## Analogy
+
+<Callout type="analogy">
+The perimeter model is an **office building with one guard at the front door**: once your badge works at the entrance, you can walk into any room. Zero trust is a **building where every door has a badge reader** that checks who you are, whether your badge is current, whether you are allowed in this room right now, and logs it. Lose your badge and it stops working everywhere within minutes.
+</Callout>
+
+## Interview questions
+
+<QA q="What does never trust, always verify mean in practice?">
+No request is trusted because of where it comes from. Each access to each resource is **authenticated** (who is the user or workload), **authorized** against policy (is this allowed now), checked for **device posture** and context, and **encrypted**. Sessions are short and re-evaluated, privileges are minimal, and everything is logged. Being on the corporate LAN or VPN gives no extra rights.
+</QA>
+
+<QA q="Explain the NIST SP 800-207 components.">
+- **Policy engine (PE)**: makes the allow or deny decision using policy and signals (identity, device, threat intel, logs).
+- **Policy administrator (PA)**: acts on the decision, setting up or tearing down the session and issuing credentials.
+- **Policy enforcement point (PEP)**: sits in the data path between subject and resource and enforces the decision.
+
+PE and PA together are the **policy decision point**. Example: Okta plus an access policy service as PE/PA, an identity-aware proxy as the PEP.
+</QA>
+
+<QA q="How does ZTNA differ from a VPN?">
+A VPN authenticates once and places the user **on the network**, so they can reach anything routable; the gateway is exposed to the internet. **ZTNA** brokers access to **individual applications**, using identity, device posture and context for each one, hides applications behind outbound-only connectors, and keeps re-checking the session. The blast radius of stolen credentials is one app, not the whole network.
+</QA>
+
+<QA q="What is an identity-aware proxy and how does it work?">
+A reverse proxy in front of internal apps that requires an authenticated identity before forwarding. It redirects unauthenticated users to the IdP (OIDC or SAML), checks device posture, asks the policy engine for a decision, and forwards allowed requests with a **signed identity header** (for example a JWT the app can verify). The app itself is not reachable directly. Google IAP, Cloudflare Access and Pomerium are examples.
+</QA>
+
+<QA q="How do you apply zero trust to service-to-service traffic?">
+- Give every workload a **cryptographic identity** (SPIFFE IDs via SPIRE or a mesh CA), not an IP-based one.
+- Enforce **mTLS** on every connection.
+- Use **default-deny authorization** policies: payments accepts calls only from orders on `POST /charge`.
+- Add **network microsegmentation** as a second layer.
+- Use short-lived credentials and log all decisions.
+</QA>
+
+<QA q="What are SPIFFE and SPIRE?">
+**SPIFFE** is an open standard for workload identity: a URI-style ID (`spiffe://trust-domain/path`) and a verifiable document called an **SVID**, either an X.509 certificate or a JWT, delivered through a local Workload API. **SPIRE** implements it: agents on each node attest the node and the workload (Kubernetes service account, process attributes), then the server issues short-lived SVIDs and rotates them automatically. It solves secret zero for services and works across clusters and clouds.
+</QA>
+
+<QA q="How would you migrate a company from a VPN to zero trust?">
+1. Inventory apps, users and devices; consolidate identity in one IdP with strong MFA.
+2. Deploy device management and posture signals.
+3. Put web apps behind an identity-aware proxy, starting with high-value ones; measure and tune policies.
+4. Add ZTNA connectors for non-web protocols (SSH, RDP, databases).
+5. Microsegment the data centre and adopt mTLS between services.
+6. Shrink VPN access group by group and finally retire it. Communicate and keep break-glass paths.
+</QA>
+
+<Callout type="key">
+Zero trust means **identity and context, not network location, decide access**, for every request and continuously. Know the NIST trio (policy engine, policy administrator, enforcement point), how an identity-aware proxy works, why ZTNA beats VPN, and how SPIFFE and mTLS extend the model to services.
+</Callout>

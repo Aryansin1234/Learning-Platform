@@ -1,0 +1,272 @@
+export const meta = {
+  title: 'Authentication vs Authorization',
+  summary: 'Authentication proves who you are; authorization decides what you are allowed to do. Always in that order.',
+  level: 'Core',
+  tags: ['AuthN', 'AuthZ', 'OAuth 2.0', 'OIDC', 'JWT', 'RBAC', 'ABAC', 'MFA', 'SSO', 'IAM'],
+  order: 1,
+};
+
+<Callout type="tldr">
+**Authentication (AuthN)** answers "who are you?" by verifying identity with passwords, MFA, tokens or certificates. **Authorization (AuthZ)** answers "what can you do?" by checking permissions with models like RBAC or ABAC. Authentication always comes first: you cannot decide what someone may do until you know who they are.
+</Callout>
+
+## Definition
+
+- **Authentication (AuthN)**: the process of **verifying the identity** of a user, device or service. Output: a trusted identity (for example user ID 42, plus how they proved it).
+- **Authorization (AuthZ)**: the process of **deciding whether that identity may perform an action** on a resource. Output: allow or deny.
+
+```mermaid
+%% AuthN establishes identity; AuthZ uses it to decide access
+flowchart LR
+  R([Request]) --> AN{"AuthN: who are you?"}
+  AN -->|"invalid credentials"| E401["401 Unauthorized"]
+  AN -->|"identity verified"| AZ{"AuthZ: may you do this?"}
+  AZ -->|"no permission"| E403["403 Forbidden"]
+  AZ -->|allowed| OK[Resource]
+```
+
+Note the HTTP codes: `401 Unauthorized` really means **unauthenticated**, `403 Forbidden` means **authenticated but not authorized**.
+
+## Side-by-side comparison
+
+| | Authentication (AuthN) | Authorization (AuthZ) |
+| --- | --- | --- |
+| Meaning | Verifying identity | Granting or denying permissions |
+| Question | Who are you? | What can you do? |
+| Order | Comes first | Comes after authentication |
+| Data used | Credentials: password, OTP, biometrics, certificate, token | Policies, roles, attributes, access control lists |
+| Visible to user | Yes: login screen, MFA prompt | Mostly invisible: you just see allowed or denied |
+| Changeable by user | User can change password | Only admins or owners change permissions |
+| Example | Showing your ID at the airport | Being allowed into the VIP lounge |
+| Typical protocols | OIDC, SAML, WebAuthn | OAuth 2.0 scopes, RBAC, ABAC, policy engines |
+
+## Authentication methods
+
+- **Password-based**: something you know. Store only salted, slow hashes (bcrypt, scrypt, Argon2). Weak alone: phishing, reuse, credential stuffing.
+- **Multi-factor (MFA)**: combine factors from different categories:
+  - **know**: password, PIN
+  - **have**: phone (TOTP app, push), hardware key
+  - **are**: fingerprint, face
+- **Token-based**: after login the client holds a token (for example a **JWT** or an opaque session ID) and sends it on each request.
+- **Certificate-based**: the client proves identity with a private key and X.509 certificate, as in **mTLS** between services or smart cards.
+- **Federated / SSO**: an external identity provider authenticates the user and the app trusts it: **OAuth 2.0** (delegated access), **OpenID Connect (OIDC)** (identity layer on OAuth 2.0), **SAML** (XML-based, common in enterprises).
+- **Passkeys / WebAuthn**: public-key credentials bound to a device and the site's origin, so they are phishing-resistant.
+
+### Sessions vs tokens
+
+<Compare items={[
+  { title: 'Server-side session (opaque token)', tagline: 'Random ID; state lives on the server', points: ['Cookie holds a random session ID, server looks it up (Redis, DB)', 'Instant revocation: delete the session', 'Every request needs a lookup in a shared store', 'Small, reveals nothing if leaked beyond being usable'] },
+  { title: 'JWT (self-contained token)', tagline: 'Signed claims; state lives in the token', points: ['Any service can verify it locally with the public key', 'No lookup per request, scales well across microservices', 'Hard to revoke before expiry: keep lifetimes short, use refresh tokens', 'Larger, and claims are readable (signed, not encrypted)'] },
+]} />
+
+### JWT structure
+
+A JWT is three Base64URL-encoded parts joined by dots: `header.payload.signature`.
+
+```js
+// Header
+{ "alg": "RS256", "typ": "JWT", "kid": "2026-key-1" }
+
+// Payload (claims)
+{
+  "iss": "https://auth.example.com",
+  "sub": "user-42",
+  "aud": "orders-api",
+  "exp": 1798675200,
+  "iat": 1798674300,
+  "scope": "orders:read orders:write",
+  "roles": ["customer"]
+}
+
+// Signature
+RS256( base64url(header) + "." + base64url(payload), private_key )
+```
+
+Verifiers must check the **signature** (with the issuer's public key from its JWKS endpoint), `exp`, `iss` and `aud`, and must reject `alg: none` or unexpected algorithms. The payload is only encoded, not encrypted, so never put secrets in it.
+
+## Authorization models
+
+| Model | How decisions are made | Example |
+| --- | --- | --- |
+| RBAC (role-based) | Users get roles, roles get permissions | `admin` can delete users, `viewer` can only read |
+| ABAC (attribute-based) | Rules over attributes of user, resource, action and environment | Allow if `role = manager` AND `location = office` AND during work hours |
+| PBAC (policy-based) | Central, declarative policies evaluated by an engine | AWS IAM JSON policies, OPA/Rego, Cedar |
+| ReBAC (relationship-based) | Access follows relationships in a graph | You can edit a doc if you are in a group that owns its folder (Google Drive) |
+| DAC (discretionary) | The resource owner decides who gets access | Linux file permissions: owner sets `chmod 640` |
+| MAC (mandatory) | A central authority assigns labels; users cannot override | Military clearance: Secret clearance cannot read Top Secret files; SELinux |
+
+RBAC is easy to understand but suffers **role explosion** when rules depend on context. ABAC and ReBAC handle fine-grained and contextual rules at the cost of more complexity.
+
+## OAuth 2.0 and OIDC
+
+**OAuth 2.0** is an **authorization** framework: it lets an app obtain an **access token** to call an API on a user's behalf, with limited **scopes**, without seeing the user's password. **OpenID Connect** adds **authentication** on top: an **ID token** (a JWT) that tells the app who the user is.
+
+### Authorization code flow with PKCE
+
+The recommended flow for web, mobile and single-page apps:
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant A as App (client)
+  participant AS as Authorization server
+  participant API as Resource server (API)
+  Note over A: Create code_verifier, code_challenge = SHA256(verifier)
+  A->>AS: Redirect to /authorize?client_id, scope, code_challenge
+  U->>AS: Log in + MFA + consent
+  AS-->>A: Redirect back with authorization code
+  A->>AS: POST /token with code + code_verifier
+  Note over AS: Check SHA256(verifier) matches challenge
+  AS-->>A: Access token (+ ID token, refresh token)
+  A->>API: GET /orders, Authorization: Bearer access_token
+  API-->>A: 200 data (if token valid and scope allows)
+```
+
+PKCE (Proof Key for Code Exchange) means a stolen authorization code is useless without the original `code_verifier`, which never left the app.
+
+Step through the full flow below, from the first redirect to the RBAC check inside the API:
+
+<Walkthrough
+  title="OAuth 2.0 authorization code + PKCE, then an API call"
+  height={320}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'user Asha', x: 10, y: 50, kind: 'client' },
+    { id: 'app', label: 'Web app', sub: 'OAuth client', x: 36, y: 50, kind: 'service' },
+    { id: 'as', label: 'Authorization server', sub: 'Keycloak / Okta', x: 64, y: 16, kind: 'external' },
+    { id: 'api', label: 'Orders API', sub: 'resource server', x: 64, y: 84, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'app', to: 'browser', label: '302 /authorize?code_challenge=…', detail: 'The user clicks Log in. The app creates a random `code_verifier`, keeps it, and sends only `code_challenge = BASE64URL(SHA256(verifier))` plus `state` in the redirect.' },
+    { from: 'browser', to: 'as', label: 'GET /authorize + login, MFA', detail: 'The browser lands on the authorization server. The user signs in with password and MFA (or a passkey) and approves the requested scopes. The app never sees the password.' },
+    { from: 'as', to: 'browser', label: '302 /callback?code=…&state=…', detail: 'The server stores the challenge with a one-time, short-lived authorization code and redirects back to the registered redirect URI.' },
+    { from: 'browser', to: 'app', label: 'GET /callback?code=…&state=…', detail: 'The app checks that `state` matches what it sent, which blocks CSRF on the login flow.' },
+    { from: 'app', to: 'as', label: 'POST /token code + code_verifier', detail: 'Back-channel call. The server hashes the verifier and compares it to the stored challenge. A thief holding only the code fails here.' },
+    { from: 'as', to: 'app', label: 'access_token (JWT) + id_token', tone: 'ok', detail: 'The app receives a short-lived access token, an ID token describing the user, and usually a refresh token.' },
+    { from: 'app', to: 'api', label: 'GET /orders · Bearer eyJhbGci…', detail: 'The app calls the API with the access token in the `Authorization` header.' },
+    { from: 'api', to: 'api', label: 'verify sig (JWKS), iss, aud, exp', detail: 'The API checks the signature with the authorization server’s cached public keys (JWKS), then issuer, audience and expiry. This is authentication of the request.' },
+    { from: 'api', to: 'api', label: 'RBAC: role viewer → orders:read', detail: 'Now authorization: the token’s roles or scopes are mapped to permissions. Viewer may read orders, so the request is allowed.' },
+    { from: 'api', to: 'app', label: '200 OK [orders]', tone: 'ok', detail: 'Data returns. Had the role lacked the permission, the API would answer `403 Forbidden`; an invalid token would get `401`.' },
+  ]}
+/>
+
+## Authentication and authorization in microservices
+
+```mermaid
+%% Coarse checks at the gateway, fine-grained checks in each service
+flowchart LR
+  C([Client]) -->|"1 · log in"| IDP[("Identity provider · Keycloak / Cognito / Auth0")]
+  IDP -->|"2 · JWT"| C
+  C -->|"3 · request + JWT"| GW{{API gateway}}
+  GW -->|"validate signature, exp, aud, scope"| GW
+  GW -->|"4 · claims forwarded"| OS[Order service]
+  OS -->|"5 · can user-42 view order 99?"| PDP[("Policy engine · OPA / Cedar / OpenFGA")]
+  OS -->|"6 · mTLS"| PS[Payment service]
+```
+
+- **Central identity provider** issues tokens; services never handle passwords.
+- **Gateway** authenticates every request and does coarse authorization (valid token, required scope for the route).
+- **Services** do fine-grained authorization (does this user own this order?), locally or through a policy engine.
+- **Service-to-service** calls use mTLS and workload identity, and propagate the user context when needed.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Clear separation: identity verified once, permissions checked everywhere',
+    'Centralized IdP gives SSO, MFA and audit in one place',
+    'Token-based auth scales across stateless microservices',
+    'Fine-grained AuthZ models (ABAC, ReBAC) enforce least privilege',
+    'Standard protocols (OIDC, OAuth 2.0, SAML) integrate with third parties',
+  ]}
+  cons={[
+    'Complex to get right: token validation, key rotation, revocation',
+    'Central IdP is a critical dependency and high-value target',
+    'JWT revocation is hard before expiry',
+    'RBAC role explosion; ABAC and ReBAC policies are harder to audit',
+    'MFA and strict policies add user friction',
+  ]}
+/>
+
+## Best practices
+
+- Enforce **MFA**, prefer phishing-resistant factors (passkeys, security keys) for admins.
+- Use **OAuth 2.0 + OIDC** with the authorization code flow and **PKCE**; do not build your own protocol.
+- Apply **least privilege**: minimal scopes and roles, time-bound elevated access.
+- Keep **access tokens short-lived**, **rotate refresh tokens**, and rotate signing keys (publish via JWKS with `kid`).
+- **Centralize identity** (one IdP) but **decentralize enforcement** (every service checks AuthZ, default deny).
+- Store tokens safely: `HttpOnly`, `Secure`, `SameSite` cookies in browsers rather than local storage.
+- Log and audit authentication events and authorization denials.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix**: you log in (AuthN, with your email and password or a passkey); your subscription plan then decides what you may do (AuthZ): number of simultaneous streams, HD or 4K, number of profiles.
+- **AWS IAM**: users, roles and services authenticate with credentials or temporary STS tokens; JSON IAM policies decide which actions on which resources are allowed, with explicit deny overriding allow.
+- **GitHub**: login with password plus 2FA or a passkey (AuthN); repository and organization permissions such as read, triage, write, maintain and admin (AuthZ). Fine-grained personal access tokens scope automation to specific repos.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Passkeys go mainstream**: built on WebAuthn/FIDO2, passkeys are supported by Apple, Google and Microsoft platforms and by sites like Google, GitHub, Amazon and PayPal. They are phishing-resistant because the credential is bound to the site's origin.
+- **OAuth 2.1 consolidation**: the OAuth 2.1 draft folds a decade of best practice into one spec: PKCE required for the authorization code flow, the implicit and password grants removed, exact redirect URI matching. RFC 9700 (OAuth 2.0 Security Best Current Practice, 2025) gives the same guidance.
+- **Relationship-based access control**: inspired by Google's Zanzibar paper (which powers Drive, YouTube and other Google services), open source systems such as **OpenFGA** and **SpiceDB** model permissions as relationships for fine-grained, scalable checks.
+- **Policy as code**: **OPA** with the Rego language (CNCF graduated) and **AWS Cedar** (open source, used by Amazon Verified Permissions) separate authorization logic from application code so it can be tested and audited.
+- **Workload identity**: **SPIFFE/SPIRE** (CNCF graduated) issue short-lived cryptographic identities to services, replacing long-lived shared secrets; cloud providers offer similar workload identity federation.
+- **Authorization for AI agents**: the Model Context Protocol (MCP) authorization spec builds on OAuth 2.1, so agents get scoped, user-consented tokens to call tools instead of holding raw API keys. Delegated, least-privilege access for agents is an active area of standards work.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+At the **airport**, the **passport check** is authentication: it proves you are who you say you are. The **boarding pass** is authorization: it decides which flight, which seat and whether you can enter the business lounge. A valid passport does not get you onto any plane you like, and a boarding pass without a matching passport gets you nowhere.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between authentication and authorization?">
+**Authentication** verifies **identity** (who are you?) using credentials such as passwords, MFA, certificates or tokens. **Authorization** decides **permissions** (what can you do?) using roles, attributes or policies. Authentication comes first; authorization uses its result. In HTTP, failure of the first is `401`, failure of the second is `403`.
+</QA>
+
+<QA q="Give a real-life analogy for authentication vs authorization.">
+At an airport, showing your **passport or ID** is authentication: it proves who you are. Your **boarding pass** or **lounge access** is authorization: it determines which flight you may board and whether you can enter the VIP lounge. Similarly, a hotel key card: checking in at the desk with ID is AuthN, the card opening only your room and the gym is AuthZ.
+</QA>
+
+<QA q="What are common authentication and authorization methods?">
+**Authentication**: passwords, MFA (know / have / are), token-based (JWT, opaque session tokens), certificate-based (mTLS), federated SSO (OIDC, SAML), passkeys/WebAuthn.
+
+**Authorization**: RBAC (roles), ABAC (attributes such as role, location, time), PBAC (central policies like AWS IAM, OPA, Cedar), ReBAC (relationships, Zanzibar-style), DAC (owner decides, Linux file permissions), MAC (central labels, military clearance).
+</QA>
+
+<QA q="How does OAuth 2.0 fit into authentication and authorization?">
+OAuth 2.0 is an **authorization** framework: it lets a client app obtain an access token with limited **scopes** to call an API on a user's behalf, without receiving the user's password. By itself it does not tell the app **who** the user is.
+
+**OpenID Connect** adds **authentication** on top of OAuth 2.0: an **ID token** (JWT) with the user's identity, plus a standard userinfo endpoint. So: OIDC for login, OAuth 2.0 access tokens for API access. The recommended flow for both is authorization code with PKCE.
+</QA>
+
+<QA q="How would you design authentication and authorization in a microservices system?">
+1. **Central identity provider** (Keycloak, Amazon Cognito, Auth0, Okta) handles login, MFA, SSO and issues tokens via OIDC/OAuth 2.0.
+2. Clients send a short-lived **JWT access token** on each request; refresh tokens rotate.
+3. The **API gateway** validates the token (signature via JWKS, `exp`, `iss`, `aud`) and checks coarse scopes per route.
+4. The gateway forwards verified claims (or a signed internal token) to services.
+5. Each **service** enforces fine-grained authorization with **RBAC/ABAC** rules, ideally through a shared policy engine (OPA, Cedar, OpenFGA) so policies are consistent and auditable.
+6. **Service-to-service** traffic uses **mTLS** with workload identities (SPIFFE, service mesh), and default deny.
+7. Audit logs for logins and denials; key rotation and short token lifetimes to limit damage from leaks.
+</QA>
+
+<QA q="JWT vs server-side sessions: which would you choose?">
+**Sessions** (opaque ID in a cookie, state in Redis) are simple, small and instantly revocable, but every request needs a store lookup. **JWTs** are verified locally by any service with a public key, which suits distributed microservices, but are hard to revoke before expiry and expose their claims.
+
+A common hybrid: browser to backend uses a session cookie (or a BFF holds the tokens), while internal and API calls use short-lived JWT access tokens with refresh token rotation, plus a deny list for emergencies.
+</QA>
+
+<QA q="RBAC vs ABAC: when would you use each?">
+**RBAC** assigns permissions to roles and roles to users. It is simple and easy to audit; use it when access depends mainly on job function (admin, editor, viewer).
+
+**ABAC** evaluates rules over attributes of user, resource, action and environment, for example allow if `role = manager` AND `department = resource.department` AND request comes from the office network. Use it when rules depend on context or ownership and RBAC would need hundreds of roles. Many systems combine them: roles as one attribute inside ABAC policies.
+</QA>
+
+<Callout type="key">
+AuthN = **who are you**, AuthZ = **what can you do**, always in that order. In interviews mention MFA and OIDC for login, OAuth 2.0 scopes and authorization code + PKCE, JWT vs sessions trade-offs, RBAC vs ABAC, validating tokens at the gateway while enforcing fine-grained rules in services, and least privilege.
+</Callout>

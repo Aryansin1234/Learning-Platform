@@ -1,0 +1,292 @@
+export const meta = {
+  title: 'DNS Deep Dive',
+  summary: 'How a name like www.example.com becomes an IP address, how answers are cached, and how DNS is used to steer traffic.',
+  level: 'Core',
+  tags: ['DNS', 'resolver', 'TTL', 'GeoDNS', 'anycast', 'Route 53', 'DNSSEC', 'DoH', 'records'],
+  order: 5,
+};
+
+<Callout type="tldr">
+DNS is the internet's distributed phone book. A **recursive resolver** walks a hierarchy (**root → TLD → authoritative**) to turn a name into records, then **caches** the answer for its **TTL**. Because every lookup goes through DNS, it is also a cheap global traffic-steering tool: weighted, latency-based, geo and health-checked failover routing all happen at the DNS layer.
+</Callout>
+
+## Definition
+
+The **Domain Name System (DNS)** is a hierarchical, distributed database that maps names (`www.example.com`) to data such as IP addresses, mail servers and text records. No single server knows every answer. Each level of the hierarchy **delegates** responsibility for the level below it.
+
+The four kinds of servers involved in a lookup:
+
+- **Stub resolver**: the small client in your OS (and browser) that asks one question and expects a full answer.
+- **Recursive resolver**: does the legwork of walking the hierarchy and caches results. Run by your ISP, your company, or public services like `1.1.1.1` (Cloudflare), `8.8.8.8` (Google) and `9.9.9.9` (Quad9).
+- **Root servers**: know where each top-level domain (TLD) is hosted. There are 13 root server identities (`a.root-servers.net` to `m.root-servers.net`), each served by many anycast instances worldwide.
+- **TLD servers**: for `.com`, `.org`, `.in` and so on. They know which name servers are authoritative for each domain.
+- **Authoritative name servers**: hold the actual records for a zone such as `example.com` (Route 53, Cloudflare DNS, NS1, your own BIND or PowerDNS).
+
+```mermaid
+%% The DNS hierarchy: each level delegates to the next
+flowchart TB
+  ROOT["Root zone ( . )"] --> COM[".com TLD"]
+  ROOT --> ORG[".org TLD"]
+  ROOT --> IN[".in TLD"]
+  COM --> EX["example.com zone · authoritative NS"]
+  COM --> OTHER["shop.com zone"]
+  EX --> WWW["www.example.com A 203.0.113.25"]
+  EX --> API["api.example.com CNAME"]
+```
+
+## Why it matters
+
+- **Every request starts here**: a slow or broken DNS lookup delays or blocks everything after it.
+- **Indirection**: clients use names, so you can move servers, regions or providers by changing records.
+- **Traffic steering**: DNS answers can differ per user location, health or weight, making DNS the first tier of global load balancing.
+- **Availability risk**: DNS outages are total outages. The 2016 Dyn DDoS took down many large sites that relied on a single DNS provider.
+- **Security**: DNS is a common attack target (spoofing, cache poisoning, hijacked registrar accounts) and a common data source (TXT records for domain verification, SPF, DKIM, DMARC).
+
+## How resolution works
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant B as Browser / OS stub
+  participant R as Recursive resolver
+  participant Root as Root server
+  participant T as .com TLD server
+  participant A as Authoritative NS
+  B->>R: A www.example.com? (RD=1)
+  Note over R: Cache miss
+  R->>Root: www.example.com A?
+  Root-->>R: Referral: com. NS a.gtld-servers.net
+  R->>T: www.example.com A?
+  T-->>R: Referral: example.com NS ns1.example.com + glue
+  R->>A: www.example.com A?
+  A-->>R: A 203.0.113.25, TTL 300 (AA flag)
+  Note over R: Cache answer and referrals per TTL
+  R-->>B: A 203.0.113.25
+```
+
+1. The browser checks its own cache, then asks the OS stub resolver, which checks its cache and the hosts file.
+2. On a miss, the stub sends a **recursive query** (Recursion Desired flag set) to the configured resolver, usually over UDP port 53.
+3. The resolver sends **iterative queries**: the root answers with a **referral** to the `.com` servers, the TLD answers with a referral to `example.com`'s name servers, and the authoritative server returns the real answer with the **Authoritative Answer** flag.
+4. The resolver caches every piece (referrals and answer) for its TTL and returns the answer to the client.
+
+Glue records solve a chicken-and-egg problem: if `example.com`'s name server is `ns1.example.com`, the TLD must also hand out that server's IP address, otherwise the resolver could never reach it.
+
+<Walkthrough
+  title="Resolving www.example.com on a cold cache"
+  height={380}
+  nodes={[
+    { id: 'browser', label: 'Browser + OS stub', sub: 'laptop', x: 10, y: 50, kind: 'client' },
+    { id: 'resolver', label: 'Recursive resolver', sub: '1.1.1.1', x: 40, y: 50, kind: 'service' },
+    { id: 'root', label: 'Root server', sub: 'k.root-servers.net', x: 76, y: 14, kind: 'external' },
+    { id: 'tld', label: '.com TLD server', sub: 'a.gtld-servers.net', x: 76, y: 50, kind: 'external' },
+    { id: 'auth', label: 'Authoritative NS', sub: 'ns1.example.com', x: 76, y: 86, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'browser', to: 'browser', label: 'cache lookup: miss', tone: 'warn', detail: 'Neither the browser’s DNS cache nor the OS cache has a fresh entry for www.example.com.' },
+    { from: 'browser', to: 'resolver', label: 'UDP 53 · A www.example.com? RD=1', detail: 'The stub asks its configured resolver to do the full recursion and return a final answer.' },
+    { from: 'resolver', to: 'root', label: 'www.example.com A?', detail: 'The resolver also misses its cache, so it starts at the root. Modern resolvers use QNAME minimisation and only reveal com. to the root.' },
+    { from: 'root', to: 'resolver', label: 'referral: com. NS a.gtld-servers.net', detail: 'The root does not know the answer, only who runs .com. The referral comes with glue IPs and a 2-day TTL.' },
+    { from: 'resolver', to: 'tld', label: 'www.example.com A?', detail: 'Next hop down the tree: ask a .com server, which Verisign operates.' },
+    { from: 'tld', to: 'resolver', label: 'referral: NS ns1.example.com + glue', detail: 'The TLD knows which name servers are authoritative for example.com, plus their IPs (glue).' },
+    { from: 'resolver', to: 'auth', label: 'www.example.com A?', detail: 'Finally ask the server that actually holds the zone.' },
+    { from: 'auth', to: 'resolver', label: 'A 203.0.113.25 · TTL 300 · AA', tone: 'ok', detail: 'An authoritative answer, valid for 300 seconds. With GeoDNS, this is where the answer could depend on the user’s location.' },
+    { from: 'resolver', to: 'resolver', label: 'cache answer + referrals', detail: 'The A record is cached for 300 s; the com. and example.com referrals for their own TTLs, so the next lookup skips most hops.' },
+    { from: 'resolver', to: 'browser', label: 'A 203.0.113.25', tone: 'ok', detail: 'The browser can now open a TCP or QUIC connection. A warm-cache lookup takes a few ms; this cold one took several round trips.' },
+  ]}
+/>
+
+## Record types
+
+| Record | Maps | Example | Notes |
+| --- | --- | --- | --- |
+| A | Name → IPv4 address | `www  300  A  203.0.113.25` | Several A records give simple round robin |
+| AAAA | Name → IPv6 address | `www  300  AAAA  2001:db8::25` | Clients with IPv6 usually prefer it (Happy Eyeballs) |
+| CNAME | Name → another name | `shop  300  CNAME  shops.myshopify.com` | Not allowed at the zone apex, and cannot coexist with other records on that name |
+| ALIAS / ANAME | Apex name → another name, answered as A/AAAA | Route 53 Alias to an ALB, Cloudflare CNAME flattening | Provider feature, not a standard record type |
+| MX | Domain → mail server, with priority | `@  MX  10 mx1.example.com` | Lower number is preferred |
+| TXT | Name → free text | `v=spf1 include:_spf.google.com ~all` | SPF, DKIM, DMARC, domain verification |
+| NS | Zone → its authoritative name servers | `@  NS  ns1.example.com` | Set at the registrar and inside the zone; they must match |
+| SRV | Service → host, port, priority, weight | `_sip._tcp  SRV  10 60 5060 sip1.example.com` | Used by SIP, XMPP, LDAP, some service discovery |
+| CAA | Which CAs may issue certificates | `@  CAA  0 issue "letsencrypt.org"` | CAs must check it before issuing |
+
+Others worth knowing: **SOA** (zone metadata, including the negative-caching TTL), **PTR** (reverse lookup, IP → name), and **HTTPS / SVCB** (connection hints such as supported HTTP versions).
+
+## TTL and caching layers
+
+Each record carries a **TTL** (time to live) in seconds. Any cache may reuse the answer until the TTL runs out.
+
+```mermaid
+%% An answer can be cached at many layers before the authoritative server is asked
+flowchart LR
+  APP["Browser cache"] --> OS["OS stub cache"]
+  OS --> HOME["Home router / corporate DNS"]
+  HOME --> REC["Recursive resolver cache"]
+  REC --> AUTH["Authoritative server · source of truth"]
+```
+
+- **Low TTL (30-60 s)**: fast failover and changes, more queries (cost on Route 53 and similar, more latency on misses).
+- **High TTL (hours to days)**: fewer lookups and better resilience if your DNS provider has a blip, but changes take that long to reach everyone.
+- **Negative caching**: an `NXDOMAIN` (name does not exist) is cached too, for the TTL taken from the zone's SOA record. Querying a name before you create it can make it look missing for a while.
+- Some resolvers and clients enforce minimum TTLs or keep connections open, so very short TTLs are not always honoured.
+
+## DNS-based load balancing and traffic steering
+
+| Policy | How it decides | Typical use |
+| --- | --- | --- |
+| Round robin | Returns several A records, order rotates | Cheap spreading, no health awareness |
+| Weighted | Returns records in proportion to weights | Canary releases, gradual migrations (90/10) |
+| Latency-based | Picks the region with the lowest measured latency from the resolver | Multi-region apps |
+| Geolocation / GeoDNS | Answers by the user's country or continent | Data residency, localised content |
+| Failover | Primary while healthy, secondary when health checks fail | Active-passive disaster recovery |
+| Multivalue answer | Several healthy records, unhealthy ones removed | Simple health-aware round robin |
+
+**Route 53** offers all of these (simple, weighted, latency, failover, geolocation, geoproximity, IP-based and multivalue), plus **health checks** that probe endpoints from several locations. Cloudflare, NS1, Azure Traffic Manager and Google Cloud DNS offer similar policies.
+
+```mermaid
+%% Health-checked failover at the DNS layer
+flowchart LR
+  U([User]) --> R53{"Route 53 · failover policy"}
+  HC["Health checks · every 10-30 s"] -.-> P
+  R53 -->|primary healthy| P["ALB · us-east-1"]
+  R53 -.->|primary unhealthy| S["ALB · eu-west-1"]
+```
+
+Limits of DNS load balancing:
+
+- The resolver's location stands in for the user's. The **EDNS Client Subnet** extension passes part of the client's IP to improve this, at some privacy cost.
+- Caching means failover is only as fast as the TTL, and clients that ignore TTLs are slower still.
+- DNS cannot see server load, only what health checks report.
+
+## Anycast
+
+With **anycast**, many servers in different places announce the **same IP prefix** over BGP. Internet routing delivers each packet to the topologically nearest one. All root servers, the big public resolvers and most managed DNS providers use anycast: it lowers latency, spreads DDoS traffic across many sites, and a failed site simply stops announcing the prefix.
+
+DNS fits anycast well because most queries are a single UDP packet and its reply, so a routing change mid-flow costs almost nothing.
+
+## Security: DNSSEC, DoT and DoH
+
+<Compare items={[
+  { title: 'DNSSEC', tagline: 'Is this answer authentic?', points: ['Zones sign records: RRSIG signatures, DNSKEY public keys', 'Parent zone publishes a DS record, building a chain of trust up to the root key', 'Stops spoofing and cache poisoning on validating resolvers', 'Does not encrypt anything; key management and rollovers add operational risk'] },
+  { title: 'DoT and DoH', tagline: 'Can anyone on the path read it?', points: ['DNS over TLS: port 853. DNS over HTTPS: normal HTTPS on 443', 'Encrypts the stub-to-resolver hop so Wi-Fi and ISPs cannot read or alter queries', 'Does not prove the data is authentic; the resolver still sees everything', 'DoH is built into browsers; DoT is common in Android Private DNS'] },
+]} />
+
+They solve different problems and work well together: encryption protects the hop to your resolver, DNSSEC lets the resolver verify answers from authoritative servers.
+
+## Propagation myths
+
+"DNS propagation" sounds like changes are pushed outward. They are not. The authoritative server updates almost instantly; what you wait for is **old answers expiring from caches** around the world.
+
+- To change a record quickly, **lower its TTL in advance** (for example to 60 s a day before), make the change, then raise the TTL again.
+- Changing **name servers** at the registrar is slower: the TLD's NS records have their own TTL (often 1-2 days) that you do not control.
+- "Flush DNS" only clears your own machine's cache, not your resolver's.
+- Use `dig @ns1.example.com www.example.com` to see the authoritative truth, and `dig @8.8.8.8 ...` to see what a public resolver still has cached.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Globally distributed and highly scalable through caching',
+    'Indirection lets you move infrastructure without touching clients',
+    'Cheap first tier of global load balancing and failover',
+    'Anycast DNS absorbs large DDoS attacks',
+  ]}
+  cons={[
+    'Caching makes changes and failover slow and only eventually consistent',
+    'Resolver location is a rough stand-in for user location',
+    'A DNS outage or hijack takes the whole service offline',
+    'Plain DNS is unauthenticated and unencrypted by default',
+  ]}
+/>
+
+## Best practices
+
+- Use **two independent DNS providers** or a provider with a strong anycast footprint for critical domains.
+- Keep TTLs **moderate (60-300 s)** for records you may fail over; long TTLs for stable records like MX and NS.
+- Lower TTLs **before** migrations, not during them.
+- Use **ALIAS/flattening** at the apex instead of trying to put a CNAME there.
+- Lock the **registrar account** (MFA, registry lock) since a hijacked registrar beats every other control.
+- Add **CAA** records to restrict which certificate authorities can issue for your domain.
+- Monitor resolution from several regions and alert on unexpected answers.
+
+## Real-world examples
+
+<Callout type="example">
+- **Dyn, October 2016**: a Mirai botnet DDoS against Dyn's DNS made Twitter, GitHub, Netflix and others unreachable for many users, which pushed large sites towards multiple DNS providers.
+- **Facebook, October 2021**: a BGP change withdrew the routes to Facebook's own authoritative DNS servers, so the names stopped resolving and the outage lasted about six hours.
+- **AWS**: Route 53 latency-based routing plus health checks is the standard way to run active-active across regions on AWS.
+- **CDNs**: Akamai uses DNS to map users to nearby edge servers; Cloudflare answers with anycast IPs and lets BGP pick the PoP.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **HTTPS and SVCB records** (RFC 9460, published November 2023) are now queried by major browsers. They advertise HTTP/3 support and Encrypted Client Hello keys in the DNS answer, saving a round trip and enabling ECH.
+- **Encrypted DNS by default**: DoH is on by default in Firefox for many regions, and **DDR** (RFC 9462) lets a device discover that its plain DNS resolver also supports encrypted transport and upgrade automatically, as Apple platforms do. **DNS over QUIC** (RFC 9250) is supported by several public resolvers.
+- **.internal reserved**: in 2024 ICANN reserved the `.internal` TLD for private use, so it will never be delegated publicly. It is a safe name for internal-only zones instead of made-up suffixes.
+- **Stricter CAA and validation checks**: since 2025 the CA/Browser Forum requires CAs to check domain validation and CAA from multiple network vantage points, making DNS-based certificate mis-issuance harder.
+- **Root KSK rollover**: ICANN published a new root key signing key in 2025 and plans to begin signing with it in 2026, the first root key change since 2018. Validating resolvers that do not track trust anchor updates (RFC 5011) need attention.
+</Callout>
+
+## Comparison with related concepts
+
+| | DNS load balancing | Anycast | L4/L7 load balancer |
+| --- | --- | --- | --- |
+| Decides at | Name lookup time | Every packet, via BGP routing | Every connection or request |
+| Failover speed | TTL-bound (seconds to minutes) | Seconds (route withdrawal) | Seconds (health checks) |
+| Health awareness | Health checks if the provider supports them | Only if the site withdraws its route | Built in |
+| Granularity | Per resolver, cached | Per network path | Per connection or request |
+
+Production systems layer them: DNS or anycast picks the region, a load balancer picks the server.
+
+## Analogy
+
+<Callout type="analogy">
+Asking for directions in a new city. You ask a **concierge** (recursive resolver). If they do not know, they ask the **national tourist office** (root), which points to the **city office** (TLD), which points to the **building's front desk** (authoritative). The concierge writes the answer on a sticky note that is valid until it expires (TTL), so the next guest gets it instantly.
+</Callout>
+
+## Interview questions
+
+<QA q="What happens when you type www.example.com into a browser, at the DNS level?">
+1. The browser and OS check their caches and the hosts file.
+2. On a miss, the OS stub sends a recursive query to the configured resolver (ISP, corporate or public such as `1.1.1.1`).
+3. If the resolver has no cached answer, it asks a **root** server, which refers it to the **.com TLD** servers.
+4. The TLD refers it to the **authoritative** name servers for `example.com` (with glue IPs if needed).
+5. The authoritative server returns the A/AAAA record with a TTL.
+6. The resolver caches everything and replies; the browser connects to the IP.
+
+Mention that most lookups are served from cache in a few milliseconds and the full walk is rare.
+</QA>
+
+<QA q="What is the difference between a recursive resolver and an authoritative name server?">
+A **recursive resolver** works on behalf of clients: it accepts a question, walks the hierarchy if needed, caches results and returns a final answer. It owns no zones. An **authoritative server** owns the data for specific zones and only answers about those, setting the AA flag. It never recurses for clients. Mixing the two roles on one public server is discouraged because open recursive resolvers get abused for amplification attacks.
+</QA>
+
+<QA q="Why can you not put a CNAME at the zone apex, and what do you use instead?">
+A CNAME says this name is an alias and has **no other records**. The apex (`example.com`) must have SOA and NS records, so a CNAME there would conflict. Providers offer **ALIAS / ANAME / CNAME flattening**: the authoritative server resolves the target itself and returns plain A/AAAA records. Route 53 Alias records do this for AWS resources such as ALBs and CloudFront distributions.
+</QA>
+
+<QA q="How would you use DNS to fail over between two regions, and what are the limits?">
+Use a **failover** (or latency-based) routing policy with **health checks** on each region's endpoint. When the primary fails its checks, the DNS provider starts answering with the secondary. Keep the TTL short (around 60 s).
+
+Limits: clients and resolvers cache old answers up to the TTL, some ignore TTLs, long-lived connections stay on the dead region until they reconnect, and health checks only see what they probe. For faster failover use **anycast** or a global load balancer (AWS Global Accelerator, Google Cloud's global LB) that keeps the same IP and shifts traffic behind it.
+</QA>
+
+<QA q="What is the difference between DNSSEC and DNS over HTTPS?">
+**DNSSEC** provides **authenticity and integrity**: zones sign their records and resolvers verify the chain of signatures up to the root, preventing spoofed answers and cache poisoning. It does not encrypt. **DoH** (and DoT) provide **confidentiality** on the hop between the client and its resolver, so networks on the path cannot read or tamper with queries. It does not prove the records came from the real zone owner. You want both.
+</QA>
+
+<QA q="Why do DNS changes take time to propagate, and how do you make a cutover fast?">
+Nothing is pushed. Resolvers keep serving cached answers until each record's TTL expires, so the delay equals the old TTL. To cut over fast: lower the TTL to 60 s at least one old-TTL period before the change, make the change, verify with `dig` against the authoritative and several public resolvers, then raise the TTL. Name server changes are slower because the parent TLD's NS TTL is outside your control.
+</QA>
+
+<QA q="How does anycast help DNS, and why is it a good fit?">
+Anycast announces the same IP from many locations, so BGP routes each query to the nearest instance. This cuts latency, spreads DDoS traffic across sites, and gives automatic failover when a site withdraws its route. DNS suits it because a typical query and response is a single UDP exchange, so a route change between packets rarely breaks anything, unlike long TCP sessions.
+</QA>
+
+<QA q="What is GeoDNS and what are its drawbacks?">
+GeoDNS answers differently based on the location of the querying resolver, for example sending Indian users to Mumbai and EU users to Frankfurt. Drawbacks: it sees the **resolver's** IP, not the user's, so users of a distant public resolver are mis-located (EDNS Client Subnet helps); answers are cached per resolver; and it cannot react to real-time load. Latency-based routing usually beats pure geography for performance.
+</QA>
+
+<Callout type="key">
+DNS = **hierarchical, cached name lookup** and the **first tier of traffic steering**. In interviews walk through root → TLD → authoritative, explain TTL trade-offs and why propagation is really cache expiry, name the routing policies (weighted, latency, geo, failover) and their caching limits, and separate DNSSEC (authenticity) from DoH/DoT (privacy).
+</Callout>

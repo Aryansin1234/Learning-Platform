@@ -1,0 +1,419 @@
+export const meta = {
+  title: 'REST vs gRPC vs GraphQL',
+  summary: 'Three ways to shape an API: resources over HTTP, typed RPC over HTTP/2, or a query language over one endpoint. Pick by who calls you and how.',
+  level: 'Core',
+  tags: ['REST', 'gRPC', 'GraphQL', 'protobuf', 'HTTP/2', 'DataLoader', 'federation', 'BFF', 'pagination'],
+  order: 4,
+};
+
+<Callout type="tldr">
+**REST** models your system as resources addressed by URLs and uses plain HTTP verbs, so it is the safest default for public APIs. **gRPC** is typed remote procedure calls with Protobuf over HTTP/2, ideal for fast internal service-to-service traffic and streaming. **GraphQL** lets the client ask for exactly the fields it needs from one endpoint, which suits frontends that stitch together data from many services. Most large systems use all three, each at a different layer.
+</Callout>
+
+## Definition
+
+All three are **API styles**: agreed ways for one program to ask another for data or actions over a network.
+
+- **REST (Representational State Transfer)**: an architectural style from Roy Fielding's 2000 dissertation. Everything is a **resource** with a URL (`/users/42/orders`), and you act on it with standard HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`). Payloads are usually JSON.
+- **gRPC**: an open-source RPC framework started at Google (2015). You define **services and messages** in a `.proto` file, generate client and server code, and call remote methods like local functions. It runs over **HTTP/2** with binary **Protocol Buffers**.
+- **GraphQL**: a query language and runtime released by Facebook (2015). The server publishes a typed **schema**; the client sends a query describing the exact shape it wants, usually as `POST /graphql`, and gets back JSON in that same shape.
+
+```mermaid
+%% A typical split: REST at the public edge, GraphQL as a BFF for apps, gRPC inside
+flowchart LR
+  P([Partner integration]) -->|"REST + JSON"| GW{{API gateway}}
+  W([Web app]) -->|"GraphQL"| BFF["GraphQL BFF / router"]
+  M([Mobile app]) -->|"GraphQL"| BFF
+  GW -->|gRPC| US[User service]
+  GW -->|gRPC| OS[Order service]
+  BFF -->|gRPC| US
+  BFF -->|gRPC| OS
+  OS -->|gRPC| PS[Payment service]
+```
+
+## Why it matters
+
+- The API style decides **how many round trips** a screen needs, how big the payloads are and how easy it is to cache.
+- It shapes **coupling**: a contract-first `.proto` or GraphQL schema is enforced by tooling, while REST relies on documentation such as OpenAPI.
+- It changes **operations**: HTTP caching, load balancing, browser support and debugging with `curl` all behave differently.
+- Interviewers use this question to check whether you can match a tool to a caller (public developer, internal service, frontend team) instead of picking a favourite.
+
+## REST
+
+### Principles
+
+- **Resources, not actions**: `/orders/981` is a thing. The verb comes from the HTTP method, so avoid `/getOrder?id=981`.
+- **Uniform interface**: the same methods, status codes and headers work everywhere.
+- **Stateless**: each request carries everything needed (auth token, parameters). No server-side session is required, which makes horizontal scaling easy.
+- **Cacheable**: responses declare `Cache-Control`, `ETag` and `Last-Modified`, so browsers, CDNs and proxies can reuse them.
+- **Layered system**: clients cannot tell whether they hit the origin, a cache or a gateway.
+- **HATEOAS** (links in responses that tell the client what it can do next) is part of Fielding's definition, but few real APIs use it fully.
+
+### Resource design
+
+```http
+GET    /users/42                 # one user
+GET    /users/42/orders?status=paid&limit=20
+POST   /users/42/orders          # create, returns 201 + Location header
+PATCH  /orders/981               # partial update
+DELETE /orders/981               # returns 204 No Content
+```
+
+- Use **plural nouns** and nest only one level deep (`/users/42/orders`, not `/users/42/orders/981/items/3/notes`).
+- Filter, sort and paginate with **query parameters**.
+- Return errors in one consistent shape, for example **Problem Details** (`application/problem+json`, RFC 9457).
+
+### HTTP methods and idempotency
+
+| Method | Typical use | Safe (no side effects) | Idempotent (repeat = same result) |
+| --- | --- | --- | --- |
+| `GET` | Read a resource or list | Yes | Yes |
+| `HEAD` | Headers only | Yes | Yes |
+| `PUT` | Replace a resource entirely | No | Yes |
+| `DELETE` | Remove a resource | No | Yes |
+| `PATCH` | Partial update | No | Not guaranteed |
+| `POST` | Create, or trigger an action | No | No |
+
+Idempotency matters because networks fail: if a client times out on `PUT /orders/981`, it can safely retry. A `POST /payments` retry could charge twice, so payment APIs (Stripe, Adyen) accept an **`Idempotency-Key`** header. The server stores the key with the first result and returns the same result for any retry.
+
+### Pagination
+
+<Compare items={[
+  { title: 'Offset pagination', tagline: '`?limit=20&offset=40`', points: ['Simple, supports jumping to page N', 'Slow on deep pages: the DB still scans and skips rows', 'Rows shift when items are inserted or deleted, so users see duplicates or gaps'] },
+  { title: 'Cursor (keyset) pagination', tagline: '`?limit=20&after=eyJpZCI6OTgxfQ`', points: ['Cursor encodes the last seen sort key, e.g. `(created_at, id)`', 'Uses an index: `WHERE (created_at, id) < (...)`, fast at any depth', 'Stable while data changes', 'No random page jumps; used by Stripe, Slack and GraphQL Relay connections'] },
+]} />
+
+## gRPC
+
+### How it works
+
+You write the contract once in Protocol Buffers:
+
+```protobuf
+syntax = "proto3";
+
+package orders.v1;
+
+service OrderService {
+  // Unary: one request, one response
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  // Server streaming: one request, a stream of responses
+  rpc WatchOrderStatus(WatchRequest) returns (stream StatusUpdate);
+  // Client streaming: a stream of requests, one response
+  rpc UploadItems(stream Item) returns (UploadSummary);
+  // Bidirectional streaming: both sides stream independently
+  rpc Chat(stream ChatMessage) returns (stream ChatMessage);
+}
+
+message GetOrderRequest {
+  string order_id = 1;
+}
+
+message Order {
+  string order_id = 1;
+  string user_id = 2;
+  int64 total_cents = 3;
+  OrderStatus status = 4;
+  repeated Item items = 5;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PAID = 1;
+  ORDER_STATUS_SHIPPED = 2;
+}
+
+message Item { string sku = 1; int32 qty = 2; }
+message WatchRequest { string order_id = 1; }
+message StatusUpdate { OrderStatus status = 1; }
+message UploadSummary { int32 accepted = 1; }
+message ChatMessage { string text = 1; }
+```
+
+Then `protoc` or `buf generate` produces typed client stubs and server interfaces for Go, Java, Python, C++, TypeScript and more. The numbers (`= 1`, `= 2`) are **field tags**: they identify fields on the wire, so they must never change once published.
+
+### Key features
+
+- **HTTP/2**: many concurrent calls are multiplexed on one TCP connection, headers are compressed (HPACK), and each call is an HTTP/2 stream. The method maps to a path like `POST /orders.v1.OrderService/GetOrder`.
+- **Protobuf encoding**: compact binary, typically several times smaller than the same JSON and faster to parse.
+- **Four call types**: unary, server streaming, client streaming and bidirectional streaming.
+- **Deadlines**: the client says 'I will wait at most 300 ms'. The deadline travels in the `grpc-timeout` header, servers can check how much time is left, and the call fails with `DEADLINE_EXCEEDED` instead of hanging.
+- **Rich status codes**: `OK`, `NOT_FOUND`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED` and others, sent in HTTP/2 **trailers**.
+- **Interceptors** (middleware) for auth, retries, logging and tracing; built-in support for retries, keepalives and health checks.
+
+```mermaid
+%% Deadline propagation: each hop passes on the remaining budget, not a fresh timeout
+sequenceDiagram
+  autonumber
+  participant C as Checkout API
+  participant O as Order service
+  participant I as Inventory service
+  C->>O: CreateOrder with grpc-timeout 300m
+  Note over O: 40 ms of local work, about 260 ms left
+  O->>I: Reserve with grpc-timeout 250m
+  Note over I: Slow disk, no reply in time
+  I--xO: DEADLINE_EXCEEDED
+  O-->>C: UNAVAILABLE, caller can retry or fail fast
+```
+
+### Caveats
+
+- **Browsers** cannot speak native gRPC because they do not expose HTTP/2 trailers to JavaScript. Use **gRPC-Web** (via Envoy or a proxy) or **Connect**, which speaks gRPC, gRPC-Web and its own HTTP/1.1-friendly protocol from one server.
+- **Load balancing**: one long-lived HTTP/2 connection carries all calls, so an L4 load balancer pins a client to one server. Use an **L7 proxy** (Envoy, Linkerd, Istio) or **client-side balancing** (gRPC xDS, DNS with round robin across sub-connections).
+- **Not human-readable**: you need `grpcurl`, `buf curl` or server reflection to poke at it.
+- **No built-in HTTP caching**: calls are `POST`s.
+
+## GraphQL
+
+### Schema, queries and resolvers
+
+The server publishes a typed schema:
+
+```graphql
+type Query {
+  me: User
+  recentOrders(first: Int = 10, after: String): [Order!]!
+}
+
+type User {
+  id: ID!
+  name: String!
+  email: String!
+}
+
+type Order {
+  id: ID!
+  total: Int!
+  customer: User!
+}
+```
+
+The client asks for exactly the fields it needs, in one request:
+
+```graphql
+query RecentOrders {
+  recentOrders(first: 3) {
+    id
+    total
+    customer { name }
+  }
+}
+```
+
+Each field has a **resolver**, a function that fetches its value. `Query.recentOrders` calls the order service; `Order.customer` is called once **per order** to fetch the user. The engine walks the query tree, calls resolvers and assembles JSON that mirrors the query shape. Writes go through **mutations**; live updates through **subscriptions** (usually over WebSockets or SSE).
+
+### The N+1 problem and DataLoader
+
+With 50 orders, a naive `Order.customer` resolver makes **1 call for the list + 50 calls for customers**. That is the N+1 problem, and it gets worse with deeper nesting.
+
+**DataLoader** (a small library, originally from Facebook) fixes it per request:
+
+1. Each resolver calls `userLoader.load(id)` instead of fetching directly. It gets a promise back.
+2. DataLoader **collects all keys requested in the same tick** of the event loop.
+3. It **deduplicates** them and calls your batch function once: `GET /users?ids=7,9`.
+4. It resolves each promise with the matching user and **caches** results for the rest of that request.
+
+<Walkthrough
+  title="GraphQL query fanning out with DataLoader batching"
+  height={320}
+  nodes={[
+    { id: 'client', label: 'Web app', sub: 'Apollo Client', x: 10, y: 50, kind: 'client' },
+    { id: 'gw', label: 'GraphQL server', sub: 'resolvers + DataLoader', x: 44, y: 50, kind: 'service' },
+    { id: 'orders', label: 'Order service', sub: 'gRPC', x: 84, y: 18, kind: 'service' },
+    { id: 'users', label: 'User service', sub: 'REST', x: 84, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'client', to: 'gw', label: 'POST /graphql RecentOrders', detail: 'The app sends one query asking for 3 recent orders with id, total and customer name. Nothing else will come back.' },
+    { from: 'gw', to: 'gw', label: 'parse + validate vs schema', detail: 'The server parses the query, checks every field exists in the schema, and checks depth and cost limits before running anything.' },
+    { from: 'gw', to: 'orders', label: 'ListOrders(limit=3)', detail: 'The `Query.recentOrders` resolver calls the order service once.' },
+    { from: 'orders', to: 'gw', label: '3 orders, customerIds 7, 9, 7', tone: 'ok', detail: 'Each order carries only a customer ID. The customer object lives in another service.' },
+    { from: 'gw', to: 'gw', label: 'userLoader.load(7), (9), (7)', detail: 'The `Order.customer` resolver runs three times. Instead of three calls, DataLoader queues the keys and waits for the end of the tick.' },
+    { from: 'gw', to: 'users', label: 'GET /users?ids=7,9', detail: 'DataLoader deduplicates the keys and sends one batched request. Without it, this would be three separate calls.' },
+    { from: 'users', to: 'gw', label: '200 [user 7, user 9]', tone: 'ok', detail: 'DataLoader maps the results back to each waiting promise, in the order the keys were requested.' },
+    { from: 'gw', to: 'gw', label: 'assemble response tree', detail: 'The engine fills in only the requested fields, dropping email and anything else the services returned.' },
+    { from: 'gw', to: 'client', label: '200 data.recentOrders[3]', tone: 'ok', detail: 'One round trip from the client, two from the server, and a payload shaped exactly like the query.' },
+  ]}
+/>
+
+### Persisted queries
+
+GraphQL queries can be long and arbitrary, which costs bandwidth and opens the door to expensive or malicious queries.
+
+- **Automatic persisted queries (APQ)**: the client sends only a SHA-256 hash of the query. If the server does not know it, it replies `PersistedQueryNotFound`, and the client resends with the full text once. Hashed requests can then be sent as `GET` and cached by a CDN.
+- **Trusted documents (safelisting)**: at build time, the app registers every query it will ever send. In production the server **rejects anything not on the list**. This is the strongest protection for first-party APIs.
+- Also apply **depth limits**, **query cost analysis**, timeouts and rate limits per client.
+
+### Federation
+
+When many teams own parts of one graph, **federation** lets each team run its own **subgraph**, and a **router** (gateway) composes them into one supergraph.
+
+```mermaid
+%% Federation: the router plans a query across subgraphs using entity keys
+flowchart TB
+  C([Client]) -->|"one GraphQL query"| R{{"Router (Apollo Router / Hive Gateway / Fusion)"}}
+  R -->|"query plan step 1"| SU["Users subgraph: type User @key(fields: id)"]
+  R -->|"query plan step 2"| SO["Orders subgraph: extends User with orders"]
+  R -->|"query plan step 3"| SR["Reviews subgraph: extends Order with reviews"]
+  REG[("Schema registry: composition checks")] -.->|"supergraph schema"| R
+```
+
+- Types shared across subgraphs are **entities**, identified by a `@key` (for example `User` by `id`).
+- The router builds a **query plan**: fetch users from one subgraph, then pass their keys to another subgraph to resolve `orders`.
+- A **schema registry** runs composition checks in CI so one team cannot break the graph for others.
+- Netflix, Expedia and many others run federated graphs.
+
+## Comparison
+
+| | REST | gRPC | GraphQL |
+| --- | --- | --- | --- |
+| Contract | Optional (OpenAPI) | Required (`.proto`) | Required (schema SDL) |
+| Transport | HTTP/1.1, HTTP/2, HTTP/3 | HTTP/2 | Usually HTTP `POST`, WebSockets for subscriptions |
+| Payload | JSON (text) | Protobuf (binary) | JSON (text) |
+| Who shapes the response | Server | Server | Client |
+| Over/under-fetching | Common | Some | Avoided by design |
+| Streaming | SSE, WebSockets on the side | Native, 4 modes | Subscriptions, `@defer` / `@stream` (incremental) |
+| HTTP caching | Excellent (`GET`, ETags, CDNs) | None built in | Hard, unless persisted `GET` queries |
+| Browser support | Native | Needs gRPC-Web or Connect | Native |
+| Code generation | Optional | Built in | Common (GraphQL Codegen) |
+| Error model | HTTP status codes | gRPC status codes | `200` with an `errors` array (by convention) |
+| Best fit | Public APIs, simple CRUD | Internal microservices, low latency, streaming | Frontends, BFF, aggregating many services |
+
+## When to use each
+
+<Compare items={[
+  { title: 'REST', tagline: 'Public and partner APIs', points: ['Every language and tool speaks HTTP + JSON', 'CDN and browser caching for reads', 'Easy to explore with curl and docs', 'Stripe, GitHub, Twilio are REST-first'] },
+  { title: 'gRPC', tagline: 'Internal service mesh', points: ['Low latency, small payloads, strict types', 'Deadlines and streaming built in', 'Polyglot teams share one `.proto`', 'Google, Netflix, Uber, Square use it between services'] },
+  { title: 'GraphQL', tagline: 'Backend for frontend (BFF)', points: ['One round trip per screen', 'Frontend teams change queries without backend releases', 'Strong typing for UI code generation', 'Shopify, GitHub, Meta expose GraphQL APIs'] },
+]} />
+
+A common layout: **gRPC** between services inside the cluster, a **GraphQL** BFF or federated router for your own web and mobile apps, and a **REST** API (with OpenAPI docs) for third parties. Google APIs expose REST and gRPC from the same `.proto` using HTTP annotations and transcoding.
+
+## Advantages and disadvantages
+
+### GraphQL
+
+<ProsCons
+  pros={[
+    'Clients fetch exactly what they need in one request',
+    'Strongly typed schema with introspection and great tooling',
+    'Evolves without versions: add fields, deprecate old ones with `@deprecated`',
+    'Federation lets many teams contribute to one API',
+  ]}
+  cons={[
+    'N+1 problems unless every resolver is batched',
+    'HTTP caching and CDN use are harder',
+    'Arbitrary queries need cost limits, depth limits or safelisting',
+    'Errors usually come back as `200 OK`, which confuses standard monitoring',
+  ]}
+/>
+
+### gRPC
+
+<ProsCons
+  pros={[
+    'Fast binary encoding and multiplexed HTTP/2 connections',
+    'Contract-first with generated, type-safe clients in many languages',
+    'Streaming, deadlines and cancellation are first-class',
+  ]}
+  cons={[
+    'No native browser support; needs gRPC-Web or Connect',
+    'Harder to debug by hand; payloads are not readable',
+    'Long-lived connections need L7 or client-side load balancing',
+  ]}
+/>
+
+## Best practices
+
+- **REST**: nouns in URLs, correct status codes, cursor pagination for large lists, `Idempotency-Key` on non-idempotent writes, Problem Details for errors, an OpenAPI document checked in CI.
+- **gRPC**: always set a **deadline**, propagate it downstream, retry only idempotent methods, put a version in the package name (`orders.v1`), and run `buf lint` and `buf breaking` in CI.
+- **GraphQL**: batch every resolver that fetches by key with DataLoader, use trusted documents for first-party apps, enforce depth and cost limits, use Relay-style cursor connections for lists, and deprecate fields instead of removing them.
+- Do not expose your internal gRPC services directly to the internet; put a gateway in front.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **GitHub** offers both a REST API (v3) and a GraphQL API (v4). GraphQL lets integrations fetch a repository, its issues and their labels in one query.
+- **Google Cloud APIs** are defined in Protobuf and served as gRPC and as REST/JSON from the same definitions.
+- **Netflix** runs a federated GraphQL graph for its apps (its DGS framework is open source) and uses gRPC between many backend services.
+- **Shopify** has made GraphQL its primary Admin API and treats its REST Admin API as legacy.
+- **Stripe** is a classic REST API with idempotency keys, cursor pagination and date-based versioning.
+
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+
+- **GraphQL specs moved forward**: the GraphQL spec got a new edition in 2025 after a four-year gap, then a September 2026 edition on a roughly yearly cadence. The **GraphQL over HTTP** specification had its first release in 2026 and standardises the `application/graphql-response+json` media type and status code rules.
+- **Vendor-neutral federation**: the GraphQL Foundation's Composite Schemas working group renamed its draft the **GraphQL Federation specification** in September 2026. It builds on Apollo Federation and ChilliCream's Fusion but is still an early-stage draft, so Apollo Federation remains the production default.
+- **Connect RPC** (from Buf) joined the CNCF as a Sandbox project in 2024. One server speaks gRPC, gRPC-Web and the Connect protocol, so browsers and `curl` can call Protobuf APIs without a translating proxy.
+- **Protobuf Editions** (`edition = "2023"`, then `"2024"`) are replacing the `proto2` / `proto3` syntax split with per-feature settings.
+- **OpenAPI 3.2** (September 2025) added streaming responses (including SSE) and support for the proposed HTTP `QUERY` method, a safe, idempotent read that carries a body.
+- **APIs for AI agents**: agents increasingly call APIs through tool protocols like MCP. Well-described OpenAPI and GraphQL schemas make that much easier.
+
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+**REST** is a restaurant with a fixed menu: each dish (resource) has a number, and you order dish 42 the same way every time. **GraphQL** is a buffet where you hand the chef a list of exactly what you want on one plate. **gRPC** is the kitchen's internal ticket system: short, coded, fast, and only staff can read it.
+</Callout>
+
+## Interview questions
+
+<QA q="Compare REST, gRPC and GraphQL. When would you pick each?">
+- **REST**: resources over HTTP with JSON. Universal, cacheable, easy to debug. Pick it for **public and partner APIs** and simple CRUD.
+- **gRPC**: contract-first RPC with Protobuf over HTTP/2. Fast, typed, streaming, deadlines. Pick it for **internal service-to-service** calls, especially in polyglot or latency-sensitive systems.
+- **GraphQL**: client-shaped queries against a typed schema on one endpoint. Pick it as a **BFF** for web and mobile apps that need data from many services in one round trip.
+
+Many systems combine them: gRPC inside, GraphQL for first-party apps, REST for third parties.
+</QA>
+
+<QA q="What is the N+1 problem in GraphQL and how do you solve it?">
+A list resolver returns N items, and a nested field resolver then runs once per item, each making its own backend call: 1 + N calls. With nesting it multiplies.
+
+Fix it with **DataLoader** (or an equivalent): resolvers call `loader.load(key)`, the loader collects all keys requested in the same tick, deduplicates them and makes **one batched call** (`WHERE id IN (...)` or `GET /users?ids=...`). It also caches per request. Other mitigations: look-ahead at the selection set to join in one query, and query cost limits.
+</QA>
+
+<QA q="Which HTTP methods are idempotent and why does it matter?">
+`GET`, `HEAD`, `PUT`, `DELETE` (and `OPTIONS`) are idempotent: repeating them leaves the server in the same state. `POST` is not, and `PATCH` is not guaranteed to be.
+
+It matters for **retries**. Clients, proxies and service meshes retry on timeouts. Retrying an idempotent call is safe; retrying a `POST /payments` can double-charge. To make a `POST` safe to retry, accept an **`Idempotency-Key`** header, store the key with the first result and replay that result for duplicates.
+</QA>
+
+<QA q="Why does gRPC need special load balancing?">
+gRPC multiplexes all calls over **one long-lived HTTP/2 connection**. An L4 load balancer balances connections, not requests, so every call from that client lands on the same backend, and new backends get no traffic until clients reconnect.
+
+Fixes: an **L7 proxy** that balances per request (Envoy, Linkerd, Istio), or **client-side load balancing** where the gRPC client opens sub-connections to all backends and picks per call (DNS or xDS based). Setting a max connection age on servers also forces periodic rebalancing.
+</QA>
+
+<QA q="Offset vs cursor pagination: which do you use for a large, changing feed?">
+**Cursor (keyset) pagination.** The cursor encodes the last item's sort key, for example `(created_at, id)`, and the next page is `WHERE (created_at, id) < (last values) ORDER BY ... LIMIT 20`. That query uses an index and is fast at any depth, and it does not skip or repeat items when new rows are inserted.
+
+**Offset** (`LIMIT 20 OFFSET 10000`) forces the database to read and discard 10,000 rows and shifts when data changes. It is fine for small admin tables where users need to jump to page N.
+</QA>
+
+<QA q="How do you protect a public GraphQL API from expensive queries?">
+- **Depth limits** and **query cost analysis** (assign a cost per field and list size, reject queries over a budget).
+- **Pagination required** on every list field, with a max page size.
+- **Timeouts** and per-client **rate limits based on cost**, not request count (GitHub and Shopify do this).
+- **Trusted documents / persisted queries** for first-party apps, so arbitrary queries are rejected entirely.
+- Disable introspection in production if the schema is private, and batch resolvers to avoid N+1 amplification.
+</QA>
+
+<QA q="What are gRPC deadlines and why should they be propagated?">
+A deadline is the absolute time by which the client needs an answer. gRPC sends it in the `grpc-timeout` header, and the server can see how much time remains. When it passes, the call is cancelled with `DEADLINE_EXCEEDED`.
+
+Propagating it means each downstream call uses the **remaining** budget, not a fresh timeout. Otherwise a service may keep doing work for a caller that already gave up, wasting resources and making overload worse. Cancellation also flows down the chain.
+</QA>
+
+<QA q="How does GraphQL federation work?">
+Each team owns a **subgraph** with part of the schema. Shared types are **entities** marked with a key, such as `User @key(fields: id)`. Subgraphs can add fields to entities owned elsewhere. A **schema registry** composes all subgraphs into one **supergraph** and checks for conflicts in CI.
+
+At runtime the **router** receives a client query, builds a **query plan**, fetches from one subgraph, passes entity keys to others to resolve their fields, and merges the results. Clients see one graph; teams deploy independently.
+</QA>
+
+<Callout type="key">
+Match the style to the caller: **REST** for anyone on the internet, **gRPC** for your own services talking fast and typed, **GraphQL** for your own frontends that need many things in one round trip. In interviews, mention idempotency and cursor pagination for REST, HTTP/2, deadlines and load balancing for gRPC, and N+1 with DataLoader, persisted queries and federation for GraphQL.
+</Callout>

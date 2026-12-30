@@ -1,0 +1,563 @@
+export const meta = {
+  title: 'Self-hosting Open Models',
+  summary: 'Running open-weight LLMs in production: build vs buy with break-even maths, choosing a model and checking its licence, GPU sizing, vLLM, SGLang and TGI configuration, OpenAI-compatible endpoints, multi-LoRA, autoscaling and scale-to-zero, cold starts, multi-region, observability, security, upgrades and a full Kubernetes deployment.',
+  level: 'Advanced',
+  tags: ['self-hosting', 'open-weight models', 'vLLM', 'SGLang', 'TGI', 'GPU sizing', 'multi-LoRA', 'autoscaling', 'KEDA', 'Kubernetes', 'licensing', 'cold start'],
+  order: 14,
+};
+
+<Callout type="tldr">
+Self-hosting means **you** run the model weights on GPUs you rent or own, behind an API you operate. It pays off when volume is **high and steady**, when data must stay in your network, or when you need things hosted APIs will not give you (a fine-tuned model, many LoRA adapters, custom decoding). It loses when traffic is small or spiky, because idle GPUs cost the same as busy ones. The production recipe: pick a model whose **licence** fits, size GPUs from **weights plus KV cache**, serve with an engine such as **vLLM or SGLang** behind an **OpenAI-compatible** endpoint, autoscale on **queue depth**, attack **cold starts** with local weight caches, and treat every model or engine upgrade as a **gated release with evals**.
+</Callout>
+
+This page builds on [LLM Inference & Serving](#/ai-llm/llm-inference-serving) (KV cache, batching, parallelism) and the quick break-even sketch in [LLM Cost & Latency Optimization](#/ai-llm/llm-cost-latency). Here we do the full decision and the operations.
+
+## Definition
+
+- **Open-weight model**: a model whose trained weights you can download and run, under a licence that may or may not be an open-source licence. Training data and code are often not released.
+- **Self-hosting**: operating inference yourself, on cloud GPUs, a GPU cloud provider, or on-premises hardware. You own capacity, scaling, upgrades and on-call.
+- **Dedicated endpoint**: a middle ground where a provider runs an open model on GPUs reserved for you. You pay per GPU-hour without operating the stack.
+- **Serving engine**: the process that loads the model and runs batched inference (vLLM, SGLang, TGI, TensorRT-LLM, llama.cpp).
+
+## Why it matters
+
+- **Cost at scale**: a busy GPU produces tokens far more cheaply than per-token list prices, an idle one does not.
+- **Data control**: prompts and outputs never leave your network, which can simplify compliance and customer contracts. See [Privacy & Compliance](#/security/privacy-compliance).
+- **Customisation**: fine-tuned weights, dozens of LoRA adapters on one base, grammar-constrained decoding, custom samplers.
+- **Independence**: no surprise deprecations or rate limits, and a fixed model version for as long as you want.
+- **Interviews**: commonly reported questions include "When would you self-host instead of using an API?" and "Design the serving platform for our fine-tuned models". Interviewers look for break-even reasoning, not enthusiasm.
+
+<KeyNumbers items={[
+  { value: '24 / 48 / 80 GB', label: 'Memory on L4, L40S and A100 or H100 class GPUs' },
+  { value: '141 GB', label: 'HBM on an H200. AMD MI300X has 192 GB' },
+  { value: '1-10 min', label: 'Typical cold start for a large model: node, image, weights, warm-up' },
+  { value: '2', label: 'Minimum replicas for any production model that must survive a node failure' },
+  { value: '~2.5x', label: 'A common peak-to-average ratio for user-facing daily traffic' },
+]} />
+
+## Build vs buy
+
+```mermaid
+%% Decision flow for hosted API, dedicated endpoint or full self-hosting
+flowchart TB
+  S["New LLM workload"] --> Q1{"Best hosted frontier model clearly needed?"}
+  Q1 -->|yes| API["Hosted API"]
+  Q1 -->|no| Q2{"Data must stay in your network?"}
+  Q2 -->|yes| SH["Self-host"]
+  Q2 -->|no| Q3{"Steady volume above break-even?"}
+  Q3 -->|no| API
+  Q3 -->|yes| Q4{"Team can run GPUs and on-call?"}
+  Q4 -->|no| DED["Dedicated endpoint"]
+  Q4 -->|yes| SH
+  SH --> H["Often hybrid: API for the long tail"]
+```
+
+### Break-even maths
+
+Per-token pricing scales linearly with volume. Self-hosting is a staircase: a fixed floor (two replicas and an engineer's time), then one more replica per chunk of traffic. The crossover depends mostly on **utilisation**.
+
+```python
+import math
+
+def api_monthly(in_m_per_day, out_m_per_day, price_in=0.50, price_out=1.50):
+    """Hosted price for a model of similar quality, USD per 1M tokens (illustrative)."""
+    return 30 * (in_m_per_day * price_in + out_m_per_day * price_out)
+
+def self_monthly(out_m_per_day, tok_s_per_replica=1500,      # measured at your SLO and prompt mix
+                 gpus_per_replica=2, gpu_hour=2.50,             # e.g. 70B in FP8 with TP=2
+                 peak_to_avg=2.5, autoscale=True, min_replicas=2,
+                 eng_monthly=15_000):                           # share of engineers, on-call, tooling
+    avg_tok_s = out_m_per_day * 1e6 / 86_400
+    if autoscale:
+        replicas = max(min_replicas, avg_tok_s * 1.3 / tok_s_per_replica)   # follow load, 30% headroom
+    else:
+        replicas = max(min_replicas, math.ceil(avg_tok_s * peak_to_avg / tok_s_per_replica))
+    gpu_cost = replicas * gpus_per_replica * gpu_hour * 24 * 30
+    return gpu_cost + eng_monthly
+
+for out_m in [20, 100, 300, 1000]:            # million output tokens per day
+    in_m = out_m * 5                          # 5 input tokens per output token
+    print(out_m, round(api_monthly(in_m, out_m)),
+          round(self_monthly(out_m)), round(self_monthly(out_m, autoscale=False)))
+```
+
+| Output tokens per day | Hosted API per month | Self-host, autoscaled | Self-host, sized for peak |
+| --- | --- | --- | --- |
+| 20M | about 2,400 USD | about 22,200 USD | about 22,200 USD |
+| 100M | about 12,000 USD | about 22,200 USD | about 22,200 USD |
+| 300M | about 36,000 USD | about 25,800 USD | about 36,600 USD |
+| 1B | about 120,000 USD | about 51,100 USD | about 87,000 USD |
+
+All prices are illustrative. What the shape teaches:
+
+- **Below the floor, the API wins by a mile.** Two always-on replicas plus engineering time cost the same whether you serve 1 token or 100 million.
+- **Autoscaling moves break-even** by roughly the peak-to-average ratio. Sizing for peak at 1B tokens per day wastes over 35,000 USD a month.
+- **Throughput is the most important input** and the one most often guessed. Benchmark it at your latency SLO with your real input-to-output ratio (RAG and agents run 5 to 50 input tokens per output token).
+- **Fill the valleys and compare equal quality.** Batch work on idle GPUs raises utilisation for free. If the open model needs longer prompts or more retries to match, include that.
+
+## Picking an open-weight model
+
+1. **Task quality first.** Shortlist two or three model families and sizes, then run your own eval set. Public leaderboards are a starting point, not a decision. See [LLM Evals](#/ai-llm/llm-evals).
+2. **Size for the hardware you can get.** A dense 8B model runs on one 24 to 48 GB GPU. A 70B model needs one to two 80 GB GPUs quantized, two to four in BF16. Large mixture-of-experts models have small active parameters (fast per token) but large total parameters (memory), so they need many GPUs per replica.
+3. **Context length you actually need.** Long context costs KV memory. Do not pay for 128K if requests are 8K.
+4. **Tool calling, structured output and ecosystem**: chat template support for tools, engine support, quantized checkpoints, fine-tuning recipes.
+
+### Licence concerns
+
+Read the licence before you build on a model. Checklist:
+
+| Question | Why it matters |
+| --- | --- |
+| Is it an OSI-style licence (Apache 2.0, MIT) or a custom model licence? | Custom licences can restrict use, distribution or scale |
+| Is commercial use allowed? Are there user-count thresholds? | Some licences (for example the Llama community licences) require a separate agreement above a very large monthly active user count |
+| Is there an acceptable use policy? | Prohibited uses become your contractual obligation, and may need enforcing for your customers |
+| Are outputs restricted, for example from training other models? | Affects distillation and synthetic data plans |
+| Attribution or naming rules for derivatives? | Fine-tuned models may need specific names or notices |
+| Can you redistribute weights to customers or on-premises? | Matters for [customer environment deployments](#/forward-deployed/customer-environment-deployments) |
+
+Have legal review the exact licence version, keep a copy with the model artefact, and record it in your model registry next to the weights hash.
+
+## GPU choice and sizing
+
+| GPU class | Memory | Bandwidth (approx.) | Good for |
+| --- | --- | --- | --- |
+| NVIDIA L4 | 24 GB | 300 GB/s | Small models (up to about 8B quantized), embeddings, cheap inference |
+| NVIDIA L40S | 48 GB | 860 GB/s | 8B to 30B models, multi-LoRA on mid-sized bases |
+| NVIDIA A100 80GB | 80 GB | 2.0 TB/s | 70B quantized on 1 to 2 GPUs, still widely available |
+| NVIDIA H100 80GB | 80 GB | 3.35 TB/s | Default for 70B-class, native FP8 |
+| NVIDIA H200 | 141 GB | 4.8 TB/s | Long context and large models with fewer GPUs |
+| AMD MI300X | 192 GB | 5.3 TB/s | Very large models per GPU, supported by vLLM and SGLang |
+
+Sizing procedure:
+
+```python
+def gpus_needed(params_b, bits, ctx_tokens_in_flight, kv_bytes_per_token, gpu_gb, fill=0.9):
+    weights = params_b * 1e9 * bits / 8
+    kv = ctx_tokens_in_flight * kv_bytes_per_token
+    overhead = 0.08 * weights                 # activations, CUDA graphs, fragmentation
+    need = weights + kv + overhead
+    n = 1
+    while n * gpu_gb * 1e9 * fill < need:
+        n *= 2                                # tensor parallel sizes are powers of two
+    return n, round(need / 1e9)
+
+# 70B, FP8 weights, FP8 KV (~160 KB per token), 64 users x 16K tokens
+print(gpus_needed(70, 8, 64 * 16_000, 163_840, 80))    # (4, 243): 4 x H100 per replica
+print(gpus_needed(70, 8, 64 * 16_000, 163_840, 141))   # (2, 243): 2 x H200 per replica
+```
+
+- **Memory decides the minimum GPU count; throughput decides the replica count.** Fit the model first, then benchmark tokens per second per replica and divide your peak demand by it.
+- **Prefer more, smaller replicas** when the model fits: a failure removes less capacity and there is no cross-GPU communication. Use larger tensor parallelism when you need lower per-token latency or more KV room.
+- **Keep tensor parallelism inside one node** on NVLink. Crossing nodes needs pipeline parallelism and fast networking.
+- **Quantize deliberately.** FP8 is a near-free halving on supported GPUs; INT4 trades quality for fitting on fewer GPUs. See [Quantization Deep Dive](#/ai-llm/quantization).
+
+## The serving stack
+
+```mermaid
+%% Production self-hosting architecture
+flowchart LR
+  C["Apps and agents"] --> GW["LLM gateway: auth, quotas, routing"]
+  subgraph CL["GPU cluster"]
+    R["Inference router: prefix and load aware"]
+    subgraph P1["Model A pool"]
+      A1["vLLM replica 1"]
+      A2["vLLM replica 2"]
+    end
+    subgraph P2["Model B pool, multi-LoRA"]
+      B1["vLLM base + adapters"]
+    end
+    KEDA["Autoscaler: queue depth"]
+  end
+  subgraph ST["Storage"]
+    OBJ[("Object store: weights")]
+    NV[("Node NVMe cache")]
+  end
+  GW --> R
+  R --> A1
+  R --> A2
+  R --> B1
+  OBJ --> NV
+  NV --> A1
+  NV --> B1
+  KEDA -.-> P1
+  GW -->|"fallback"| EXT["Hosted API"]
+```
+
+- An [LLM gateway](#/agentic-ai/llm-gateway) in front handles API keys, tenant quotas, logging and fallback to a hosted model when your pool is saturated or down.
+- An **inference-aware router** keeps requests with the same prefix on the same replica for prefix-cache hits and avoids replicas with a deep queue. Round robin wastes cache.
+- Each model has its own **pool** so one model's load cannot starve another.
+
+### Engine choice
+
+Engine trade-offs are compared in [LLM Inference & Serving](#/ai-llm/llm-inference-serving). For self-hosting the practical default is **vLLM** for breadth of model and hardware support, **SGLang** for heavy prefix reuse and agent workloads, and **TensorRT-LLM** when squeezing NVIDIA hardware justifies a per-GPU build step. Whatever you choose, pin the version and re-test on every upgrade.
+
+### vLLM configuration that matters
+
+```bash
+vllm serve /models/llama-70b-instruct \
+  --served-model-name chat-70b \
+  --tensor-parallel-size 2 \
+  --quantization fp8 \
+  --kv-cache-dtype fp8 \
+  --max-model-len 32768 \
+  --max-num-seqs 256 \
+  --gpu-memory-utilization 0.90 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill \
+  --enable-lora --max-loras 8 --max-lora-rank 64 \
+  --lora-modules support-v3=/adapters/support-v3 legal-v1=/adapters/legal-v1 \
+  --api-key "$VLLM_API_KEY" \
+  --port 8000
+```
+
+| Flag | What it controls | Tuning advice |
+| --- | --- | --- |
+| `--max-model-len` | Longest prompt plus output accepted | Set to what the product needs. Larger values reserve more KV per sequence |
+| `--max-num-seqs` | Maximum sequences batched at once | Raise for throughput, lower to protect inter-token latency |
+| `--gpu-memory-utilization` | Share of GPU memory the engine claims | 0.85 to 0.92. Too high risks out-of-memory during spikes |
+| `--max-loras`, `--max-lora-rank` | Adapters resident per batch and their rank | Size for the adapters you actually serve concurrently |
+
+SGLang (`python -m sglang.launch_server --model-path ... --tp 2`) and TGI (`text-generation-launcher --model-id ... --num-shard 2`) expose equivalent settings.
+
+### OpenAI-compatible endpoints
+
+Engines expose `/v1/chat/completions`, `/v1/completions` and `/v1/models`, so existing SDKs work by changing the base URL. The `model` field picks the base model or a LoRA adapter.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://llm.internal.example.com/v1", api_key=TOKEN)
+resp = client.chat.completions.create(
+    model="support-v3",                 # LoRA adapter served on the chat-70b base
+    messages=[{"role": "user", "content": "Where is my order ORD-1182?"}],
+    max_tokens=400, temperature=0.2, stream=True,
+)
+```
+
+Compatibility is good but not perfect: check tool-calling formats (which depend on the model's chat template and a tool parser setting), structured output parameters, logprobs and usage reporting in streams. Keep a contract test suite that runs against every engine upgrade.
+
+### Multi-LoRA serving
+
+One base model in GPU memory, many small adapters on top. Each request names its adapter, and the engine batches requests for different adapters together using kernels that apply the right low-rank update per row.
+
+- **Memory**: a rank-16 adapter on a 70B model is a few hundred MB, versus 140 GB for a separate full fine-tune.
+- **Throughput**: mixed-adapter batches are slightly slower than base-only batches, and more resident adapters mean less KV room. Treat adapter files as code: scan, sign and review them.
+- **Hot set vs cold set**: keep popular adapters resident, load the long tail on demand from local disk or CPU memory with LRU eviction.
+
+## Autoscaling and scale-to-zero
+
+Scale on LLM signals, not CPU:
+
+- **Queue depth** (for example vLLM's `vllm:num_requests_waiting` metric) is the most direct signal. **KV cache usage** near full predicts preemptions, and **TTFT p95** tells you users are already waiting.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: chat-70b
+spec:
+  scaleTargetRef:
+    name: chat-70b
+  minReplicaCount: 2
+  maxReplicaCount: 12
+  cooldownPeriod: 900                  # GPUs are slow to come back, scale in gently
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(vllm:num_requests_waiting{model_name="chat-70b"})
+        threshold: "8"                 # target waiting requests per replica
+```
+
+| Policy | Cost | User experience | Fits |
+| --- | --- | --- | --- |
+| Fixed, sized for peak | Highest | Best, no cold starts | Small fleets, strict latency |
+| Autoscale with a warm floor | Medium | Good if scale-out starts early | Most interactive products |
+| Scheduled scaling plus autoscale | Low to medium | Good for predictable daily curves | Business-hours internal tools |
+| Scale to zero | Lowest at low volume | First request waits minutes | Dev, staging, rarely used adapters or models |
+
+Scale-to-zero makes sense only when a multi-minute first response is acceptable or a fallback exists. A common compromise: scale the dedicated model to zero but route its traffic to a hosted API or a shared base-plus-LoRA pool while it warms up.
+
+## Cold starts and model loading
+
+<Walkthrough
+  title="Scaling out one 70B replica under load"
+  height={320}
+  nodes={[
+    { id: 'prom', label: 'Prometheus', sub: 'queue depth', x: 10, y: 20, kind: 'service' },
+    { id: 'keda', label: 'Autoscaler', sub: 'KEDA', x: 30, y: 50, kind: 'worker' },
+    { id: 'node', label: 'Node pool', sub: 'GPU nodes', x: 55, y: 20, kind: 'external' },
+    { id: 'obj', label: 'Weights', sub: 'object store', x: 55, y: 82, kind: 'db' },
+    { id: 'pod', label: 'New vLLM pod', sub: 'TP=2', x: 82, y: 50, kind: 'service' },
+    { id: 'router', label: 'Router', sub: 'inference aware', x: 30, y: 85, kind: 'lb' },
+  ]}
+  steps={[
+    { from: 'prom', to: 'keda', label: 'waiting requests above target', detail: 'Queue depth crosses the threshold for a sustained window. Scaling on a short spike would thrash expensive GPUs.' },
+    { from: 'keda', to: 'pod', label: 'replicas 4 to 5', detail: 'A new pod is created but stays Pending if no free GPU node exists.' },
+    { from: 'keda', to: 'node', label: 'cluster autoscaler adds a node', tone: 'warn', detail: 'Provisioning a GPU VM and joining the cluster often takes several minutes, and may fail if the region has no capacity. Warm spare nodes avoid this step.' },
+    { from: 'node', to: 'pod', label: 'pull pre-cached image', detail: 'Engine images are many GB. Pre-pulling them onto node images or using a local registry mirror saves minutes.' },
+    { from: 'obj', to: 'pod', label: 'stream 70 GB of FP8 weights', detail: 'From local NVMe this takes tens of seconds. From remote object storage it depends on bandwidth, which is why weights are cached per node or streamed directly into GPU memory.' },
+    { from: 'pod', to: 'pod', label: 'warm-up and CUDA graph capture', detail: 'The engine profiles memory, allocates the KV pool and captures graphs. The startup probe allows for this, the readiness probe only passes after.' },
+    { from: 'pod', to: 'router', label: 'ready, join pool', tone: 'ok', detail: 'The router starts sending traffic gradually, since the new replica has an empty prefix cache.' },
+  ]}
+/>
+
+Mitigations, roughly in order of impact: **warm spare capacity** (one idle GPU node beats any optimisation), **weights close to GPUs** (local NVMe, a fast shared filesystem, or streaming loaders that read safetensors shards in parallel straight into GPU memory), **smaller weights** (FP8 or INT4), **pre-baked node images** with drivers and engine present, and engine **sleep or wake features** that release GPU memory but keep the process resident, where supported.
+
+## Multi-region
+
+- **Weights replicated** to object storage in each region, with checksums, so a region never depends on another to start.
+- **Capacity differs by region**, so plan per region with a fallback. **Data residency** may pin tenants to a region: route by tenant at the gateway, not by latency alone.
+- **Active-active** for interactive traffic, with each region sized to absorb part of a neighbour's load. Batch work can move to whichever region has spare GPUs.
+- **Same versions everywhere**: identical engine, model hash and config across regions, deployed by [GitOps](#/delivery/gitops), otherwise answers differ by region.
+
+See [Multi-region Architecture](#/architecture-ops/multi-region) for the general patterns.
+
+## Observability
+
+| Layer | Metrics | Why |
+| --- | --- | --- |
+| Request | TTFT, TPOT, end-to-end latency, tokens in and out, error rate, finish reason | User experience and cost per tenant |
+| Engine | Waiting and running requests, KV cache usage, preemptions, prefix cache hit rate, batch size | Saturation before users notice |
+| GPU | Utilisation, memory, power, temperature, ECC and XID errors (for example via the NVIDIA DCGM exporter) | Hardware faults and throttling |
+| Quality | Eval scores on a schedule, parse failures, refusal rate, user feedback | Silent regressions after upgrades |
+
+- Trace each request across gateway, router and engine with [OpenTelemetry](#/agentic-ai/llmops-observability) to attribute slowness to queueing, prefill or decode. Alert on **queue depth and TTFT p95**, not GPU utilisation, and log prompts only under a retention and redaction policy.
+
+## Security
+
+- **Never expose an engine directly.** Default engine servers have minimal or no authentication. Put them behind the gateway, require an API key or mTLS, and lock them down with network policies.
+- **Weights are a supply chain.** Prefer safetensors over pickle-based formats, which can execute code on load. Avoid `trust_remote_code` unless you have reviewed the code. Verify hashes and pin a specific revision. See [Supply Chain Security](#/security/supply-chain-security).
+- **Secrets and patching**: hub tokens and API keys from a [secret manager](#/security/secrets-management), never in images. Engine, CUDA, drivers and base images all receive security fixes.
+- **Multi-tenant isolation**: separate quotas, adapters and logs per tenant. Prefix caches are shared memory, so consider per-tenant cache salting if timing side channels are a concern for your threat model.
+- **Model-level risks** such as prompt injection still apply. See [LLM Guardrails](#/ai-llm/llm-guardrails).
+
+## Upgrade process
+
+```mermaid
+%% Every new model or engine version is a gated release
+stateDiagram-v2
+  [*] --> Candidate: new model or engine version
+  Candidate --> OfflineEval: pinned hash and config
+  OfflineEval --> Rejected: quality or contract tests fail
+  OfflineEval --> LoadTest: evals pass
+  LoadTest --> Rejected: throughput or latency regress
+  LoadTest --> Shadow: capacity plan updated
+  Shadow --> Canary: outputs compared on live prompts
+  Canary --> Rollback: online metrics drop
+  Canary --> Promoted: metrics hold
+  Rollback --> [*]
+  Rejected --> [*]
+  Promoted --> [*]
+```
+
+- **Pin everything**: engine image digest, model revision hash, tokenizer and chat template, quantization config and flags, as one versioned release. Engine upgrades are model changes too: new kernels and schedulers can change outputs.
+- **Expose model aliases** (for example `chat-default`) and move the alias, keeping the previous release cached for fast rollback. Shift traffic with [progressive delivery](#/delivery/progressive-delivery).
+
+## A production Kubernetes deployment
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chat-70b
+  labels: { app: chat-70b }
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app: chat-70b }
+  template:
+    metadata:
+      labels: { app: chat-70b }
+    spec:
+      nodeSelector:
+        gpu.example.com/type: h100
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 120          # let in-flight streams finish
+      initContainers:
+        - name: fetch-weights
+          image: registry.example.com/tools/model-sync:1.4
+          args: ["--src=s3://models/llama-70b-instruct/rev-3f2a9c", "--dst=/models/llama-70b-instruct", "--verify-sha256"]
+          volumeMounts:
+            - { name: model-cache, mountPath: /models }
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai@sha256:PINNED_DIGEST
+          args:
+            - --model=/models/llama-70b-instruct
+            - --served-model-name=chat-70b
+            - --tensor-parallel-size=2
+            - --quantization=fp8
+            - --kv-cache-dtype=fp8
+            - --max-model-len=32768
+            - --gpu-memory-utilization=0.90
+            - --enable-prefix-caching
+          env:
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef: { name: vllm-api-key, key: token }
+          ports:
+            - { name: http, containerPort: 8000 }
+          resources:
+            limits:
+              nvidia.com/gpu: 2
+              memory: 200Gi
+            requests:
+              cpu: "16"
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            failureThreshold: 60                  # up to 10 minutes to load
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          volumeMounts:
+            - { name: model-cache, mountPath: /models, readOnly: true }
+            - { name: dshm, mountPath: /dev/shm }
+      volumes:
+        - name: model-cache
+          hostPath: { path: /mnt/nvme/models, type: DirectoryOrCreate }
+        - name: dshm
+          emptyDir: { medium: Memory, sizeLimit: 16Gi }   # shared memory for tensor parallel workers
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: chat-70b
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: chat-70b }
+```
+
+Why each piece is there:
+
+- **maxUnavailable 0 and maxSurge 1**: never drop below current capacity during a rollout. This needs one spare GPU slot.
+- **Init container with checksum**: weights land on node NVMe once, verified, and are reused by later pods on that node.
+- **Image by digest**: the engine version cannot drift under you.
+- **startupProbe with a long budget** separate from readiness, so slow loads are not killed and unready pods get no traffic.
+- **Long grace period** (add a short preStop sleep if your load balancer deregisters slowly): streams in progress finish instead of being cut. See [Graceful Shutdown](#/delivery/graceful-shutdown).
+- **/dev/shm in memory**: tensor-parallel worker processes communicate through shared memory, and the container default is too small.
+- **PodDisruptionBudget**: node maintenance cannot take all replicas at once. Add a NetworkPolicy so only the gateway namespace can reach port 8000.
+
+More on GPU node pools, operators and cluster practices in [Kubernetes in Production](#/delivery/kubernetes-production).
+
+## Real-world examples
+
+<Callout type="example">
+- **vLLM** is widely used by teams running their own models, and its OpenAI-compatible server has become a de facto interface for self-hosted LLMs.
+- **KServe** and **Ray Serve** are common open-source layers for running model servers on Kubernetes with autoscaling, including scale-to-zero via Knative in KServe's case.
+- **Cloud providers** offer managed endpoints for open-weight models (for example Amazon Bedrock, Google Vertex AI and Azure AI Foundry) and GPU clouds sell dedicated deployments, which is the "buy" side of the same decision.
+- **llm-d** and the Kubernetes Gateway API Inference Extension are open projects aimed specifically at inference-aware routing and distributed serving on Kubernetes.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Lowest cost per token at high, steady utilisation',
+    'Prompts and outputs stay inside your network',
+    'Fine-tuned models and many LoRA adapters on one base',
+    'Pinned model versions with no surprise deprecations',
+    'Full control over decoding, batching and latency trade-offs',
+  ]}
+  cons={[
+    'Fixed floor cost: idle GPUs and engineers cost the same as busy ones',
+    'GPU capacity can be hard to obtain, especially at short notice',
+    'Cold starts make bursty traffic expensive to serve well',
+    'Open models may trail the best hosted models on hard tasks',
+    'You own security patches, upgrades, evals and on-call',
+  ]}
+/>
+
+## When to use and when not
+
+- **Self-host** for steady high-volume narrow tasks (classification, extraction, support with a fine-tuned model), strict data residency, on-premises or air-gapped customers, many tenant adapters, or research needing custom decoding.
+- **Use a dedicated endpoint** when you want GPU-hour pricing and model control without running the stack.
+- **Use a hosted API** for prototypes, spiky or low traffic, and tasks where frontier quality clearly wins.
+- **Go hybrid** in most real systems: self-host the bulk, route hard or overflow requests to an API through the gateway. See [Model Routing & Cascades](#/agentic-ai/model-routing-cascades).
+
+## Best practices
+
+- Benchmark **throughput at your latency SLO** with your real prompt and output length distribution before committing.
+- Keep **at least two replicas** per production model, in different failure domains, and scale on **queue depth** with a warm floor and slow scale-in.
+- Put weights on **local NVMe**, use FP8 to cut load time, and backfill idle capacity with low-priority batch work.
+- Pin **engine digest, model hash, tokenizer and chat template** as one release, and run **contract tests** for the API, tool calling and structured output on every upgrade.
+- Keep a **hosted fallback** wired in the gateway.
+
+## Common pitfalls
+
+- **Break-even maths with guessed throughput**, 100 percent utilisation, or no floor for two replicas, staging and engineering time.
+- **Exposing the engine port** without authentication.
+- **Pulling `latest` images or unpinned model revisions**, so a restart silently changes behaviour.
+- **Readiness that passes before weights load**, sending traffic to a replica that times out.
+- **Scaling on GPU utilisation** and never scaling in.
+- **Ignoring the chat template** or the **licence**: one quietly degrades quality and tool calls, the other surprises you after launch.
+
+## What's new
+
+<Callout type="trend">
+- **Kubernetes-native inference**: the Gateway API Inference Extension and projects such as llm-d add model-aware routing, prefix-aware load balancing and disaggregated prefill and decode on standard clusters.
+- **Faster model loading**: streaming loaders, GPU-direct storage paths and engine sleep or wake features are shrinking cold starts from minutes toward seconds for cached models.
+- **Large open mixture-of-experts models** make expert parallelism and multi-node replicas part of normal self-hosting, not just frontier labs.
+- **More hardware choice**: AMD Instinct GPUs and other accelerators are increasingly supported by mainstream engines, giving more capacity options.
+- **Permissive licences** are more common among strong open-weight releases, but custom licences remain, so the licence check stays.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Hosted API', tagline: 'Pay per token', points: ['Zero ops, instant scale', 'Best frontier models', 'Data leaves your network', 'Cost grows linearly with volume'] },
+  { title: 'Dedicated endpoint', tagline: 'Pay per GPU-hour, provider operates', points: ['Your model or adapters', 'Predictable latency', 'Still pay for idle capacity', 'Less control over the stack'] },
+  { title: 'Self-hosted', tagline: 'You operate everything', points: ['Cheapest at high utilisation', 'Full control and data residency', 'Fixed floor cost and on-call', 'Capacity planning is your problem'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Self-hosting is **owning a delivery fleet instead of using a courier**. The courier charges per parcel and is cheaper until you ship a lot every day. Owning vans makes each parcel cheap, but only if the vans are full: a parked van still costs lease, insurance and a driver. You also need a depot (cluster), maintenance schedule (upgrades), dispatch (router and autoscaler), and a plan for peak season (warm spares or hiring couriers again for overflow).
+</Callout>
+
+## Interview questions
+
+<QA q="How would you decide whether to self-host an open model or use an API?">
+Start with quality: if only a frontier hosted model meets the eval bar, use it. If an open model is good enough, compute break-even. Hosted cost is volume times per-token price, including input tokens. Self-hosted cost is a floor of at least two replicas plus engineering time, then one replica per measured throughput chunk, scaled by real utilisation. Benchmark throughput at your latency SLO with your prompt mix. Add non-cost factors: data residency, customisation like LoRA, version pinning, team capacity. Most often the answer is hybrid: self-host the high-volume narrow workload and keep the API for the long tail and overflow.
+</QA>
+
+<QA q="How do you size GPUs for a 70B model serving 64 concurrent 16K-token sessions?">
+Weights in FP8 are about 70 GB. KV per token for a 70B GQA model is about 320 KB in BF16, 160 KB in FP8. 64 sessions times 16K tokens is about 1M tokens, so about 170 GB of FP8 KV. Add overhead for activations and fragmentation, around 240 GB total. At 90 percent fill of 80 GB GPUs that needs four GPUs per replica, or two 141 GB GPUs. Then benchmark tokens per second per replica at the SLO and divide peak demand by that to get the replica count, plus at least one for redundancy.
+</QA>
+
+<QA q="Which metric would you autoscale on and why not GPU utilisation?">
+Queue depth of waiting requests, optionally combined with KV cache usage and TTFT p95. GPU utilisation reports whether a kernel is running, not how much headroom is left, so it is often near 100 percent at moderate load and gives no signal for scale-in or scale-out. Queue depth directly measures users waiting. Because GPU replicas take minutes to start, scale out early on a sustained signal, keep a warm minimum, and scale in slowly with a long cooldown.
+</QA>
+
+<QA q="What makes cold starts slow and how do you reduce them?">
+Four steps: provisioning a GPU node, pulling a multi-GB image, loading tens to hundreds of GB of weights, and engine warm-up such as KV allocation and CUDA graph capture. Remove node provisioning with warm spare nodes. Remove image pull with pre-baked node images or a local mirror. Speed weight loading with node NVMe caches, streaming loaders that read shards in parallel straight to GPU, and smaller quantized weights. Keep a warm floor of replicas so scale-out absorbs bursts while new ones load, and use a fallback model during warm-up.
+</QA>
+
+<QA q="How does multi-LoRA serving work and what are its limits?">
+The base model is loaded once. Each LoRA adapter is a pair of small low-rank matrices per targeted layer. Requests name an adapter, and the engine batches requests for different adapters together, applying each row's adapter update with specialised kernels. This lets dozens or hundreds of fine-tunes share one GPU pool. Limits: adapters must share the same base and compatible rank, mixed batches are somewhat slower, resident adapters use memory that would otherwise hold KV cache, and loading cold adapters adds latency, so keep a hot set resident with LRU eviction.
+</QA>
+
+<QA q="What security controls do you put around a self-hosted model?">
+Never expose the engine port: route through a gateway with authentication, quotas and logging, and restrict network access to the gateway only. Treat weights as supply chain: safetensors only, no unreviewed remote code, pinned revision with verified hashes, scanned adapters. Keep secrets in a secret manager. Patch engine, CUDA, drivers and base images. Apply data handling policy to prompt logs with redaction and retention limits. Isolate tenants by quotas and adapters, and still apply guardrails against prompt injection and unsafe output.
+</QA>
+
+<QA q="How do you upgrade the model or the engine safely?">
+Treat it as a release. Pin engine digest, model hash, tokenizer, chat template and flags as one versioned bundle. Run offline evals and API contract tests, then load tests to confirm throughput and latency. Shadow live traffic and compare outputs, then canary to a small share or a set of tenants and watch quality and latency metrics. Promote by moving a model alias, and keep the previous bundle deployed or cached for instant rollback. Engine-only upgrades get the same process because kernels and schedulers can change outputs.
+</QA>
+
+<QA q="What licence questions do you ask before adopting an open-weight model?">
+Whether it is a standard open-source licence or a custom model licence. Whether commercial use is permitted and whether there are thresholds such as monthly active users. What the acceptable use policy prohibits and how you will enforce it for your own customers. Whether outputs can be used to train other models. Whether derivatives need specific naming or attribution. Whether you can redistribute weights to customers or on-premises sites. Legal reviews the exact version, and the licence is stored with the model artefact in the registry.
+</QA>
+
+<Callout type="key">
+Self-hosting is a **utilisation business**. Do the break-even with measured throughput, real utilisation and a fixed floor of two replicas plus people. Size GPUs from **weights plus KV**, serve through a gateway to an engine like vLLM with an OpenAI-compatible API, scale on **queue depth** with a warm floor, kill cold starts with **local weights**, pin every version and ship upgrades through **evals, shadow and canary**. Most mature setups are hybrid.
+</Callout>

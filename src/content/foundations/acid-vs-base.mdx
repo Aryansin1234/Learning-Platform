@@ -1,0 +1,276 @@
+export const meta = {
+  title: 'ACID vs BASE',
+  summary: 'Two philosophies for data correctness: strict transactions that are all-or-nothing, or always-available systems that converge later.',
+  level: 'Core',
+  tags: ['ACID', 'BASE', 'transactions', 'isolation levels', 'MVCC', 'WAL', 'PostgreSQL', 'Cassandra', 'DynamoDB'],
+  order: 6,
+};
+
+<Callout type="tldr">
+**ACID** databases treat a group of changes as one indivisible, isolated, durable unit: a bank transfer either fully happens or not at all. **BASE** systems stay available and fast by accepting writes anywhere and letting replicas agree later. Most real systems mix both: ACID for money and inventory, BASE for feeds, counters and telemetry.
+</Callout>
+
+## Definition
+
+A **transaction** is a group of reads and writes that the database treats as one logical operation.
+
+**ACID** is the set of guarantees a transactional database gives:
+
+- **Atomicity**: all the writes in the transaction take effect, or none do.
+- **Consistency**: a transaction moves the database from one valid state to another, never breaking constraints (foreign keys, `CHECK`, unique keys) or your invariants.
+- **Isolation**: concurrent transactions do not see each other's half-finished work. How strictly is set by the **isolation level**.
+- **Durability**: once the database says `COMMIT` succeeded, the data survives a crash or power loss.
+
+**BASE** describes the opposite trade-off, common in large distributed NoSQL stores:
+
+- **Basically available**: the system answers requests even when some nodes or links are down, possibly with partial or stale data.
+- **Soft state**: the state of a replica can change without new input, because updates are still arriving in the background.
+- **Eventual consistency**: if writes stop, all replicas converge to the same value.
+
+<Callout type="note">
+The **C in ACID** is not the **C in CAP**. ACID consistency means "constraints and invariants hold". CAP consistency means "every read sees the latest write" (linearizability). A single-node Postgres is ACID-consistent; it says nothing about replicas.
+</Callout>
+
+## Why it matters
+
+- Picking the wrong model is expensive. Eventual consistency on account balances causes double spending; full serializable transactions on a global like-counter cause needless latency and outages.
+- Interviewers expect you to say **which data needs which guarantee** and to name the anomaly you are protecting against.
+- Isolation bugs are silent. Lost updates and write skew pass every unit test and only appear under real concurrency.
+
+## How ACID is implemented
+
+### Atomicity and durability: the write-ahead log
+
+Every change is first described in a **write-ahead log (WAL)**, an append-only file. Data pages in memory are changed too, but they are written to disk later. The rule is simple: **a change's log record must reach disk before the change itself, and the commit record must reach disk before the client hears "committed"**.
+
+- **PostgreSQL** calls it the WAL. With `synchronous_commit = on` (the default), `COMMIT` waits for the WAL to be `fsync`ed.
+- **MySQL InnoDB** uses a **redo log** for durability and an **undo log** for rollback. `innodb_flush_log_at_trx_commit = 1` (the default) flushes the redo log on every commit.
+- After a crash, the database **replays** the log from the last checkpoint (redo) and treats any transaction without a commit record as aborted. That gives atomicity and durability together.
+
+```mermaid
+%% Commit path: log first, data pages later
+flowchart LR
+  T["Transaction writes"] --> B["Change pages in shared buffers"]
+  T --> W["Append WAL records to WAL buffer"]
+  C["COMMIT"] --> F["fsync WAL up to commit record"]
+  W --> F
+  F --> ACK["Return COMMIT to client"]
+  B -.->|"later: checkpoint or background writer"| D[("Data files")]
+  F -.->|"after crash: replay from checkpoint"| D
+```
+
+<Walkthrough
+  title="Bank transfer in PostgreSQL, then a crash"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Banking app', sub: 'transfer service', x: 9, y: 50, kind: 'service' },
+    { id: 'pg', label: 'Postgres backend', sub: 'one per connection', x: 36, y: 50, kind: 'db' },
+    { id: 'buf', label: 'Shared buffers', sub: 'RAM pages', x: 66, y: 22, kind: 'cache' },
+    { id: 'wal', label: 'WAL on disk', sub: 'pg_wal', x: 66, y: 80, kind: 'queue' },
+    { id: 'data', label: 'Data files', sub: 'heap tables', x: 90, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'pg', label: 'BEGIN', detail: 'The app opens a transaction to move 100 from account 1 to account 2.' },
+    { from: 'app', to: 'pg', label: 'UPDATE … balance - 100 id=1', detail: 'Debit account 1. If a CHECK (balance >= 0) constraint fails, the whole transaction is rolled back here.' },
+    { from: 'pg', to: 'buf', label: 'new row version, lock id=1', detail: 'MVCC: Postgres writes a new version of the row and marks the old one as replaced. A row lock makes a concurrent transfer on account 1 wait. A WAL record is added to the WAL buffer.' },
+    { from: 'app', to: 'pg', label: 'UPDATE … balance + 100 id=2', detail: 'Credit account 2. Same thing: a new row version, a row lock and a WAL record. Other sessions still see the old balances.' },
+    { from: 'app', to: 'pg', label: 'COMMIT', detail: 'The app asks to make both changes permanent at once.' },
+    { from: 'pg', to: 'wal', label: 'write commit record + fsync', detail: 'The commit record and everything before it are flushed to disk. This fsync is usually the slowest part of a small transaction.' },
+    { from: 'pg', to: 'app', label: 'COMMIT', tone: 'ok', detail: 'Only after the fsync returns does the app hear success. Data pages are still only in RAM; they are written to disk later by the checkpointer.' },
+    { from: 'buf', to: 'buf', label: 'power loss', tone: 'bad', detail: 'The server loses power. Every dirty page in shared buffers is gone.' },
+    { from: 'wal', to: 'data', label: 'redo from last checkpoint', detail: 'On restart, Postgres replays WAL records since the last checkpoint and rebuilds the lost page changes.' },
+    { from: 'data', to: 'data', label: 'both rows or neither', tone: 'ok', detail: 'The transfer had a commit record, so both updates are restored. A transaction that crashed before its commit record would stay invisible, as if it never ran.' },
+  ]}
+/>
+
+### Isolation: locks and MVCC
+
+- **Two-phase locking (2PL)**: transactions take shared locks to read and exclusive locks to write, and release them only at the end. Correct, but readers block writers and deadlocks are possible.
+- **MVCC (multi-version concurrency control)**: every write creates a new row version. Readers read a **snapshot** as of their start time and never block writers. Postgres, InnoDB, Oracle, SQL Server (with snapshot options), CockroachDB and Spanner all use MVCC.
+- **Serializable snapshot isolation (SSI)**: MVCC plus tracking of read/write dependencies; if a dangerous pattern appears, one transaction is aborted with a serialization error and must retry. Postgres `SERIALIZABLE` works this way.
+- **Explicit locking**: `SELECT … FOR UPDATE` locks the rows you read so nobody else can change them before you commit.
+
+### Consistency: constraints plus your code
+
+The database enforces what you declare: `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `NOT NULL`, triggers. Business rules it does not know about (for example, "a doctor must stay on call") are only safe if you use the right isolation level or locks.
+
+## Isolation levels and anomalies
+
+### The anomalies
+
+- **Dirty read**: you see another transaction's uncommitted write, which may later be rolled back.
+- **Non-repeatable read**: you read a row twice and get different values because someone committed in between.
+- **Phantom**: you run the same range query twice (`WHERE amount > 100`) and new rows appear.
+- **Lost update**: two transactions read the same value, both modify it and write it back; one change silently disappears.
+- **Write skew**: two transactions read the same data, each makes a decision, and each updates a **different** row. Each is fine alone, together they break an invariant.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Tx A (Alice goes off call)
+  participant DB as Database (snapshot isolation)
+  participant B as Tx B (Bob goes off call)
+  A->>DB: SELECT count(*) FROM on_call → 2
+  B->>DB: SELECT count(*) FROM on_call → 2
+  A->>DB: DELETE Alice from on_call
+  B->>DB: DELETE Bob from on_call
+  A->>DB: COMMIT ok
+  B->>DB: COMMIT ok (different row, no conflict)
+  Note over DB: Write skew: 0 doctors on call. SERIALIZABLE would abort one of them.
+```
+
+### Which level prevents what
+
+| Level | Dirty read | Non-repeatable read | Phantom | Lost update | Write skew | Default in |
+| --- | --- | --- | --- | --- | --- | --- |
+| Read uncommitted | Possible | Possible | Possible | Possible | Possible | Rarely used (Postgres treats it as read committed) |
+| Read committed | Prevented | Possible | Possible | Possible | Possible | PostgreSQL, Oracle, SQL Server |
+| Repeatable read (lock based, ANSI) | Prevented | Prevented | Possible | Prevented | Possible | MySQL InnoDB (see note) |
+| Snapshot isolation | Prevented | Prevented | Prevented for reads | Prevented (first committer wins) | Possible | Postgres `REPEATABLE READ`, Oracle `SERIALIZABLE` |
+| Serializable | Prevented | Prevented | Prevented | Prevented | Prevented | CockroachDB, Spanner, Postgres when requested |
+
+Real engines differ from the ANSI names, so always check the documentation:
+
+- **InnoDB repeatable read** gives plain `SELECT` a consistent snapshot, and **locking reads** (`FOR UPDATE`, `UPDATE`, `DELETE`) use next-key locks to block phantoms. But an `UPDATE` reads the latest committed row, so a read-then-write in application code can still lose an update unless you use `SELECT … FOR UPDATE` or an atomic `SET balance = balance - 100`.
+- **Postgres repeatable read** is snapshot isolation: a concurrent update to the same row fails with a serialization error rather than being lost, but write skew is still possible.
+
+### Fixing the common anomalies
+
+- **Lost update**: use an atomic update (`SET qty = qty - 1`), `SELECT … FOR UPDATE`, or optimistic locking with a version column (`UPDATE … WHERE id = 7 AND version = 3`).
+- **Write skew**: use `SERIALIZABLE` and retry on serialization failure, lock the rows the decision depends on, or turn the invariant into a constraint.
+
+## BASE in practice
+
+BASE systems spread data over many nodes and accept writes without global coordination. They give up multi-row isolation in exchange for availability, low latency and easy horizontal scaling.
+
+```mermaid
+%% How a BASE store converges after accepting writes everywhere
+stateDiagram-v2
+  [*] --> Consistent
+  Consistent --> Diverged: write accepted by some replicas
+  Diverged --> Diverged: more writes, reads may be stale
+  Diverged --> Converging: hinted handoff, read repair, anti-entropy
+  Converging --> Consistent: all replicas hold the same version
+```
+
+Tools BASE systems give you to stay safe:
+
+- **Tunable consistency**: Cassandra `QUORUM` reads and writes, DynamoDB strongly consistent reads.
+- **Conditional writes**: DynamoDB `ConditionExpression`, Cassandra lightweight transactions (`INSERT … IF NOT EXISTS`, built on Paxos).
+- **Idempotent and commutative operations**: counters, sets and CRDTs that merge without conflicts.
+- **Sagas** instead of distributed transactions: a chain of local steps with compensating actions if a later step fails.
+
+## ACID vs BASE
+
+<Compare items={[
+  { title: 'ACID', tagline: 'Correct first, then fast', points: ['All-or-nothing multi-row transactions', 'Isolation levels up to serializable', 'Durable once COMMIT returns', 'Scaling writes needs sharding or distributed SQL', 'Examples: PostgreSQL, MySQL InnoDB, Oracle, CockroachDB, Spanner'] },
+  { title: 'BASE', tagline: 'Available first, correct eventually', points: ['Single-item operations, few or limited transactions', 'Replicas may disagree for a short time', 'Writes accepted even during failures', 'Scales out by adding nodes', 'Examples: Cassandra, DynamoDB default reads, Riak, CouchDB'] },
+]} />
+
+| Data | Pick | Why |
+| --- | --- | --- |
+| Account balances, payments, ledgers | ACID | Money must never be created or lost |
+| Inventory and seat booking | ACID or conditional writes | Prevent overselling |
+| User sessions, shopping carts | BASE | Availability matters more; merges are easy |
+| Likes, view counts, metrics | BASE | Approximate is fine, volume is huge |
+| Social feeds, notifications | BASE | A few seconds of delay is invisible |
+| Configuration, leader election | Strong (consensus) | Every node must agree |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'ACID: simple mental model for developers; the database handles concurrency and crashes',
+    'ACID: strong guarantees for money, inventory and anything with invariants',
+    'BASE: stays available during node failures and network partitions',
+    'BASE: low write latency and near-linear horizontal scaling',
+  ]}
+  cons={[
+    'ACID: coordination (locks, fsync, consensus) costs latency, especially across regions',
+    'ACID: harder to scale writes beyond one primary',
+    'BASE: application must handle stale reads, conflicts and retries',
+    'BASE: anomalies are subtle and push complexity into application code',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **PostgreSQL**: full ACID with MVCC, WAL and SSI for `SERIALIZABLE`. Default isolation is read committed.
+- **MySQL InnoDB**: ACID with redo and undo logs, MVCC and next-key locking. Default isolation is repeatable read.
+- **Cassandra**: BASE by default with tunable consistency per query. Lightweight transactions give compare-and-set on a single partition; logged batches are atomic but not isolated.
+- **DynamoDB**: eventually consistent reads by default, strongly consistent reads on request, and `TransactWriteItems` / `TransactGetItems` for ACID across up to 100 items in one region.
+- **MongoDB**: single-document writes are atomic; multi-document ACID transactions have been available since version 4.0 (replica sets) and 4.2 (sharded clusters).
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Distributed SQL keeps blurring the line**: CockroachDB, YugabyteDB, TiDB and Google Spanner offer ACID transactions across shards and regions. CockroachDB, serializable by default, added a read committed level in 2024 to ease migrations from Postgres.
+- **Amazon Aurora DSQL** (announced at re:Invent in December 2024, generally available in 2025) is a serverless, Postgres-compatible distributed database that uses optimistic concurrency control with snapshot isolation instead of locks.
+- **DynamoDB global tables** gained a multi-Region strong consistency option, announced at re:Invent 2024, so a BASE-first store now offers strong reads across regions.
+- **Cassandra 5.0** (2024) shipped storage-attached indexes and vector search; general-purpose ACID transactions (the Accord protocol, CEP-15) are being developed for a later release.
+- **PostgreSQL 17 and 18** (2024, 2025) focused on performance and operations, such as faster vacuum, incremental backups and asynchronous I/O. The transaction model itself stays the same, which is part of its appeal.
+</Callout>
+
+## Comparison with related concepts
+
+| | ACID | BASE | CAP | PACELC |
+| --- | --- | --- | --- | --- |
+| Scope | Transactions in one database | Distributed data stores | Replicated systems during a partition | Replicated systems, with or without a partition |
+| C means | Constraints and invariants hold | Replicas converge eventually | Every read sees the latest write | Same as CAP |
+| Question it answers | Is my multi-step change safe? | How do I stay up at scale? | During a partition, error or stale answer? | Normally, latency or consistency? |
+
+## Analogy
+
+<Callout type="analogy">
+**ACID** is a bank teller who locks the drawer, counts the money twice, writes the transfer in the ledger in ink and only then says "done". **BASE** is a group chat with friends: everyone posts instantly, messages may arrive in a different order on each phone, and after a while everyone has seen everything.
+</Callout>
+
+## Interview questions
+
+<QA q="Explain each letter of ACID and the mechanism that provides it.">
+- **Atomicity**: write-ahead log plus rollback (undo log in InnoDB, invisible aborted row versions in Postgres). No commit record means the transaction never happened.
+- **Consistency**: declared constraints (keys, foreign keys, `CHECK`) plus correct application logic, protected by isolation.
+- **Isolation**: locks (two-phase locking), MVCC snapshots, or serializable snapshot isolation.
+- **Durability**: `fsync` of the WAL or redo log before acknowledging `COMMIT`, plus replication for machine loss.
+</QA>
+
+<QA q="What is the difference between snapshot isolation and serializable?">
+Under **snapshot isolation** each transaction reads a consistent snapshot and a write-write conflict on the same row aborts one transaction. It prevents dirty reads, non-repeatable reads and lost updates, but allows **write skew**: two transactions read overlapping data and update different rows, breaking an invariant together.
+
+**Serializable** guarantees the result equals some one-at-a-time order. Postgres implements it with SSI: it tracks read-write dependencies and aborts one transaction when a dangerous cycle could form. The cost is more aborts, so the application must retry.
+</QA>
+
+<QA q="Two users click 'buy' on the last item at the same time. How do you prevent overselling?">
+Make the check and the decrement one atomic step:
+
+- `UPDATE stock SET qty = qty - 1 WHERE id = 7 AND qty > 0` and check that one row was affected.
+- Or `SELECT … FOR UPDATE` inside a transaction, then update.
+- Or optimistic locking with a version column, retrying on conflict.
+- In DynamoDB, an `UpdateItem` with `ConditionExpression: qty > :zero`.
+
+Reading the quantity in application code and writing it back later is a classic lost update.
+</QA>
+
+<QA q="What does BASE stand for and when would you choose it over ACID?">
+**Basically available, soft state, eventual consistency.** The store keeps accepting reads and writes during failures, replicas may be briefly out of sync, and they converge when updates stop.
+
+Choose it when availability and write scale matter more than instant agreement and when conflicts are rare or easy to merge: feeds, carts, counters, telemetry, user activity. Keep ACID (or conditional writes) for money, inventory and uniqueness.
+</QA>
+
+<QA q="Is the C in ACID the same as the C in CAP?">
+No. ACID **consistency** means a transaction preserves the database's rules and invariants. CAP **consistency** means linearizability: every read returns the most recent write across all replicas. A single-node database can be ACID-consistent without any notion of replicas, and an eventually consistent store can still enforce single-item constraints.
+</QA>
+
+<QA q="How does a database guarantee durability if it crashes right after COMMIT returns?">
+Before replying, it appends the commit record to the write-ahead log and calls `fsync`, so the log is on stable storage even though the changed data pages are still only in memory. On restart, recovery replays the log from the last checkpoint and redoes every committed change. Uncommitted transactions are ignored or undone. To survive losing the whole machine, add synchronous replication to a standby.
+</QA>
+
+<QA q="How do you get transaction-like behaviour across microservices without a distributed transaction?">
+Use a **saga**: each service does a local ACID transaction and publishes an event; the next step reacts to it. If a step fails, earlier steps run **compensating actions** (refund, release the seat). Use the **transactional outbox** pattern so the database write and the event are recorded atomically, and make every handler idempotent. You accept that intermediate states are visible, which is BASE at the system level.
+</QA>
+
+<Callout type="key">
+ACID protects **multi-step changes** with atomicity (WAL), isolation (locks, MVCC, SSI) and durability (fsync). BASE trades that for **availability and scale**, converging later. In interviews, name the anomaly you are preventing, the isolation level or conditional write that prevents it, and keep strong guarantees only where the data needs them.
+</Callout>

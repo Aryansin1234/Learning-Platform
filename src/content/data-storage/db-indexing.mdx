@@ -1,0 +1,312 @@
+export const meta = {
+  title: 'Database Indexing',
+  summary: 'Extra data structures that let the database find rows without scanning the whole table, at the cost of storage and slower writes.',
+  level: 'Core',
+  tags: ['B-tree', 'B+ tree', 'clustered', 'composite', 'covering index', 'EXPLAIN', 'LSM tree', 'GSI'],
+  order: 2,
+};
+
+<Callout type="tldr">
+An index is a sorted lookup structure (usually a B+ tree) that points to rows, so the database can jump straight to matching data instead of reading every row. Indexes make **reads** fast but cost **storage** and slow down **writes**, because every insert, update and delete must update each index too.
+</Callout>
+
+## Definition
+
+A **database index** is a data structure that speeds up data retrieval at the cost of extra storage and slower writes. It works like the **index at the back of a book**: instead of reading every page to find "replication", you look it up in the index and go straight to page 214.
+
+Without an index, a query like `WHERE email = 'a@x.com'` must do a **full table scan**, reading every row. With an index on `email`, it walks a tree in a handful of steps.
+
+## Why indexes matter
+
+- **Speed up `SELECT` queries** by finding rows in O(log N) instead of O(N).
+- **Avoid full table scans** on large tables.
+- **Speed up `WHERE`, `JOIN`, `ORDER BY` and `GROUP BY`**: the index is already sorted, so sorting and grouping can be skipped.
+- **Enforce uniqueness**: a unique index rejects duplicate emails or account numbers.
+
+```mermaid
+%% Same query, two very different amounts of work
+flowchart LR
+  Q["SELECT * FROM users WHERE email = 'a@x.com'"] --> D{"Index on email?"}
+  D -->|no| FS["Full table scan: read all 10M rows"]
+  D -->|yes| IX["B+ tree lookup: about 3-4 page reads"]
+  IX --> ROW["Fetch the matching row"]
+```
+
+## Types of indexes
+
+| Type | What it does | Example |
+| --- | --- | --- |
+| Primary | Index on the primary key, unique and not null | `product_id` |
+| Unique | Prevents duplicate values | `email`, `account_number` |
+| Clustered | Table rows are physically stored in index order; only **one per table** | InnoDB stores rows inside the primary key B+ tree |
+| Non-clustered (secondary) | Separate structure that points to rows (or to the primary key) | Index on `last_name` |
+| Composite (multi-column) | Index on several columns, sorted by the first, then the second | `(country, city)`, `(user_id, post_date)` |
+| Full-text | Tokenised words for text search | Searching article bodies |
+| Hash | Hash table, **equality only** | `WHERE session_id = ?` |
+| Bitmap | One bit array per distinct value; great for **low-cardinality** columns | `gender`, `status` in data warehouses (Oracle) |
+| Partial | Only indexes rows matching a condition | Only `status = 'active'` orders |
+| Expression (functional) | Indexes the result of an expression | `lower(email)` |
+
+### Clustered vs non-clustered
+
+<Compare items={[
+  { title: 'Clustered', tagline: 'The index is the table', points: ['Leaf pages hold the full rows, sorted by the key', 'Only one per table', 'Range scans on the key are very fast', 'InnoDB: the primary key is always clustered'] },
+  { title: 'Non-clustered', tagline: 'A separate lookup structure', points: ['Leaf pages hold the key plus a pointer (row ID or primary key)', 'Many per table', 'Extra lookup to fetch the full row unless the index covers the query', 'Postgres: all indexes are non-clustered over a heap'] },
+]} />
+
+### SQL vs NoSQL indexing
+
+- **Relational databases** (PostgreSQL, MySQL, SQL Server): B+ tree by default, plus hash, full-text, GIN, GiST, BRIN and others.
+- **MongoDB**: single-field, **compound**, multikey (arrays), **geospatial** (`2dsphere`), **text** and wildcard indexes.
+- **DynamoDB**: the table is indexed by its partition key (and sort key). For other access patterns you add a **GSI** (global secondary index, different partition key, eventually consistent) or an **LSI** (local secondary index, same partition key, different sort key, defined at table creation).
+- **Cassandra**: the primary key is the index; queries are designed around it. Secondary indexes exist but are used sparingly.
+
+## How indexes work internally
+
+### B-tree / B+ tree
+
+Most databases use a **B+ tree**: a wide, shallow, balanced tree where internal nodes hold only keys for navigation and **leaf nodes hold the data (or pointers) and are linked together** for range scans.
+
+```mermaid
+%% B+ tree: navigate from root to leaf, then walk the leaf chain for ranges
+flowchart TB
+  R["Root: 30 | 60"] --> I1["10 | 20"]
+  R --> I2["40 | 50"]
+  R --> I3["70 | 80"]
+  I1 --> L1["Leaf: 1-9"]
+  I1 --> L2["Leaf: 10-19"]
+  I1 --> L3["Leaf: 20-29"]
+  I2 --> L4["Leaf: 30-39"]
+  I2 --> L5["Leaf: 40-59"]
+  I3 --> L6["Leaf: 60-79"]
+  I3 --> L7["Leaf: 80+"]
+  L1 -.-> L2 -.-> L3 -.-> L4 -.-> L5 -.-> L6 -.-> L7
+```
+
+- Lookup, insert and delete are **O(log N)**. Because each node holds hundreds of keys, a table with a billion rows is only about 4 levels deep.
+- Supports **equality, ranges (`BETWEEN`, `>`), prefix `LIKE 'abc%'` and sorting**.
+
+### Hash index
+
+A hash table from key to row location. **O(1)** equality lookups, but **no ranges and no ordering**. Used by Postgres hash indexes, MySQL MEMORY tables and many key-value stores.
+
+### GIN and GiST (PostgreSQL)
+
+- **GIN** (generalized inverted index): maps each element (word, array item, JSON key) to the rows containing it. Used for full-text search, `jsonb` and arrays.
+- **GiST** (generalized search tree): a framework for tree indexes over complex types, used for geometric data (PostGIS), ranges and nearest-neighbour search.
+
+### Covering indexes and index-only scans
+
+If an index contains **every column a query needs**, the database can answer from the index alone, never touching the table. This is an **index-only scan**.
+
+```sql
+-- Query: list a user's recent post titles
+SELECT post_date, title
+FROM posts
+WHERE user_id = 42
+ORDER BY post_date DESC
+LIMIT 20;
+
+-- Covering index: filter column, sort column, then the selected column
+CREATE INDEX idx_posts_user_date
+  ON posts (user_id, post_date DESC) INCLUDE (title);
+```
+
+`INCLUDE` (Postgres, SQL Server) stores extra columns in the leaf pages without making them part of the sort key.
+
+## Composite indexes and the leftmost prefix rule
+
+A composite index on `(country, city)` is sorted by `country` first, then by `city` within each country, like a phone book sorted by last name then first name.
+
+| Query | Uses the `(country, city)` index? |
+| --- | --- |
+| `WHERE country = 'IN'` | Yes, leftmost column |
+| `WHERE country = 'IN' AND city = 'Pune'` | Yes, both columns |
+| `WHERE city = 'Pune'` | Usually no: skips the leftmost column (Postgres 18 skip scan can help) |
+| `WHERE country = 'IN' ORDER BY city` | Yes, and no extra sort is needed |
+
+**Column order rule of thumb**: equality-filtered columns first, then range or sort columns.
+
+## Selectivity and cardinality
+
+- **Cardinality**: how many distinct values a column has. `email` is high, `is_active` is low.
+- **Selectivity**: the fraction of rows a condition returns. `WHERE email = ?` returns 1 row (highly selective); `WHERE is_active = true` might return 95% of rows (not selective).
+
+A B-tree index helps most for **highly selective** conditions. For a condition that returns most of the table, the planner will (correctly) choose a full scan, because random index lookups are slower than one sequential read. Low-cardinality columns are better served by bitmap indexes, partial indexes or as the second column of a composite index.
+
+## Using EXPLAIN
+
+```sql
+CREATE INDEX idx_orders_customer ON orders (customer_id);
+
+EXPLAIN ANALYZE
+SELECT * FROM orders WHERE customer_id = 1001;
+-- Before: Seq Scan on orders  (actual time=0.02..812.4 rows=37)
+-- After:  Index Scan using idx_orders_customer on orders  (actual time=0.03..0.21 rows=37)
+
+-- Partial index: only the rows you actually query
+CREATE INDEX idx_orders_pending ON orders (created_at) WHERE status = 'pending';
+
+-- Expression index: make case-insensitive lookups indexable
+CREATE INDEX idx_users_email_lower ON users (lower(email));
+```
+
+`EXPLAIN` shows the plan the optimizer chose; `EXPLAIN ANALYZE` actually runs the query and reports real timings and row counts.
+
+Here is what happens inside PostgreSQL when that indexed query runs: the planner picks the index, the executor walks the B-tree from root to leaf, then fetches the matching rows from the table heap.
+
+<Walkthrough
+  title="PostgreSQL Index Scan: planner, B-tree seek, heap fetch"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'App', sub: 'psql / driver', x: 9, y: 50, kind: 'client' },
+    { id: 'pg', label: 'PostgreSQL', sub: 'planner + executor', x: 32, y: 50, kind: 'service' },
+    { id: 'root', label: 'Root page', sub: 'idx_orders_customer', x: 58, y: 16, kind: 'db' },
+    { id: 'inner', label: 'Internal page', sub: 'keys 1000-1999', x: 86, y: 16, kind: 'db' },
+    { id: 'leaf', label: 'Leaf page', sub: 'key → TID list', x: 86, y: 54, kind: 'db' },
+    { id: 'heap', label: 'Table heap', sub: 'orders pages', x: 58, y: 86, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'pg', label: 'SELECT * ... WHERE customer_id=1001', detail: 'The query arrives. The planner sees a filter on customer_id and an index on that column.' },
+    { from: 'pg', to: 'pg', label: 'estimate 37 rows → Index Scan', detail: 'Using table statistics, the planner estimates very few matching rows, so an index scan is far cheaper than reading the whole table.' },
+    { from: 'pg', to: 'root', label: 'seek customer_id = 1001', detail: 'The executor starts at the root page of the B-tree, usually already in shared buffers.' },
+    { from: 'root', to: 'inner', label: 'follow child for 1000-1999', detail: 'Each page holds sorted separator keys. A binary search picks the child pointer that covers 1001.' },
+    { from: 'inner', to: 'leaf', label: 'follow child → leaf page', detail: 'Three or four levels are enough for hundreds of millions of rows, so this is only a few page reads.' },
+    { from: 'leaf', to: 'pg', label: 'TIDs (4521,7) (4521,9) ...', detail: 'The leaf holds entries for key 1001, each pointing to a tuple ID: heap page number and slot.' },
+    { from: 'pg', to: 'heap', label: 'read heap page 4521', detail: 'The executor follows each TID into the table. When many rows match, Postgres switches to a Bitmap Heap Scan to read each page once, in order.' },
+    { from: 'heap', to: 'pg', label: 'tuples + MVCC visibility check', detail: 'Postgres indexes do not store visibility, so each tuple is checked against the snapshot. An index-only scan can skip this when the visibility map says the page is all-visible.' },
+    { from: 'pg', to: 'app', label: '37 rows in 0.2 ms', tone: 'ok', detail: 'Rows stream back. Without the index this was a sequential scan of every page.' },
+  ]}
+/>
+
+## B-trees vs LSM trees
+
+Write-heavy databases often use a **log-structured merge tree (LSM tree)** instead of a B-tree.
+
+```mermaid
+%% LSM write path: append in memory, flush sorted files, compact in background
+flowchart LR
+  W["Write"] --> WAL["Write-ahead log on disk"]
+  W --> MEM["Memtable in memory (sorted)"]
+  MEM -->|"full: flush"| S0["SSTable L0"]
+  S0 -->|compaction| S1["SSTable L1"]
+  S1 -->|compaction| S2["SSTable L2"]
+  RD["Read"] --> MEM
+  RD -->|"check Bloom filters"| S0
+```
+
+<Compare items={[
+  { title: 'B-tree / B+ tree', tagline: 'Read-optimized, update in place', points: ['Fast point and range reads', 'Writes do random I/O to update pages', 'Predictable read latency', 'PostgreSQL, MySQL InnoDB, SQL Server, Oracle'] },
+  { title: 'LSM tree', tagline: 'Write-optimized, append and compact', points: ['Writes are sequential appends, very high throughput', 'Reads may check several files (Bloom filters help)', 'Background compaction uses CPU and I/O', 'Cassandra, RocksDB, LevelDB, ScyllaDB, HBase'] },
+]} />
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Much faster reads: O(log N) instead of a full scan',
+    'Speeds up joins, sorting and grouping',
+    'Enforces uniqueness and supports constraints',
+    'Covering indexes can answer queries without touching the table',
+  ]}
+  cons={[
+    'Extra storage, sometimes larger than the table itself',
+    'Slower writes: every index is updated on insert, update and delete',
+    'Too many indexes confuse the planner and waste memory',
+    'Unused or duplicate indexes are pure cost',
+  ]}
+/>
+
+## Best practices
+
+- Index columns used in **`WHERE`, `JOIN` and `ORDER BY`**, starting with the queries that run most often.
+- Order composite indexes by the **leftmost prefix** rule: equality columns first, then range or sort columns.
+- **Avoid indexing low-selectivity columns** on their own (booleans, status with 3 values).
+- Use **covering indexes** for hot queries, and **partial indexes** when you only query a subset.
+- Always check plans with **`EXPLAIN` / `EXPLAIN ANALYZE`**, not intuition.
+- **Drop unused indexes** (Postgres `pg_stat_user_indexes`, MySQL `sys.schema_unused_indexes`).
+- Create indexes on large live tables without locking (`CREATE INDEX CONCURRENTLY` in Postgres, online DDL in MySQL).
+
+## Real-world examples
+
+<Callout type="example">
+- **E-commerce**: index on `product_id` for product pages, and on `(category_id, price)` for filtered, sorted listings.
+- **Banking**: unique index on `account_number` for instant lookups and to guarantee no duplicates.
+- **Social media**: composite index on `(user_id, post_date)` to fetch a user's latest posts in order.
+- **Logging and analytics**: index (or BRIN) on `timestamp` for time-range queries.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Vector indexes** for AI search: approximate nearest-neighbour indexes such as **HNSW**, **IVF** and **DiskANN** are now standard. **pgvector** brings HNSW and IVFFlat to PostgreSQL (with later releases adding half-precision vectors and iterative index scans for filtered search), and DiskANN-style indexes are available in services like Azure Cosmos DB and through extensions such as pgvectorscale.
+- **PostgreSQL 18** (released September 2025) added **skip scan** for multicolumn B-tree indexes, so a query that omits the leading column can still use the index when that column has few distinct values. It also introduced asynchronous I/O for faster scans.
+- **PostgreSQL 17** (2024) improved B-tree handling of `IN (...)` lists and other multi-value lookups.
+- **BRIN indexes** (block range indexes) are popular for huge append-only time-series tables: they store only min and max per block range, so they are tiny compared with a B-tree.
+</Callout>
+
+## Comparison with related concepts
+
+| | Index | Materialized view | Cache | Partitioning |
+| --- | --- | --- | --- | --- |
+| What it is | Sorted lookup structure inside the DB | Precomputed query result stored as a table | Copy of hot data in a faster store | Splitting a table into smaller pieces |
+| Speeds up | Finding rows | Expensive aggregations and joins | Repeated reads | Scans limited to one partition |
+| Freshness | Always in sync | Refreshed on schedule or on demand | Can be stale | Always in sync |
+
+## Analogy
+
+<Callout type="analogy">
+The **index at the back of a book**. To find every mention of "sharding" you don't read 600 pages; you look it up alphabetically and jump to the listed pages. A composite index is a **phone book** sorted by last name then first name: easy to find all the Sharmas, useless for finding everyone named Priya. Adding a new chapter means updating the index too, which is why writes get slower.
+</Callout>
+
+## Interview questions
+
+<QA q="What is an index and why is it used?">
+An index is a data structure (usually a B+ tree) that lets the database locate rows quickly without scanning the whole table. It speeds up `SELECT` queries, `WHERE` filters, `JOIN`s, `ORDER BY` and `GROUP BY`, and can enforce uniqueness. The cost is extra storage and slower writes, since every index must be updated on each insert, update and delete.
+</QA>
+
+<QA q="What is the difference between a clustered and a non-clustered index?">
+- **Clustered**: the table's rows are physically stored in the order of the index key; the leaf level of the index *is* the data. Only **one per table**. In MySQL InnoDB the primary key is the clustered index.
+- **Non-clustered**: a separate structure holding the key and a pointer to the row (a row ID, or the primary key in InnoDB). A table can have many. Fetching non-indexed columns needs an extra lookup unless the index is covering.
+</QA>
+
+<QA q="When should you NOT use an index?">
+- **Small tables**, where a full scan is already cheap.
+- **Low-selectivity columns** (booleans, a status with 3 values), where most rows match anyway.
+- **Write-heavy tables** where read speed matters less than insert throughput.
+- **Columns rarely used** in filters, joins or sorting.
+- When wrapping a column in a function (`WHERE YEAR(created_at) = 2025`) unless you build an expression index.
+</QA>
+
+<QA q="What is a composite index and what is the leftmost prefix rule?">
+A composite index covers several columns, for example `(country, city)`. It is sorted by `country` first and `city` second. The **leftmost prefix rule** says the index can be used for queries that filter on a leading prefix of its columns: `country`, or `country` and `city`, but generally not `city` alone. Put equality columns first and range or sort columns after. (PostgreSQL 18 skip scan relaxes this when the leading column has few distinct values.)
+</QA>
+
+<QA q="B-tree vs hash index: what is the difference?">
+- **B-tree**: sorted and balanced, O(log N). Supports equality, ranges, prefix matches and ordering. The default in almost every relational database.
+- **Hash**: O(1) average for **equality only**. No ranges, no sorting, no prefix search.
+
+Use a hash index only when every query is an exact match and the speed difference matters; otherwise B-tree is the safer choice.
+</QA>
+
+<QA q="What problems can indexes cause?">
+- **Slower writes**: each extra index adds work to every insert, update and delete.
+- **Storage and memory**: indexes compete with data for the buffer cache.
+- **Over-indexing**: redundant or unused indexes waste resources and can lead the planner to a worse plan.
+- **Index bloat and fragmentation** over time, requiring maintenance (`REINDEX`, `OPTIMIZE TABLE`).
+- **Locking during creation** on large tables if not built online or concurrently.
+</QA>
+
+<QA q="How does indexing work in NoSQL databases?">
+- **MongoDB**: B-tree indexes on single fields, **compound** fields, arrays (multikey), **geospatial** (`2dsphere`) and **text**. Same leftmost-prefix rules as SQL.
+- **DynamoDB**: the primary key (partition key plus optional sort key) is the main index. A **GSI** adds a different partition key and is eventually consistent; an **LSI** keeps the same partition key with a different sort key.
+- **Cassandra**: you model tables around queries; the partition and clustering keys are the index. Many stores (Cassandra, RocksDB) use **LSM trees** for write-heavy workloads.
+</QA>
+
+<QA q="What is a covering index?">
+An index that contains **all the columns a query needs**, so the database can answer from the index alone (an **index-only scan**) without reading the table. For `SELECT title FROM posts WHERE user_id = ? ORDER BY post_date`, an index on `(user_id, post_date)` with `title` included covers the query. It trades extra index size for fewer disk reads.
+</QA>
+
+<Callout type="key">
+Index = **sorted shortcut to rows**: faster reads, slower writes, more storage. In interviews, mention B+ trees and O(log N), clustered vs non-clustered, the leftmost prefix rule, selectivity, covering indexes, checking plans with `EXPLAIN`, and LSM trees for write-heavy systems.
+</Callout>

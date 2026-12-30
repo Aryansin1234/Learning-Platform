@@ -1,0 +1,288 @@
+export const meta = {
+  title: 'Privacy & Compliance (GDPR, HIPAA)',
+  summary: 'Designing systems that collect less, protect personal data, honour user rights like erasure, and pass audits for GDPR, HIPAA, PCI DSS and SOC 2.',
+  level: 'Intermediate',
+  tags: ['GDPR', 'HIPAA', 'PCI DSS', 'SOC 2', 'data residency', 'tokenization', 'pseudonymization', 'crypto-shredding', 'EU AI Act'],
+  order: 6,
+};
+
+<Callout type="tldr">
+Privacy laws decide **what personal data you may collect, why, where it lives, how long you keep it and what users can demand**. Compliance frameworks (HIPAA, PCI DSS, SOC 2) decide **how you must protect it and prove it**. For system design this turns into concrete features: data classification, minimisation, encryption, access logs, regional storage, **tokenization** to shrink scope and **crypto-shredding** to make erasure possible even in backups.
+</Callout>
+
+## Definition
+
+- **Privacy**: an individual's right to control how their personal data is collected and used.
+- **Compliance**: meeting the legal, regulatory and contractual rules that apply to your data, and being able to **prove** it to auditors and regulators.
+- **Personal data (GDPR)**: any information about an identified or identifiable person: name, email, IP address, device ID, location, even a pseudonymous user ID.
+
+| Regime | Scope | Who it applies to | Penalty scale |
+| --- | --- | --- | --- |
+| GDPR (EU, 2018) | Personal data of people in the EU or EEA | Any organisation offering services to or monitoring people in the EU | Up to 20 million euros or 4% of global annual turnover |
+| HIPAA (US) | Protected health information (PHI) | Covered entities (providers, insurers) and their business associates | Tiered civil penalties per violation, criminal for knowing misuse |
+| PCI DSS | Cardholder data (card number, CVV) | Anyone who stores, processes or transmits card data | Fines from card brands, loss of ability to take cards |
+| SOC 2 | Controls over security, availability, confidentiality, processing integrity, privacy | Service providers, usually B2B SaaS | No fines; it is an audit report customers ask for |
+
+## GDPR essentials
+
+### Principles (Article 5)
+
+1. **Lawfulness, fairness and transparency**: tell people what you do with their data.
+2. **Purpose limitation**: collect for specific purposes, do not reuse for unrelated ones.
+3. **Data minimisation**: collect only what you need.
+4. **Accuracy**: keep it correct and let people fix it.
+5. **Storage limitation**: delete it when no longer needed.
+6. **Integrity and confidentiality**: protect it (encryption, access control).
+7. **Accountability**: be able to show you comply (records, DPIAs, logs).
+
+### Lawful basis (Article 6)
+
+Every processing activity needs one: **consent**, **contract**, **legal obligation**, **vital interests**, **public task** or **legitimate interests**. Consent must be freely given, specific and as easy to withdraw as to give, so it is often not the best basis for core service features.
+
+### Data subject rights
+
+| Right | What the user can ask | System design impact |
+| --- | --- | --- |
+| Access (Art. 15) | A copy of all their data | You must be able to **find** a user's data across every service |
+| Rectification (Art. 16) | Fix wrong data | Updates must propagate to copies and caches |
+| Erasure (Art. 17) | Delete their data, with exceptions | Deletion across services, logs, analytics and backups |
+| Restriction (Art. 18) | Stop processing temporarily | A flag that services must respect |
+| Portability (Art. 20) | Data in a machine-readable format | Export jobs (JSON, CSV) |
+| Object (Art. 21) | Stop processing for legitimate interest or direct marketing | Opt-out flags in marketing and analytics pipelines |
+
+Requests must normally be answered **within one month**. Personal data breaches must be reported to the supervisory authority **within 72 hours** of becoming aware, where they pose a risk.
+
+### Data residency and sovereignty
+
+- **Residency**: where data is physically stored. **Sovereignty**: which country's laws can reach it, including foreign government access.
+- GDPR restricts **transfers outside the EEA** unless the destination has an adequacy decision or safeguards like **Standard Contractual Clauses**. The 2020 Schrems II ruling struck down the EU-US Privacy Shield; the **EU-US Data Privacy Framework** replaced it in 2023.
+- Other countries have their own localisation rules (for example parts of financial and health data in India, China and Russia).
+
+```mermaid
+%% Regional data planes keep personal data in-region; only aggregates cross borders
+flowchart TB
+  GR{{"Global router · routes by user home region"}}
+  GR --> EU
+  GR --> US
+  subgraph EU ["EU region (Frankfurt)"]
+    EUAPP[App services] --> EUDB[("EU user data")]
+  end
+  subgraph US ["US region (Virginia)"]
+    USAPP[App services] --> USDB[("US user data")]
+  end
+  EUDB -.->|"anonymised aggregates only"| BI[("Global analytics")]
+  USDB -.->|"anonymised aggregates only"| BI
+```
+
+## HIPAA essentials
+
+**PHI** is health information linked to an individual (diagnoses, lab results, appointment dates, plus identifiers like name or medical record number). The **Security Rule** requires three groups of safeguards for electronic PHI:
+
+- **Administrative**: risk analysis, workforce training, access management, incident procedures, **Business Associate Agreements (BAAs)** with vendors such as your cloud provider.
+- **Physical**: facility access, workstation and device controls.
+- **Technical**: access control (unique user IDs, automatic logoff), **audit controls**, integrity protection, person or entity authentication, transmission security (TLS).
+
+Cloud providers sign BAAs but only for listed HIPAA-eligible services. You remain responsible for configuring them correctly. The **Breach Notification Rule** requires notifying affected individuals without unreasonable delay and at most 60 days after discovery.
+
+## PCI DSS and tokenization
+
+**PCI DSS** applies to every system that stores, processes or transmits card numbers (PAN), **and everything connected to them**. The cheapest control is to **keep card data out of your systems** entirely.
+
+```mermaid
+%% Card data goes straight to the payment provider; your systems only see a token
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant PSP as Payment provider (hosted fields)
+  participant API as Your checkout API
+  participant DB as Orders DB
+  B->>PSP: Card number + CVV (iframe served by PSP)
+  PSP-->>B: Token tok_8Hx2 (no card data)
+  B->>API: POST /checkout with token tok_8Hx2
+  API->>PSP: Charge tok_8Hx2, amount 49.00 EUR
+  PSP-->>API: Payment succeeded, last4 4242
+  API->>DB: Store order, token reference, last4
+  Note over API,DB: No PAN ever touches your servers, so PCI scope shrinks to the simplest questionnaire
+```
+
+**Tokenization** replaces sensitive values with random tokens that have no mathematical relation to the original; only the token vault can map back. It is used for cards, national IDs and bank accounts. PCI DSS **version 4.0** replaced 3.2.1 in 2024, with its newer requirements (such as stronger MFA and e-commerce script controls) becoming mandatory in March 2025.
+
+## SOC 2
+
+An independent audit report against the AICPA **Trust Services Criteria**: security (required), availability, processing integrity, confidentiality and privacy.
+
+- **Type I**: controls are **designed** correctly at a point in time.
+- **Type II**: controls **operated** effectively over a period (usually 3 to 12 months). Enterprise customers usually require Type II.
+
+Typical controls: SSO and MFA, least privilege access reviews, change management with code review, encryption, logging and monitoring, incident response, vendor management, backups and disaster recovery tests.
+
+## Privacy by design: techniques
+
+### Data classification
+
+Label data so controls follow automatically.
+
+| Class | Examples | Controls |
+| --- | --- | --- |
+| Public | Marketing pages, docs | None special |
+| Internal | Internal wikis, metrics | SSO access |
+| Confidential | Customer emails, orders, IPs | Encryption, need-to-know, access logs, retention limits |
+| Restricted | Card data, health records, passwords, government IDs | Tokenization or field encryption, strict roles, separate stores, full audit |
+
+### Pseudonymization vs anonymization
+
+<Compare items={[
+  { title: 'Pseudonymization', tagline: 'Replace identifiers with a key or token', points: ['Re-identification possible with the extra key', 'Still personal data under GDPR', 'Reduces risk and is recommended as a safeguard', 'Example: user_id replaced by HMAC(secret, user_id) in analytics'] },
+  { title: 'Anonymization', tagline: 'Irreversibly remove the link to a person', points: ['No reasonable way to re-identify, even with other data', 'Falls outside GDPR once truly anonymous', 'Hard to achieve: rare combinations re-identify people', 'Techniques: aggregation, k-anonymity, differential privacy'] },
+]} />
+
+### Crypto-shredding
+
+Deleting a user from every database, log, cache, search index and **backup** is very hard. **Crypto-shredding** makes it tractable: encrypt each user's personal data with a **per-user key**, keep the keys in a separate key store, and to erase the user, **delete the key**. Every copy of their data, including in immutable backups and event logs, becomes unreadable ciphertext.
+
+<Walkthrough
+  title="Right-to-erasure request with crypto-shredding"
+  height={340}
+  nodes={[
+    { id: 'user', label: 'Data subject', sub: 'user u-42', x: 9, y: 50, kind: 'user' },
+    { id: 'dsr', label: 'Privacy service', sub: 'DSR orchestrator', x: 34, y: 50, kind: 'service' },
+    { id: 'bus', label: 'Kafka', sub: 'privacy.erasure', x: 60, y: 16, kind: 'queue' },
+    { id: 'svc', label: 'Domain services', sub: 'orders, CRM, analytics', x: 88, y: 16, kind: 'service' },
+    { id: 'keys', label: 'Key service', sub: 'per-user keys, KMS', x: 60, y: 84, kind: 'db' },
+    { id: 'audit', label: 'Audit log', sub: 'append-only', x: 88, y: 84, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'user', to: 'dsr', label: 'POST /privacy/requests erasure', detail: 'The user asks to be forgotten from account settings. The request gets an ID and a one-month deadline.' },
+    { from: 'dsr', to: 'dsr', label: 'verify identity, check legal holds', detail: 'Re-authenticate the user. Some data must be kept by law, for example invoices for tax, so it is restricted rather than erased.' },
+    { from: 'dsr', to: 'bus', label: 'user.erasure.requested u-42', detail: 'One event fans out to every service registered in the data map as holding personal data.' },
+    { from: 'bus', to: 'svc', label: 'consume: delete or anonymise u-42', detail: 'Each service deletes rows, anonymises what it must keep (order totals for finance), and purges caches and search indexes.' },
+    { from: 'svc', to: 'bus', label: 'user.erasure.completed', tone: 'ok', detail: 'Each service reports back with its name and what it did. Missing replies are retried and escalated.' },
+    { from: 'bus', to: 'dsr', label: 'all 14 services confirmed', tone: 'ok', detail: 'The orchestrator tracks completion per service, so it can prove every system handled the request.' },
+    { from: 'dsr', to: 'keys', label: 'DELETE key u-42 (crypto-shred)', tone: 'warn', detail: 'The user’s data key is destroyed. Copies of their data in backups, Kafka topics and data lake files were encrypted with it.' },
+    { from: 'keys', to: 'dsr', label: 'key destroyed', tone: 'ok', detail: 'Those copies are now unreadable ciphertext. Backups still expire on their normal schedule, and restores cannot bring the user back.' },
+    { from: 'dsr', to: 'audit', label: 'append: request id, done, no PII', detail: 'Record that the erasure happened, when, and which systems confirmed, without storing the erased personal data again.' },
+    { from: 'dsr', to: 'user', label: 'erasure confirmed', tone: 'ok', detail: 'The user is notified, within the legal deadline.' },
+  ]}
+/>
+
+### Audit logs
+
+- Log **who accessed which personal or health record, when and why** (HIPAA audit controls, SOC 2, GDPR accountability).
+- Make logs **append-only or tamper-evident** (WORM storage, hash chains), and keep personal data out of them where possible.
+- Retain for the period your regulations require, then delete.
+
+### Data minimisation in system design
+
+- Do not collect fields you do not use. Ask for date of birth only if you need age, or store just an over-18 flag.
+- **Truncate or hash** IPs in analytics; **mask** data in non-production environments, never copy production personal data to dev.
+- Set **TTLs and retention policies** on tables, logs, topics and buckets from day one.
+- Keep personal data in **few, known stores**, referenced by ID elsewhere, so access and erasure requests are tractable.
+- Maintain a **data map** (record of processing): which service holds which data, for which purpose, in which region.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Builds user and enterprise customer trust; SOC 2 and HIPAA readiness unlocks deals',
+    'Minimised data means a smaller breach impact and lower storage cost',
+    'Tokenization and outsourcing cut PCI scope and audit effort drastically',
+    'Crypto-shredding makes erasure and retention enforceable, even in backups',
+    'Clear data maps also help debugging, security and analytics quality',
+  ]}
+  cons={[
+    'Engineering cost: data maps, DSR pipelines, regional stacks, audit logging',
+    'Data residency splits infrastructure and complicates global features',
+    'Erasure conflicts with immutable logs, event sourcing and ML training data',
+    'Rules overlap and change across jurisdictions',
+    'Per-user keys add key management load and latency',
+  ]}
+/>
+
+## Best practices
+
+- **Classify data** at design time and attach controls to classes, not to individual tables.
+- **Minimise**: do not collect, keep shorter, aggregate early.
+- **Encrypt** in transit and at rest; use **field-level encryption or tokenization** for restricted data.
+- Build **DSR tooling** (access, export, erasure) as a platform feature with an event-driven fan-out.
+- Use **per-user or per-tenant keys** where erasure or tenant isolation matters.
+- Keep personal data **in-region** where required; route users to their home region.
+- Run a **DPIA** for high-risk processing, sign DPAs and BAAs with vendors, and keep records of processing.
+- Automate evidence collection (access reviews, config checks) for SOC 2 and ISO 27001 audits.
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta** was fined 1.2 billion euros in 2023 by the Irish regulator for transferring EU user data to the US.
+- **Stripe Elements and similar hosted payment fields** keep card numbers off merchant servers, letting most merchants qualify for the lightest PCI questionnaire.
+- **Apple** uses differential privacy to learn usage trends from devices without collecting individual data.
+- **Slack, Atlassian and many SaaS vendors** offer data residency so EU customers' content stays in EU regions.
+- **Health platforms** on AWS, Azure or GCP sign BAAs and restrict PHI to HIPAA-eligible services.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **EU AI Act**: entered into force in August 2024. Bans on prohibited practices applied from February 2025, obligations for general-purpose AI models from August 2025, and most high-risk system obligations are scheduled from August 2026, though the European Commission proposed in late 2025 to delay some high-risk deadlines.
+- **EU-US Data Privacy Framework** survived its first court challenge at the EU General Court in 2025, though further appeals are possible.
+- **HIPAA Security Rule update**: HHS proposed a major revision in early 2025 that would make safeguards like encryption and MFA explicit requirements rather than addressable ones.
+- **PCI DSS 4.0** future-dated requirements became mandatory on 31 March 2025.
+- **Sovereign cloud offerings** have grown, such as Microsoft's EU Data Boundary and the AWS European Sovereign Cloud, as EU customers ask for stronger sovereignty guarantees.
+- More privacy laws keep arriving: many US states have comprehensive privacy laws, and India's DPDP Act (2023) gained implementing rules in 2025.
+</Callout>
+
+## Comparison with related concepts
+
+| | Security | Privacy | Compliance |
+| --- | --- | --- | --- |
+| Question | Can attackers get in or misuse data? | Should we collect and use this data at all, and how? | Can we prove we follow the rules? |
+| Focus | Confidentiality, integrity, availability | Purpose, consent, rights, minimisation | Controls, evidence, audits |
+| Example control | Encryption, MFA, WAF | Retention limits, erasure pipeline | SOC 2 report, PCI attestation |
+| Relationship | Necessary for privacy | Needs security, but adds rules on use | Checks both against a standard |
+
+## Analogy
+
+<Callout type="analogy">
+Treat personal data like **someone else's belongings left in your care**. GDPR is the agreement about what you may do with them and the owner's right to see them or take them back. HIPAA and PCI DSS are the **safe deposit rules** for especially valuable items. Tokenization is giving the item to a bank vault and keeping only a **claim ticket**. Crypto-shredding is **destroying the only key** to a locked box, so wherever copies of the box ended up, nobody can open them.
+</Callout>
+
+## Interview questions
+
+<QA q="How would you implement the GDPR right to erasure in a microservices system?">
+- Maintain a **data map** of every service and store holding personal data.
+- A **privacy service** receives the request, verifies identity and checks legal holds (for example invoices that must be kept).
+- It publishes an **erasure event**; each service deletes or anonymises its data, purges caches and search indexes, and reports completion.
+- For data you cannot easily delete (backups, event logs, data lake), use **crypto-shredding** with per-user keys, or let backups expire within a documented window and re-apply deletions on any restore.
+- Track progress per service, record an audit entry without the erased data, and confirm to the user within one month.
+</QA>
+
+<QA q="What is the difference between pseudonymization and anonymization?">
+**Pseudonymization** replaces identifiers with tokens or keyed hashes; with the separately stored key you can re-identify, so the data is **still personal data** under GDPR, though it lowers risk. **Anonymization** removes the link irreversibly so nobody can reasonably re-identify the person, even by combining datasets, and the data falls outside GDPR. True anonymization is hard: combinations like ZIP code, birth date and gender identify most people.
+</QA>
+
+<QA q="How does tokenization reduce PCI DSS scope?">
+Card numbers are captured by the payment provider's hosted fields or redirect page and exchanged for a **token**. Your servers store and send only the token, which is useless outside the provider. Since your systems never store, process or transmit the PAN, they mostly fall out of PCI scope, and the merchant can often complete the shortest self-assessment instead of auditing the whole infrastructure.
+</QA>
+
+<QA q="What is crypto-shredding and what are its limits?">
+Encrypt each subject's (or tenant's) data with its own key and delete the key to make all copies unreadable, including in immutable backups and logs. Limits: the data must have been encrypted with that key **everywhere** from the start, plaintext copies (caches, exports, search indexes, ML features) still need deletion, the key store itself must be backed up carefully without keeping deleted keys, and regulators may still expect primary data to be actually deleted.
+</QA>
+
+<QA q="How do you design for data residency requirements?">
+Assign each user or tenant a **home region** and route requests there (through a global router or a region-specific domain). Store personal data only in that region, with separate keys per region. Keep global services (auth directory, billing) minimal or replicate only non-personal or pseudonymised data. Send only aggregates to global analytics. Watch for leaks through logs, support tools, backups and third-party processors in other regions.
+</QA>
+
+<QA q="What technical safeguards does HIPAA require for PHI?">
+Under the Security Rule: **access control** (unique user IDs, emergency access, automatic logoff, encryption), **audit controls** that record activity on systems with PHI, **integrity** controls against improper changes, **person or entity authentication**, and **transmission security** (encryption in transit). Add a BAA with every vendor that touches PHI and use only the provider's HIPAA-eligible services.
+</QA>
+
+<QA q="SOC 2 Type I vs Type II: what is the difference?">
+**Type I** assesses whether controls are **suitably designed** at a single point in time. **Type II** tests whether they **operated effectively** over an observation period, usually 3 to 12 months, by sampling evidence (access reviews, change approvals, incident tickets). Customers prefer Type II because it shows sustained practice, not just a policy document.
+</QA>
+
+<QA q="Which privacy principles most affect system design, and how?">
+**Data minimisation** (collect fewer fields, aggregate early), **storage limitation** (TTLs and retention on every store and log), **purpose limitation** (separate datasets and consent flags per purpose), and **integrity and confidentiality** (encryption, access control, audit logs). Designing these in from the start is far cheaper than retrofitting an erasure pipeline onto dozens of services later.
+</QA>
+
+<Callout type="key">
+Privacy and compliance become **architecture**: classify and minimise data, encrypt it, keep it in the right region, log access, shrink scope with **tokenization**, and make erasure real with **data maps, event-driven deletion and crypto-shredding**. In interviews, name the regime (GDPR, HIPAA, PCI DSS, SOC 2), the specific obligation, and the design feature that meets it.
+</Callout>

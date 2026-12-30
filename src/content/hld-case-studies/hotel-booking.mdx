@@ -1,0 +1,509 @@
+export const meta = {
+  title: 'HLD: Design a Hotel Booking System (Airbnb)',
+  summary: 'A full system design walkthrough for a lodging marketplace like Airbnb or Booking.com: search with date availability over calendar inventory, pricing, reservations with optimistic locking and no overbooking, idempotent booking, payment holds, host calendar sync over iCal and channel managers, and keeping the search index fresh.',
+  level: 'Advanced',
+  tags: ['HLD', 'hotel booking', 'Airbnb', 'reservations', 'inventory', 'optimistic locking', 'idempotency', 'search', 'Elasticsearch', 'calendar sync', 'payments', 'CDC'],
+  order: 27,
+};
+
+<Callout type="tldr">
+A booking system has two halves with opposite needs. **Search** is read-heavy, geo plus date filtered and ranked, and can be a little stale: it runs on a search index fed by change data capture. **Booking** is write-light but must be exactly right: inventory is modelled as **one row per listing (or room type) per night**, and a reservation atomically decrements every night in the stay using a **conditional update** or **optimistic locking** with a version column, inside one transaction, so the same night can never be sold twice. The booking API is **idempotent** (a client key), the guest's card is **authorized as a hold** and captured later, unpaid holds **expire** and release inventory, and the final availability check always reads the **primary database**, never the index. Host calendars from other sites are kept in sync with iCal or channel manager APIs, which is the main real source of double bookings.
+</Callout>
+
+## Definition
+
+A **hotel or home booking system** lets guests search for places to stay for given dates and guests, see prices, and reserve; and lets hosts or hotels list properties, manage availability and prices, and get paid. Airbnb (individual listings, each usually a single unit) and Booking.com or Expedia (hotels with many identical rooms grouped by **room type**) are the usual reference points. The same core problem shows up in [Ticketmaster](#/hld-case-studies/ticketmaster), [BookMyShow](#/low-level-design/lld-bookmyshow) and airline seats: sell a limited, perishable inventory without overselling it.
+
+## Step 1: Requirements
+
+### Functional
+
+- **Search**: by location (city, map bounding box), check-in and check-out dates, number of guests, filters (price, type, amenities), with ranking.
+- **Listing details**: photos, description, reviews, nightly calendar and total price for chosen dates.
+- **Pricing**: base nightly rate, weekend and seasonal overrides, length-of-stay discounts, cleaning fee, taxes, currency.
+- **Reservation**: instant book or request to book (host approves), modify and cancel with a cancellation policy.
+- **Payments**: charge or hold at booking, pay out to host after check-in, refunds.
+- **Host tools**: create listings, block dates, set prices, **sync calendars** with other platforms.
+- **Notifications**: confirmation, reminders, messages between guest and host.
+
+### Non-functional
+
+- **No double booking**: a night of a unit is sold at most once. This is the hard correctness requirement.
+- **Search latency**: p99 under about 300 ms; availability in search may lag by seconds.
+- **Booking latency**: a few seconds including payment authorization is acceptable.
+- **Availability**: search 99.99%; booking 99.95% or better.
+- **Scale**: millions of listings, hundreds of millions of searches per day, far fewer bookings.
+
+### Out of scope
+
+- Reviews, messaging and trust and safety internals.
+- Ranking model training.
+- Tax engines and host payouts beyond the basic flow (see [Payment system](#/hld-case-studies/payment-system)).
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 7M listings, 100M searches per day, 1M bookings per day, average stay 3.5 nights, calendars kept 365 days ahead, look-to-book ratio around 100 to 1.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Search QPS | 100M / 86,400 | about 1,200 per second, peak 5x: about 6,000 |
+| Booking QPS | 1M / 86,400 | about 12 per second, peak about 100 |
+| Inventory rows | 7M listings x 365 nights | about 2.6B rows |
+| Inventory row size | id, date, available, price, version | about 50 bytes, so about 130 GB plus indexes |
+| Nights decremented | 1M bookings x 3.5 | about 3.5M row updates per day |
+| Calendar and price edits | hosts plus iCal sync every few hours | tens of millions of updates per day |
+| Listing detail views | 10 per search session | tens of thousands per second, cacheable |
+
+<KeyNumbers items={[
+  { value: '~6K/s', label: 'peak search QPS' },
+  { value: '~100/s', label: 'peak booking writes' },
+  { value: '100:1', label: 'look-to-book ratio' },
+  { value: '~2.6B', label: 'listing-night rows' },
+  { value: '0', label: 'acceptable double bookings' },
+]} />
+
+Search dominates load, so it gets its own read-optimised path. Booking volume is tiny by comparison, so it can afford strongly consistent transactions.
+
+## Step 3: API design
+
+```http
+GET /v1/search?bbox=12.45,41.85,12.55,41.95&checkin=2027-03-10&checkout=2027-03-14&guests=2&maxPrice=200&cursor=...
+200 { "results": [ { "listingId": "L88", "title": "Loft near Trastevere",
+       "totalPrice": { "amount": 61200, "currency": "EUR" }, "rating": 4.9 } ], "nextCursor": "..." }
+
+GET /v1/listings/L88/availability?from=2027-03-01&to=2027-03-31
+GET /v1/listings/L88/quote?checkin=2027-03-10&checkout=2027-03-14&guests=2
+200 { "quoteId": "q_51", "nightly": [15000, 15000, 16500, 16500], "cleaningFee": 4000,
+      "taxes": 3200, "total": 66200, "currency": "EUR", "expiresAt": "..." }
+
+POST /v1/reservations
+Idempotency-Key: 5d1e2c9a-guest-u7-L88-20270310
+{ "quoteId": "q_51", "listingId": "L88", "checkin": "2027-03-10", "checkout": "2027-03-14",
+  "guests": 2, "paymentMethodToken": "tok_x" }
+201 { "reservationId": "R1001", "status": "CONFIRMED" }
+409 { "error": "DATES_UNAVAILABLE" }
+
+POST /v1/reservations/R1001/cancel        Idempotency-Key: ...
+PUT  /v1/host/listings/L88/calendar       { "ranges": [ { "from": "2027-04-01", "to": "2027-04-05", "available": false } ] }
+POST /v1/host/listings/L88/ical-imports   { "url": "https://other-site.example/ical/abc.ics" }
+GET  /v1/host/listings/L88/calendar.ics   (export for other platforms)
+```
+
+- Dates are **check-in inclusive, check-out exclusive**: a stay from the 10th to the 14th uses the nights of the 10th, 11th, 12th and 13th.
+- The **quote** locks the price for a short time so the guest pays what they saw; the reservation re-validates it.
+- Money is in **integer minor units**; the listing's time zone defines what "the night of the 10th" means.
+
+## Step 4: Data model
+
+| Table | Key | Notes |
+| --- | --- | --- |
+| `listings` | `listing_id` PK, `host_id`, `geo`, `type`, `max_guests`, `timezone`, `base_price` | Source for search documents |
+| `room_types` | `room_type_id` PK, `hotel_id`, `total_rooms` | For hotels: inventory per type, not per physical room |
+| `inventory_nights` | `(unit_id, night)` PK, `total`, `booked`, `blocked`, `price`, `version` | One row per listing or room type per night |
+| `reservations` | `reservation_id` PK, `unit_id`, `guest_id`, `checkin`, `checkout`, `status`, `total`, `idem_key` unique | Guest and host views read this |
+| `holds` | `hold_id` PK, `reservation_id`, `expires_at` | Pending reservations that release inventory on expiry |
+| `price_rules` | `unit_id`, `date_range`, `rule` | Seasonal, weekend, length-of-stay |
+| `calendar_feeds` | `feed_id`, `unit_id`, `url`, `last_synced_at`, `etag` | External iCal imports |
+| `outbox` | `id`, `topic`, `payload` | Events for search, notifications, payments |
+
+```mermaid
+erDiagram
+  HOST ||--o{ LISTING : "owns"
+  LISTING ||--o{ INVENTORY_NIGHT : "has one per night"
+  LISTING ||--o{ RESERVATION : "booked as"
+  GUEST ||--o{ RESERVATION : "makes"
+  RESERVATION ||--o| PAYMENT : "paid by"
+  LISTING ||--o{ CALENDAR_FEED : "syncs with"
+  LISTING {
+    string listing_id
+    string host_id
+    string geo
+    int max_guests
+    string timezone
+  }
+  INVENTORY_NIGHT {
+    string unit_id
+    date night
+    int total
+    int booked
+    bigint price
+    int version
+  }
+  RESERVATION {
+    string reservation_id
+    date checkin
+    date checkout
+    string status
+    string idem_key
+  }
+  PAYMENT {
+    string payment_id
+    string status
+    bigint amount
+  }
+  CALENDAR_FEED {
+    string feed_id
+    string url
+    string etag
+  }
+```
+
+Why **per-night rows** rather than storing only reservations with date ranges? Checking a range against existing reservations needs an overlap query plus a lock on "the absence of rows", which is hard to make race-free (Postgres can do it with an exclusion constraint on a date range, which is a good alternative for single-unit listings). Per-night rows turn the problem into **updating a fixed set of known rows**, which every database can do atomically, and they work equally for hotels where `total` is 30 rooms and for a home where `total` is 1.
+
+## Step 5: High-level architecture
+
+```mermaid
+%% Read path through the search index, write path through the inventory DB
+flowchart LR
+  subgraph Clients
+    APP(["Web and mobile"])
+  end
+  subgraph Edge
+    CDN["CDN · photos"]
+    GW["API gateway"]
+  end
+  subgraph Read["Search path"]
+    SRCH["Search service"]
+    IDX[("Search index · geo + availability")]
+    RANK["Ranking service"]
+    PRICE["Pricing service"]
+  end
+  subgraph Write["Booking path"]
+    RES["Reservation service"]
+    INV[("Inventory DB · sharded SQL")]
+    PAY["Payment service"]
+    EXP["Hold expiry worker"]
+  end
+  subgraph Async
+    CDC[["CDC / outbox · Kafka"]]
+    IXW["Indexer"]
+    SYNC["Calendar sync workers"]
+    NOTIF["Notifications"]
+  end
+  APP --> CDN
+  APP --> GW
+  GW --> SRCH
+  SRCH --> IDX
+  SRCH --> RANK
+  SRCH --> PRICE
+  GW --> RES
+  RES --> INV
+  RES --> PAY
+  EXP --> INV
+  INV --> CDC
+  CDC --> IXW
+  IXW --> IDX
+  CDC --> NOTIF
+  SYNC --> INV
+  SYNC --> CDC
+```
+
+- **Search service** queries the index for listings in the area that are available for the dates, then calls ranking and pricing for the top candidates.
+- **Pricing service** computes nightly prices and the total for a stay from rules, and caches quotes.
+- **Reservation service** is the only writer of `inventory_nights` and `reservations`; it runs the booking transaction.
+- **Inventory DB** is a strongly consistent relational store sharded by `unit_id` so all nights of one listing live together.
+- **CDC or outbox** streams every inventory and listing change to Kafka; the **indexer** updates search documents.
+- **Calendar sync workers** import and export iCal feeds and talk to channel managers.
+
+## Step 6: Deep dive: search with availability
+
+Search must answer "listings within this map area, for 2 guests, free on every night from the 10th to the 13th, under 200 per night", over millions of listings, in a few hundred milliseconds.
+
+1. **Geo filter**: index listing location as a geo point (geohash, S2 cells or a BKD tree in Elasticsearch or OpenSearch) and filter by bounding box or radius. See [Proximity service](#/hld-case-studies/proximity-service) and [Search engines](#/data-storage/search-engines).
+2. **Static filters**: guests, type, amenities, instant book, all as keyword or numeric fields.
+3. **Availability filter**, the tricky part. Options:
+   - **Booked or blocked nights as a field** on each listing document, for example a list of unavailable dates, and filter with "must not contain any of the requested nights". Simple, and fine because a document holds at most 365 to 730 values.
+   - **Available date ranges** stored as `date_range` fields, filtered with a range query that must contain the whole stay.
+   - **Bitmap per listing**: one bit per night for the next year (46 bytes); check that `bitmap AND staymask == staymask`. Very compact, done in a custom filter or a separate availability service.
+4. **Price filter** needs the stay price, which depends on dates. Index a nightly base price for coarse filtering, then compute exact totals only for the top few hundred candidates in the pricing service.
+5. **Rank** the candidates (relevance, quality, conversion likelihood, price) and return a page.
+
+Then the crucial rule: **search results are a hint**. A listing may have been booked seconds ago. The listing page calls the availability API on the inventory DB (or a fresh cache), and booking always checks again inside the transaction.
+
+```python
+NIGHTS_AHEAD = 365
+
+def stay_mask(today, checkin, checkout):
+    start = (checkin - today).days
+    nights = (checkout - checkin).days
+    return ((1 << nights) - 1) << start
+
+def is_available(free_bitmap: int, today, checkin, checkout) -> bool:
+    m = stay_mask(today, checkin, checkout)
+    return free_bitmap & m == m
+```
+
+## Step 7: Deep dive: pricing
+
+- **Nightly price** = base price, overridden by date-specific prices set by the host or by automated pricing (Airbnb calls this Smart Pricing), with weekend and seasonal rules.
+- **Stay total** = sum of nightly prices, minus length-of-stay discounts (weekly, monthly), plus cleaning fee and service fee, plus taxes for the jurisdiction, converted to the guest's currency.
+- **Store the computed nightly price on the inventory row** when rules change, so a quote is a range read rather than a rules evaluation.
+- **Quotes** are stored with an ID and short expiry. The booking request references the quote; the reservation service recomputes and accepts only if it matches or is cheaper, so a price changed by the host mid-checkout does not surprise the guest.
+- Currency conversion uses a recorded FX rate ID so the charged amount is reproducible.
+
+## Step 8: Deep dive: reservations without overbooking
+
+All nights of a stay must be taken **atomically**: either every night is reserved or none. Two common ways, both inside one transaction on the shard that owns the listing.
+
+### Option A: conditional update (atomic decrement)
+
+```sql
+BEGIN;
+UPDATE inventory_nights
+SET    booked = booked + 1, version = version + 1
+WHERE  unit_id = 'L88'
+  AND  night >= DATE '2027-03-10' AND night < DATE '2027-03-14'
+  AND  booked + blocked + 1 <= total;
+-- rows updated must equal the number of nights (4); otherwise ROLLBACK and return 409
+INSERT INTO reservations (reservation_id, unit_id, guest_id, checkin, checkout, status, total, idem_key)
+VALUES ('R1001', 'L88', 'u7', '2027-03-10', '2027-03-14', 'PENDING_PAYMENT', 66200, :idem);
+INSERT INTO outbox (topic, payload) VALUES ('inventory.changed', '...');
+COMMIT;
+```
+
+The `WHERE` clause makes each row update conditional, and the row lock taken by the update serializes concurrent bookers on the same nights. If any night is full, fewer than 4 rows change, and the application rolls back. This is the simplest correct approach.
+
+### Option B: optimistic locking with a version column
+
+```sql
+SELECT night, total, booked, blocked, version
+FROM   inventory_nights
+WHERE  unit_id = 'L88' AND night >= '2027-03-10' AND night < '2027-03-14';
+-- application checks availability, then for each night:
+UPDATE inventory_nights SET booked = booked + 1, version = version + 1
+WHERE  unit_id = 'L88' AND night = :night AND version = :version_read;
+-- any update affecting 0 rows means a concurrent change: ROLLBACK and retry or return 409
+```
+
+Optimistic locking suits low contention, which is the normal case: most listings get a handful of booking attempts per day. Under heavy contention (a hotel's last rooms on New Year's Eve), retries pile up, and the conditional update or a short pessimistic `SELECT ... FOR UPDATE` in a fixed night order works better.
+
+Other details interviewers probe:
+
+- **Lock ordering**: always touch nights in ascending date order to avoid deadlocks between overlapping stays.
+- **Shard by listing**: all nights of a unit sit in one shard, so the transaction is never distributed.
+- **Hotels** decrement `room_type` inventory per night; a specific room number is assigned at check-in. Overbooking a few percent on purpose is a business choice some hotels make, controlled by setting `total` above the physical count.
+- **Request to book**: create a reservation in `PENDING_HOST` and hold the nights for up to a deadline (Airbnb gives hosts 24 hours), then confirm or release.
+
+## Step 9: Deep dive: idempotency, payment holds and expiry
+
+```mermaid
+%% Reservation lifecycle. Every transition is a conditional update.
+stateDiagram-v2
+  [*] --> PendingPayment: nights held
+  PendingPayment --> Confirmed: payment authorized
+  PendingPayment --> Expired: hold timeout
+  PendingPayment --> Failed: card declined
+  Confirmed --> PendingHost: request to book
+  PendingHost --> Confirmed: host accepts
+  PendingHost --> Declined: host declines or timeout
+  Confirmed --> Cancelled: guest or host cancels
+  Confirmed --> CheckedIn: arrival date
+  CheckedIn --> Completed: checkout
+  Expired --> [*]
+  Failed --> [*]
+  Declined --> [*]
+  Cancelled --> [*]
+  Completed --> [*]
+```
+
+- **Idempotent booking**: the client generates an `Idempotency-Key` per booking attempt. The `reservations.idem_key` unique constraint means a retried POST (double tap, network timeout) returns the existing reservation rather than creating a second one. See [Idempotency](#/communication/idempotency).
+- **Hold, then pay**: nights are taken first (cheap, local, reversible), then the payment service **authorizes** the card with its own idempotency key derived from the reservation ID. Authorization reserves funds without moving them.
+- **Capture** happens at confirmation or closer to check-in, depending on the business; host **payout** typically happens after check-in.
+- **Expiry**: if payment does not complete within a few minutes, a worker moves `PENDING_PAYMENT` to `EXPIRED` and releases the nights with the reverse conditional update. The worker uses `UPDATE ... WHERE status = 'PENDING_PAYMENT' AND expires_at < now()` so it cannot race with a late payment success: whichever transition commits first wins.
+- **Payment timeout**: an unknown payment outcome keeps the hold and is resolved by querying the provider, never by releasing nights and retrying with a new key.
+- **Cancellation**: release nights, compute refund from the cancellation policy, issue refund or void, all as one saga with compensations. See [Distributed transactions](#/architecture-ops/distributed-transactions).
+
+## Step 10: Key flow: booking a stay
+
+```mermaid
+%% Instant book with a payment authorization
+sequenceDiagram
+  participant G as Guest app
+  participant R as Reservation service
+  participant DB as Inventory DB
+  participant P as Payment service
+  participant K as Kafka
+  participant IX as Search indexer
+  G->>R: POST /reservations, Idempotency-Key k1
+  R->>DB: lookup idem_key k1
+  DB-->>R: not found
+  R->>DB: BEGIN, decrement 4 nights, insert PENDING_PAYMENT, outbox, COMMIT
+  DB-->>R: 4 rows updated
+  R->>P: authorize 662.00 EUR, key R1001-auth
+  P-->>R: authorized
+  R->>DB: PENDING_PAYMENT to CONFIRMED
+  R-->>G: 201 CONFIRMED
+  DB->>K: CDC inventory.changed L88
+  K->>IX: update L88 unavailable nights
+```
+
+## Step 11: Walkthrough: two guests race for the last night
+
+<Walkthrough
+  title="Two guests book the same dates at the same moment"
+  height={400}
+  nodes={[
+    { id: 'g1', label: 'Guest A', sub: 'Mar 10 to 14', x: 8, y: 22, kind: 'user' },
+    { id: 'g2', label: 'Guest B', sub: 'Mar 12 to 15', x: 8, y: 78, kind: 'user' },
+    { id: 'res', label: 'Reservation svc', sub: 'stateless', x: 38, y: 50, kind: 'service' },
+    { id: 'db', label: 'Inventory DB', sub: 'shard of L88', x: 66, y: 50, kind: 'db' },
+    { id: 'pay', label: 'Payment svc', sub: 'auth holds', x: 90, y: 20, kind: 'external' },
+    { id: 'idx', label: 'Search index', sub: 'via CDC', x: 90, y: 82, kind: 'cache' },
+  ]}
+  steps={[
+    { from: 'g1', to: 'res', label: 'POST reservation key=kA', detail: 'Guest A asks for the nights of the 10th to the 13th. Search showed the listing as available.' },
+    { from: 'g2', to: 'res', label: 'POST reservation key=kB', detail: 'At almost the same time, Guest B asks for the 12th to the 14th. The two stays overlap on the 12th and 13th.' },
+    { from: 'res', to: 'db', label: 'A: conditional update 4 nights', detail: 'A transaction updates the 10th to 13th in date order, only where booked plus blocked is below total. It locks those rows.' },
+    { from: 'res', to: 'db', label: 'B: waits on row lock for the 12th', tone: 'warn', detail: 'B updates the 12th first and blocks behind A, because A holds the lock. No deadlock, since both lock in ascending date order.' },
+    { from: 'db', to: 'res', label: 'A: 4 of 4 rows, COMMIT', tone: 'ok', detail: 'All four nights were free. A commits, inserting the PENDING_PAYMENT reservation and an outbox event.' },
+    { from: 'db', to: 'res', label: 'B: 0 rows for the 12th, ROLLBACK', tone: 'bad', detail: 'After A commits, B re-evaluates the condition on the 12th, which is now full. B rolls back and gets 409 DATES_UNAVAILABLE with suggestions.' },
+    { from: 'res', to: 'pay', label: 'authorize A, key R1001-auth', detail: 'A card authorization holds the funds. A retry with the same key cannot create a second hold.' },
+    { from: 'pay', to: 'res', label: 'authorized, CONFIRMED', tone: 'ok', detail: 'The reservation moves to CONFIRMED with a conditional update. Had the auth failed, the nights would be released.' },
+    { from: 'db', to: 'idx', label: 'CDC: L88 nights 10 to 13 taken', detail: 'Within seconds the search document is updated, so the listing drops out of searches for these dates.' },
+  ]}
+/>
+
+## Step 12: Deep dive: host calendar sync
+
+Many hosts list the same home on several platforms. If a guest books on another site, our calendar must learn about it before someone books the same nights here. This is the most common real-world cause of double bookings.
+
+- **iCal import**: the host gives us the other platform's `.ics` URL. Workers poll it periodically (Airbnb's help pages describe iCal syncing as happening on a schedule of a few hours, not instantly), parse VEVENTs into blocked ranges, and diff against the previous import.
+- **iCal export**: we serve a `.ics` feed of our reservations and blocks for other platforms to poll.
+- **Channel managers and APIs**: professional hosts and hotels use channel managers that push availability and rates through partner APIs within seconds, which is much safer than iCal polling.
+- **Applying imports**: an imported block sets `blocked = total` on those nights with the same conditional logic. If the nights are already booked here, it is a **conflict**: record it, alert the host, and never silently cancel a confirmed guest.
+- **Polling at scale**: millions of feeds, so use conditional GET with ETag and Last-Modified, spread schedules with jitter, prioritise feeds for listings with upcoming dates and recent bookings, and back off on failing URLs.
+- **Time zones**: interpret dates in the listing's time zone; all-day events in iCal are date values, not timestamps.
+
+## Step 13: Deep dive: keeping the search index fresh
+
+- **Source of truth is the inventory DB**; the index is a projection fed by **CDC** (for example Debezium reading the database log) or the transactional outbox, published to Kafka keyed by `listing_id` so updates for one listing stay in order. See [Change data capture](#/data-storage/change-data-capture).
+- The **indexer** recomputes the listing's availability field or bitmap and does a partial update on the search document. Typical lag is seconds.
+- **Versioned writes**: include the source version so an out-of-order or replayed event cannot overwrite newer data (Elasticsearch supports external versioning).
+- **Hot listings** may change many times per minute; coalesce updates per listing in a short window before writing to the index.
+- **Full rebuilds**: nightly or weekly, rebuild a new index from a snapshot plus the Kafka backlog and swap an alias, which also shifts the 365-day window forward.
+- **Stale results are acceptable** because the listing page and the booking transaction always check the primary. Measure the rate of "available in search but not bookable" as a freshness SLO.
+
+## Scaling and caching
+
+| Component | Strategy |
+| --- | --- |
+| Search index | Shard by geography or by listing hash, replicas for read QPS, route queries for a city to fewer shards |
+| Inventory DB | Shard by `unit_id`, primary plus synchronous replica per shard; partition rows by month and drop past nights to archive |
+| Listing details | Cache in Redis and at the CDN edge; invalidate on host edits via CDC |
+| Availability calendar on listing page | Short-TTL cache keyed by listing and month, invalidated on change; never used for booking |
+| Quotes | Cache by listing, dates and guests for minutes |
+| Photos | Object storage behind a CDN, multiple resized variants |
+| Hot destinations and dates | Pre-warm caches for popular searches; rate-limit scrapers |
+
+See [Caching](#/data-storage/caching) and [Database sharding](#/data-storage/database-sharding).
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Concurrent bookings on the same nights | Double booking | Atomic conditional update or optimistic version check in one transaction |
+| Client retries POST | Two reservations | Idempotency key with a unique constraint |
+| Payment provider timeout | Unknown charge | Keep the hold, resolve with the same payment key, webhooks |
+| Guest abandons checkout | Nights stuck as held | Hold expiry worker with conditional release |
+| External booking not yet synced | Double booking across platforms | Channel manager APIs, frequent iCal polling, conflict alerts |
+| Index lag | Unbookable listings in search | Recheck on listing page and booking, freshness SLO, coalesced CDC |
+| Inventory shard down | Bookings fail for those listings | Synchronous replica failover; search keeps working |
+| Price changed during checkout | Guest charged more than shown | Quote with expiry, accept only same or lower price |
+| Deadlocks between overlapping stays | Failed transactions | Lock nights in ascending date order, retry with backoff |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Inventory model | Row per unit per night | Range reservations need overlap checks on missing rows, harder to keep race-free |
+| Concurrency control | Conditional update or optimistic locking | Global distributed lock adds latency and a failure point |
+| Search availability | Index with CDC, seconds stale | Querying the inventory DB per search would not scale |
+| Final check | Always on the primary | Trusting the index or a replica allows overbooking |
+| Payment | Authorize at booking, capture later | Immediate capture makes cancellations into refunds with fees |
+| Calendar sync | Channel APIs plus iCal fallback | iCal alone has hours of lag |
+| Database | Sharded SQL by listing | NoSQL without multi-row transactions makes multi-night atomicity hard |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'No double booking within the platform, enforced by the database',
+    'Search scales independently of the booking path',
+    'Per-night rows handle homes and hotels with the same logic',
+    'Idempotent APIs make client and payment retries safe',
+    'Holds and expiry keep inventory from leaking',
+  ]}
+  cons={[
+    'Billions of small inventory rows to store and roll forward',
+    'Search results can be briefly stale',
+    'Cross-platform double bookings still possible with slow iCal sync',
+    'Optimistic locking degrades under heavy contention for the same dates',
+    'Many asynchronous parts: CDC, indexer, expiry, sync workers',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Airbnb** supports iCal import and export for hosts and connects professional hosts through software partners and channel managers via its API.
+- **Airbnb** has written about its search ranking, including applying deep learning to search ranking, and about idempotency in payments with its Orpheus library.
+- **Booking.com and Expedia** model hotel inventory as rooms per room type per night with rate plans, the same per-night model as above, and expose connectivity APIs used by channel managers.
+- **PostgreSQL** exclusion constraints over `daterange` columns are a well-known alternative to per-night rows for single-unit resources: the database rejects overlapping reservations for the same unit.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Natural-language and AI-assisted search**: travel sites are adding conversational search and trip planning on top of traditional filters, which still ends in the same availability and booking path.
+- **Price transparency rules**: regulators in several places have pushed for showing total prices including mandatory fees up front, and Airbnb added a display option for total prices, which moves more pricing work into search.
+- **Short-term rental regulation**: cities increasingly require registration numbers and night caps, which become extra inventory constraints per listing.
+- **Embedding-based retrieval** for candidate generation in search is now common alongside geo and keyword filters.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **wall calendar with one box per night**, kept in the hotel office. Brochures in travel agencies (the search index) say which nights look free, but they are printed a little while ago. When a guest actually books, the clerk walks to the wall calendar and writes the name in every box of the stay, all at once, only if every box is empty (atomic conditional update). If two clerks reach the calendar together, one waits for the other's pen (row lock). A pencilled name is erased if the deposit does not arrive in time (hold expiry), and a fax from a partner agency saying a night is taken is copied onto the wall too (calendar sync).
+</Callout>
+
+## Interview questions
+
+<QA q="How do you prevent double booking?">
+Model inventory as one row per unit per night with total and booked counts. A booking runs one transaction on the listing's shard that updates every night in the stay with a condition that capacity remains (`booked + blocked + 1 <= total`), in ascending date order, and commits only if the number of updated rows equals the number of nights. Row locks serialize concurrent bookers, and the condition rejects the loser. Alternatively read with versions and update with `WHERE version = :v` (optimistic locking). Never rely on the search index or a replica for this check. Add an idempotency key so retries do not create a second reservation.
+</QA>
+
+<QA q="Optimistic or pessimistic locking here, and why?">
+Most listings see very little contention, so **optimistic** concurrency is cheap: no locks held while the user thinks, and conflicts are rare. The atomic conditional update is effectively optimistic too, with the check embedded in the write. For highly contended inventory (popular hotel, holiday nights) optimistic retries become wasteful, so a short pessimistic `SELECT ... FOR UPDATE` on the nights in a fixed order, or a queue per hot listing, works better. Locks should never be held across the user's checkout time; that is what holds with expiry are for.
+</QA>
+
+<QA q="How does search filter by availability for arbitrary dates?">
+Store availability on each listing's search document: a set of unavailable dates, available date ranges, or a compact bitmap of the next 365 nights. A query then filters by geo, static attributes and "no unavailable date in the requested set" (or bitmap AND mask equals mask). Exact stay prices are computed only for the top candidates. The document is updated from inventory changes through CDC and Kafka, typically within seconds, and the listing page and booking re-check the primary.
+</QA>
+
+<QA q="What happens if the guest's payment fails or they leave checkout?">
+The reservation sits in PENDING_PAYMENT with an expiry a few minutes ahead and the nights are held. A failure moves it to FAILED and releases the nights in the same transaction. An abandoned checkout is caught by an expiry worker running a conditional update on reservations past their expiry still in PENDING_PAYMENT, which releases the nights. If the payment outcome is unknown, the hold is kept and the payment is resolved with the same idempotency key or a webhook; nights are not released until the outcome is known.
+</QA>
+
+<QA q="How do you make the booking API idempotent?">
+The client sends an `Idempotency-Key` generated once per booking attempt. The reservation row stores it with a unique constraint, written in the same transaction as the inventory decrement. A retry finds the existing reservation and returns it with its current status, without touching inventory again. The key also seeds the payment idempotency key, so the payment provider dedupes too. Keys are scoped to the guest and kept at least as long as a client could reasonably retry.
+</QA>
+
+<QA q="How would you handle hotels with many identical rooms versus single homes?">
+The same per-night table handles both: for a home, `total` is 1; for a hotel room type, `total` is the number of rooms of that type, and a booking decrements one unit per night. Physical room numbers are assigned later at check-in, which avoids fragmentation problems. Hotels may also have rate plans (refundable, breakfast included) sharing one inventory pool, so price lives on rate plan rows while availability stays on the room type rows. Deliberate overbooking is a configurable allowance above physical capacity.
+</QA>
+
+<QA q="How do you sync calendars with other platforms, and what if they conflict?">
+Import other platforms' iCal feeds by polling with ETag and jitter, convert events into blocked nights and apply them with the same conditional logic; export our own feed. For hotels and professional hosts, prefer channel manager APIs that push changes in seconds. If an import blocks nights that are already booked here, it is a real double booking across platforms: record a conflict, notify the host and support, and let a human resolve it with rebooking or compensation. Never automatically cancel a confirmed guest based on a feed.
+</QA>
+
+<QA q="How do you keep the search index consistent with bookings?">
+Treat the index as a derived view. Every inventory change produces an event through CDC or a transactional outbox, keyed by listing so order is preserved, and an indexer applies partial updates with the source version to reject stale writes. Coalesce bursts per listing. Periodically rebuild the index from a snapshot and swap aliases to fix drift and roll the date window. Accept seconds of staleness and protect correctness by re-checking availability on the listing page and inside the booking transaction.
+</QA>
+
+<QA q="How do you shard the inventory database?">
+Shard by `unit_id` (listing or room type) so that all nights of one stay are in one shard and the booking transaction is local. Hashing spreads load evenly; hot listings do not overwhelm a shard because booking volume per listing is low. Partition rows within a shard by month so past nights can be archived cheaply. Cross-listing queries (a host's dashboard) go to read replicas or a separate store fed by CDC, never across shards in the booking path.
+</QA>
+
+<Callout type="key">
+Hotel booking = **a stale-tolerant search index plus a strictly consistent per-night inventory**. In interviews: model inventory as one row per unit per night, book all nights atomically with a conditional update or optimistic version check in ascending date order on one shard, make the booking API idempotent, hold nights while authorizing payment and expire unpaid holds, always do the final check on the primary, feed the search index through CDC with versioning, and treat external calendar sync as the main remaining double-booking risk.
+</Callout>

@@ -1,0 +1,521 @@
+export const meta = {
+  title: 'Observability Pipelines',
+  summary: 'Move telemetry from apps to backends reliably and affordably: OpenTelemetry Collector agents and gateways, head and tail sampling, cardinality control, routing, buffering and cost management.',
+  level: 'Advanced',
+  tags: ['OpenTelemetry Collector', 'OTLP', 'tail sampling', 'head sampling', 'cardinality', 'telemetry pipeline', 'Vector', 'Fluent Bit', 'OTTL', 'cost control'],
+  order: 17,
+};
+
+<Callout type="tldr">
+An **observability pipeline** is the layer between instrumented applications and telemetry backends. It **receives** metrics, logs and traces, **processes** them (enrich, filter, redact, sample, aggregate), **buffers** them through backend outages and **routes** each piece of data to the right destination. The **OpenTelemetry Collector** is the standard building block, usually deployed as **agents** on every node plus a scalable **gateway** tier. A good pipeline is how you keep telemetry **useful, compliant and affordable** as volume grows.
+</Callout>
+
+## Definition
+
+- **Telemetry pipeline**: a chain of components that collect, transform and deliver telemetry from sources (apps, hosts, Kubernetes, cloud services) to sinks (metric stores, log stores, trace stores, archives, SIEMs).
+- **OpenTelemetry Collector**: a vendor-neutral, pluggable process built from **receivers**, **processors**, **exporters**, **connectors** and **extensions**, assembled into per-signal **pipelines**.
+- **OTLP**: the OpenTelemetry Protocol, over gRPC (port 4317) or HTTP (port 4318), the common wire format for all three signals.
+- **Agent**: a collector running next to workloads (DaemonSet per node, or sidecar per pod).
+- **Gateway**: a central, horizontally scaled pool of collectors that receives from agents and does heavier processing before export.
+
+This topic builds on [Monitoring and Observability](#/architecture-ops/monitoring), which covers the signals themselves.
+
+## Why it matters
+
+- **Cost**: telemetry bills grow with traffic and with the number of services. Logs and high-cardinality metrics often become one of the largest line items in the cloud bill. Filtering and sampling before ingest is far cheaper than paying to store data nobody queries (see [FinOps](#/architecture-ops/finops-cost)).
+- **Decoupling**: applications export OTLP to a local endpoint. Changing vendor, adding a second backend or moving logs to cheaper storage becomes a pipeline config change, not a code change in 300 services.
+- **Reliability**: a pipeline with queues and retries absorbs backend outages and traffic spikes instead of dropping data or slowing down apps.
+- **Compliance**: PII redaction, data residency routing and retention tiers are enforced in one place.
+- **Quality**: consistent resource attributes (service name, version, cluster, region) are added uniformly, so data can be correlated.
+
+## How it works
+
+### Collector anatomy
+
+```mermaid
+%% Inside one collector: pipelines per signal, sharing receivers and exporters
+flowchart LR
+  subgraph Receivers
+    R1["otlp · gRPC 4317, HTTP 4318"]
+    R2["prometheus · scrape"]
+    R3["filelog · container logs"]
+  end
+  subgraph Processors
+    P1["memory_limiter"]
+    P2["k8sattributes"]
+    P3["filter / transform · OTTL"]
+    P4["batch"]
+  end
+  subgraph Exporters
+    E1["otlp · traces backend"]
+    E2["prometheusremotewrite"]
+    E3["otlphttp · log store"]
+  end
+  R1 --> P1
+  R2 --> P1
+  R3 --> P1
+  P1 --> P2 --> P3 --> P4
+  P4 --> E1
+  P4 --> E2
+  P4 --> E3
+```
+
+- **Receivers** accept data (push, like OTLP) or pull it (Prometheus scraping, reading log files, querying cloud APIs).
+- **Processors** run in order. `memory_limiter` comes first so the collector refuses data before it runs out of memory; batching comes late so it groups processed data for efficient export.
+- **Exporters** send to backends, each with its own **sending queue** and **retry** policy.
+- **Connectors** join pipelines: they act as an exporter for one pipeline and a receiver for another. The `spanmetrics` connector turns traces into RED metrics; the `routing` connector sends data to different pipelines based on attributes.
+- **Extensions** provide health checks, authentication, and storage for persistent queues.
+- Distributions: **core** (minimal), **contrib** (hundreds of components), Kubernetes-focused builds, vendor distributions, or a custom build with only the components you need using the **OpenTelemetry Collector Builder** (smaller binary, smaller attack surface).
+
+### Deployment topologies: agents and gateways
+
+```mermaid
+%% Two-tier pipeline: lightweight agents per node, a stateful-aware gateway pool
+flowchart LR
+  subgraph Node1 ["Node 1"]
+    A1[App pods] --> AG1["Agent · DaemonSet"]
+  end
+  subgraph Node2 ["Node 2"]
+    A2[App pods] --> AG2["Agent · DaemonSet"]
+  end
+  AG1 -->|"OTLP, by traceID"| LB{{"loadbalancing exporter"}}
+  AG2 -->|"OTLP, by traceID"| LB
+  LB --> GW1["Gateway 1 · tail sampling"]
+  LB --> GW2["Gateway 2 · tail sampling"]
+  GW1 --> K[("Kafka buffer")]
+  GW2 --> K
+  K --> HOT[("Hot backend · 15 days")]
+  K --> COLD[("Object storage · 1 year")]
+```
+
+| Pattern | Where it runs | Good for | Watch out for |
+| --- | --- | --- | --- |
+| No collector | SDK exports directly to backend | Tiny setups, prototypes | Vendor config in every app, no buffering or central control |
+| Sidecar agent | One collector per pod | Strict tenant isolation, serverless-like platforms | Resource overhead per pod, many instances to upgrade |
+| DaemonSet agent | One collector per node | Host metrics, log files, adding k8s metadata, local offload | Must stay lightweight; one node's agent is a single point for that node |
+| Gateway pool | Central deployment behind a load balancer | Tail sampling, heavy transforms, routing, credentials in one place | Needs scaling, trace-aware load balancing, is a shared dependency |
+| Message queue tier | Kafka between gateway and backends | Large buffers, replay, many consumers | Operational cost of Kafka; another hop of latency |
+
+The common production design is **agents for collection and enrichment, gateways for decisions**. Agents keep the app's export path short (localhost or same node). Gateways hold backend credentials, apply organisation-wide policy, and can be scaled independently.
+
+### Agent configuration
+
+```yaml
+# Agent (DaemonSet): receive locally, add Kubernetes metadata, forward by trace ID
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  k8sattributes: {}
+  batch:
+    send_batch_size: 8192
+    timeout: 200ms
+
+exporters:
+  loadbalancing:
+    routing_key: traceID
+    protocol:
+      otlp:
+        tls:
+          insecure: true
+    resolver:
+      k8s:
+        service: otel-gateway-headless.observability
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, k8sattributes, batch]
+      exporters: [loadbalancing]
+```
+
+## Sampling
+
+Traces are the most voluminous signal per request. Sampling keeps a representative or interesting subset.
+
+### Head sampling
+
+The decision is made **at the start** of the trace, in the SDK of the first service, and propagated in the `traceparent` sampled flag so every downstream service follows it.
+
+```bash
+# Keep 10% of new traces, and respect the parent's decision for incoming requests
+export OTEL_TRACES_SAMPLER=parentbased_traceidratio
+export OTEL_TRACES_SAMPLER_ARG=0.1
+```
+
+- **Cheap**: unsampled spans are never exported, so there is no pipeline cost.
+- **Blind**: the decision is made before anyone knows whether the request will fail or be slow, so 90% of errors are dropped along with 90% of everything else.
+- Ratio sampling hashes the **trace ID**, so different services make consistent decisions. Recent OpenTelemetry specification work on consistent probability sampling records the sampling threshold in `tracestate`, so backends can correctly extrapolate counts.
+
+### Tail sampling
+
+The decision is made **after the trace completes**, in a gateway that has seen all its spans. It can keep every error and every slow request, plus a small share of normal traffic.
+
+```yaml
+# Gateway: keep all errors and slow traces, 5% of the rest
+processors:
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 100000
+    expected_new_traces_per_sec: 2000
+    policies:
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow
+        type: latency
+        latency: { threshold_ms: 1000 }
+      - name: baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 5 }
+```
+
+Tail sampling has real costs:
+
+- **All spans of a trace must reach the same gateway instance.** Agents use the `loadbalancing` exporter with `routing_key: traceID` and a DNS or Kubernetes resolver, so traces are consistently hashed across gateways. When the gateway pool scales, some traces are split during the rebalance.
+- **Memory**: every in-flight trace is held for `decision_wait` (default 30 seconds). Memory is roughly traces per second times wait time times average trace size.
+- **Late spans**: spans arriving after the decision (async work, long-running jobs) may be dropped or decided separately.
+- **Metrics must come first**: if you derive RED metrics from spans, compute them with `spanmetrics` **before** sampling, or your error rates will reflect the sampled data.
+
+```mermaid
+%% Tail sampling across two services and two agents
+sequenceDiagram
+  autonumber
+  participant A as Checkout SDK
+  participant B as Payments SDK
+  participant AG as Agents
+  participant G2 as Gateway 2
+  participant T as Trace backend
+  A->>AG: spans for trace 4bf9
+  B->>AG: spans for trace 4bf9
+  AG->>G2: hash 4bf9 to gateway 2
+  G2->>G2: buffer spans for decision_wait
+  G2->>G2: policy errors matched
+  G2->>T: export full trace
+  Note over G2: traces with no match are kept at 5%
+```
+
+| | Head sampling | Tail sampling |
+| --- | --- | --- |
+| Decision point | First service, at request start | Gateway, after trace completes |
+| Keeps all errors | No | Yes, by policy |
+| Pipeline cost | Lowest, dropped at source | All spans travel to the gateway first |
+| Infrastructure | None beyond the SDK | Trace-aware load balancing, memory for buffering |
+| Typical use | Very high volume, uniform traffic | Debugging-focused tracing, SLO investigations |
+
+Many teams **combine both**: a generous head sample (say 25 to 50%) to cap volume at the source, then tail sampling to keep the interesting part of that.
+
+## Cardinality
+
+For metrics, cost and performance are driven by **cardinality**: the number of unique time series, which is the product of the number of distinct values of every label.
+
+<KeyNumbers items={[
+  { value: '30,000', label: 'series: 10 endpoints x 5 status codes x 3 methods x 200 pods' },
+  { value: '3 billion', label: 'series if you add a user_id label with 100,000 values' },
+  { value: '4317 / 4318', label: 'OTLP over gRPC and over HTTP' },
+  { value: '30 s', label: 'default tail sampling decision_wait' },
+]} />
+
+Pipeline techniques for cardinality control:
+
+- **Drop unbounded labels** (user IDs, request IDs, full URLs, session tokens) before export. Put those in traces and logs, which handle high cardinality better.
+- **Normalise values**: replace `/users/8812/orders` with the route template `/users/:id/orders`.
+- **Aggregate away dimensions** you do not query, such as pod name for a service-level metric. Keep it only where it is needed for debugging saturation.
+- **Limit per-tenant series** in the backend (Mimir and Cortex support per-tenant limits) so one team cannot explode the shared store.
+- **Watch the trend**: alert on series count growth per metric name, so a bad label is caught in hours rather than at the end-of-month invoice.
+
+```yaml
+processors:
+  transform/cardinality:
+    error_mode: ignore
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_key(attributes, "user_id")
+          - delete_key(attributes, "request_id")
+  filter/healthchecks:
+    error_mode: ignore
+    traces:
+      span:
+        - attributes["url.path"] == "/healthz"
+  filter/debug-logs:
+    error_mode: ignore
+    logs:
+      log_record:
+        - severity_number < SEVERITY_NUMBER_INFO
+  transform/redact:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - delete_key(attributes, "user.email")
+          - replace_pattern(body, "\\b\\d{16}\\b", "****************")
+```
+
+These use **OTTL** (OpenTelemetry Transformation Language), a small expression language shared by the filter, transform and routing components.
+
+## Routing
+
+Not all data deserves the same destination:
+
+- **By signal**: traces to Tempo or Jaeger, metrics to Prometheus or Mimir, logs to Loki or Elasticsearch.
+- **By value**: errors and audit logs to the hot store; debug and access logs to cheap object storage for rare queries.
+- **By tenant or team**: separate backends or projects per business unit, with separate cost attribution.
+- **By compliance**: EU data to EU backends; security events copied to the SIEM.
+- **Fan out**: during a vendor migration, send the same data to old and new backends in parallel.
+
+```yaml
+connectors:
+  routing:
+    default_pipelines: [logs/standard]
+    table:
+      - statement: route() where attributes["service.namespace"] == "payments"
+        pipelines: [logs/audit]
+```
+
+## Buffering, backpressure and reliability
+
+A pipeline must decide what happens when a destination is slow or down. The options are to **slow the sender** (backpressure), **buffer**, or **drop**.
+
+- **In-memory sending queues** absorb short blips; their contents are lost if the collector restarts.
+- **Persistent queues** (the `file_storage` extension behind an exporter's `sending_queue`) survive restarts, bounded by disk.
+- **Retries** with exponential backoff and a maximum elapsed time, after which data is dropped and counted.
+- **Kafka** between tiers gives hours of buffering, replay, and multiple independent consumers.
+- **memory_limiter** makes receivers refuse data when memory is high; OTLP senders then retry, which pushes backpressure upstream instead of crashing the collector. See [Backpressure](#/communication/backpressure) and [Kafka](#/communication/kafka-deep-dive).
+
+```yaml
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue
+
+exporters:
+  otlphttp/backend:
+    endpoint: https://otlp.backend.example.com
+    sending_queue:
+      enabled: true
+      storage: file_storage
+      queue_size: 5000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+service:
+  extensions: [file_storage]
+```
+
+```mermaid
+%% Exporter states under a backend outage
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy: Healthy · exporting batches
+  Retrying: Retrying · backoff, queue growing
+  QueueFull: Queue full · new data rejected
+  Dropping: Dropping · retries exhausted, counted
+  Healthy --> Retrying: backend 5xx or timeout
+  Retrying --> Healthy: backend recovers, queue drains
+  Retrying --> QueueFull: outage longer than buffer
+  QueueFull --> Dropping: max elapsed time reached
+  QueueFull --> Healthy: backend recovers
+  Dropping --> Healthy: backend recovers
+```
+
+<Walkthrough
+  title="Backend outage: buffer, backpressure, recover"
+  height={380}
+  nodes={[
+    { id: 'app', label: 'Checkout pods', sub: 'OTel SDK', x: 9, y: 20, kind: 'service' },
+    { id: 'agent', label: 'Agent', sub: 'DaemonSet', x: 34, y: 20, kind: 'worker' },
+    { id: 'gw', label: 'Gateway', sub: 'tail sampling', x: 62, y: 20, kind: 'worker' },
+    { id: 'q', label: 'Persistent queue', sub: 'file_storage', x: 62, y: 80, kind: 'queue' },
+    { id: 'be', label: 'Trace backend', sub: 'vendor SaaS', x: 92, y: 20, kind: 'external' },
+    { id: 'mon', label: 'Collector metrics', sub: 'self-monitoring', x: 92, y: 80, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'agent', label: 'OTLP gRPC to node agent', detail: 'The SDK batches spans and exports to the agent on the same node. Short hop, no backend credentials in the app.' },
+    { from: 'agent', to: 'gw', label: 'loadbalancing by traceID', detail: 'All spans of a trace land on the same gateway, which waits for the trace to complete before applying sampling policies.' },
+    { from: 'gw', to: 'be', label: 'export: 503 Service Unavailable', tone: 'bad', detail: 'The vendor has an ingestion incident. The exporter starts retrying with exponential backoff.' },
+    { from: 'gw', to: 'q', label: 'enqueue batches to disk', tone: 'warn', detail: 'New batches go to the persistent sending queue. A collector restart now would not lose them.' },
+    { from: 'gw', to: 'mon', label: 'otelcol_exporter_queue_size rising', tone: 'warn', detail: 'Self-monitoring metrics show queue growth and failed sends. An alert fires on queue fill ratio, not on the first failure.' },
+    { from: 'gw', to: 'agent', label: 'memory_limiter: refuse data', tone: 'warn', detail: 'As memory approaches its limit, the gateway rejects new data. Agents retry and buffer themselves, pushing backpressure upstream instead of crashing.' },
+    { from: 'gw', to: 'be', label: 'backend back: 200 OK', tone: 'ok', detail: 'Ingestion recovers. The exporter drains the queue while still accepting new data.' },
+    { from: 'q', to: 'be', label: 'queue drained, gap closed', tone: 'ok', detail: 'Traces from the outage window arrive late but complete. Only data older than max_elapsed_time was dropped, and that count is visible in metrics.' },
+  ]}
+/>
+
+### Monitor the pipeline itself
+
+The collector emits its own metrics. Alert on them, ideally into a **separate** monitoring path so a pipeline failure does not hide itself:
+
+- `otelcol_receiver_refused_spans` (and the metric and log equivalents): data rejected at the door.
+- `otelcol_exporter_send_failed_spans`: exports that failed after retries.
+- `otelcol_exporter_queue_size` versus `otelcol_exporter_queue_capacity`: how close you are to dropping.
+- CPU, memory and GC of the collector processes, and gateway pool autoscaling events.
+
+## Cost control playbook
+
+1. **Measure first**: volume and cost per signal, per service, per team. Add `service.name` and team attributes so you can attribute spend.
+2. **Drop what nobody uses**: health checks, debug logs in production, duplicate metrics from multiple exporters, unused histogram buckets.
+3. **Sample traces** with head plus tail sampling; keep errors and slow requests.
+4. **Convert logs to metrics** where you only count things (requests per status code), using connectors or log-to-metric processors.
+5. **Tier storage**: hot store for days, object storage for months, rehydrate on demand.
+6. **Cap cardinality** with label allow-lists and per-tenant limits.
+7. **Review regularly**: telemetry grows silently with every new service and label.
+
+## Tools
+
+| Tool | Role |
+| --- | --- |
+| OpenTelemetry Collector | Vendor-neutral agent and gateway for all signals, the de facto standard |
+| OpenTelemetry Operator | Kubernetes operator for collectors, auto-instrumentation and Prometheus target allocation |
+| Fluent Bit, Fluentd | Lightweight log and metric forwarders, widely used as Kubernetes log agents |
+| Vector | High-performance pipeline in Rust; also underpins Datadog Observability Pipelines |
+| Cribl Stream | Commercial pipeline focused on routing, reduction and replay of logs and security data |
+| Grafana Alloy | Grafana's OpenTelemetry Collector distribution that replaced Grafana Agent |
+| Kafka | Durable buffer and fan-out between pipeline tiers |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Decouples applications from backends, so vendor changes are config changes',
+    'Large cost savings from filtering, sampling and tiered routing',
+    'Buffers through backend outages and traffic spikes',
+    'Central place for PII redaction, enrichment and compliance routing',
+    'Consistent metadata across all signals improves correlation',
+  ]}
+  cons={[
+    'Another distributed system to run, scale, upgrade and monitor',
+    'Tail sampling needs trace-aware load balancing and significant memory',
+    'Misconfigured filters can silently drop the data you need in an incident',
+    'Extra hops add delivery latency to telemetry',
+    'Sampling and aggregation make some questions unanswerable later',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Use agents** almost always in Kubernetes: they add metadata, collect logs and host metrics, and offload export from apps.
+- **Add a gateway** when you need tail sampling, central credentials, organisation-wide filtering, or multiple backends.
+- **Add Kafka** when outages must not lose data for hours, or many consumers (SIEM, data lake, vendor) need the same stream.
+- **Skip the heavy tiers** for small systems; direct SDK export to a managed backend is fine until cost or control becomes a problem.
+
+## Best practices
+
+- Put **memory_limiter first** and batching near the end of every pipeline; size limits from load tests.
+- **Standardise resource attributes** (`service.name`, `service.version`, `deployment.environment`, cluster, region) using semantic conventions.
+- **Derive metrics before sampling** (`spanmetrics`), so dashboards and SLOs see 100% of traffic.
+- Use **persistent queues** on gateways and size buffers for your longest expected backend outage.
+- **Version and test pipeline config** like code: lint, run in staging with replayed data, roll out gradually.
+- **Build custom distributions** with only needed components to reduce binary size and attack surface.
+- Keep **redaction at the earliest hop** possible (agent), so sensitive data never crosses the network.
+- **Alert on the pipeline** from an independent path.
+
+## Common pitfalls
+
+- **Unbounded labels** reaching the metrics store, discovered only on the invoice.
+- **Tail sampling without trace-aware routing**, producing broken, partial traces.
+- **Computing error rates from sampled spans**, under-reporting incidents.
+- **Silent drops**: queues full or retries exhausted, with nobody watching the collector metrics.
+- **One giant gateway config** shared by all teams, where a bad filter from one team drops another team's data.
+- **Too-short decision_wait**, so long requests are decided before their last spans arrive.
+
+## Real-world examples
+
+<Callout type="example">
+- Many large Kubernetes users run the **OpenTelemetry Collector** as a DaemonSet agent plus gateway pool, managed by the **OpenTelemetry Operator**.
+- **Uber**, which created Jaeger, and other large companies have described tracing pipelines that keep errors and slow requests while sampling routine traffic heavily, because storing every span at their scale is impractical.
+- **Datadog Observability Pipelines** is built on **Vector**, which Datadog acquired along with its creator Timber in 2021.
+- **Cribl Stream** is widely used by security and IT teams to reduce and route log data before it reaches Splunk or a SIEM, often cutting ingest volume substantially.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **OTLP everywhere**: most vendors accept OTLP natively, and Prometheus 3.0 added native OTLP ingestion, so a single collector pipeline can feed open-source and commercial backends.
+- **Grafana Alloy** (2024) replaced Grafana Agent as an OpenTelemetry Collector distribution with its own configuration language.
+- **OpAMP** (Open Agent Management Protocol) lets a control plane manage fleets of collectors remotely: push config, report health, upgrade.
+- **OTel Arrow** adds a column-oriented protocol between collectors to compress high-volume telemetry much better than plain OTLP.
+- **eBPF instrumentation** (OpenTelemetry eBPF Instrumentation, originally Grafana Beyla) creates spans and metrics without code changes, which increases data volume and makes pipeline-side filtering more important.
+- **Profiles** as a fourth OpenTelemetry signal are flowing through the same collector pipelines.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Direct SDK export', tagline: 'App to backend', points: ['Simplest setup, fewest moving parts', 'Backend config and credentials in every app', 'No central filtering or tail sampling', 'Outage handling limited to SDK retries'] },
+  { title: 'Agent only', tagline: 'Collector per node', points: ['Local offload, k8s metadata, log files', 'Cheap and close to workloads', 'Cannot tail sample across services', 'Config spread across many instances'] },
+  { title: 'Agent plus gateway', tagline: 'Two-tier pipeline', points: ['Tail sampling and central policy', 'Credentials and routing in one tier', 'Scales independently of apps', 'Extra hop and a system to operate'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An observability pipeline is like a **postal sorting network**. Local post offices (agents) collect letters from every street and stamp them with the sender's district (Kubernetes metadata). Regional sorting centres (gateways) open bulk mail, throw away junk (filtering), keep one sample from each campaign (sampling), black out sensitive details (redaction) and route each item to the right destination. When a destination city is snowed in, mail waits in the warehouse (persistent queue) instead of being thrown away, and if the warehouse is full, the local offices are told to hold mail for a while (backpressure).
+</Callout>
+
+## Interview questions
+
+<QA q="Design a telemetry pipeline for 500 microservices on Kubernetes.">
+- **Instrumentation**: OpenTelemetry SDKs (plus auto-instrumentation via the Operator) exporting OTLP to a node-local endpoint, with standard resource attributes.
+- **Agents**: Collector DaemonSet with `memory_limiter`, `k8sattributes`, early PII redaction, log collection via `filelog`, host metrics, and the `loadbalancing` exporter keyed by trace ID.
+- **Gateways**: an autoscaled pool doing `spanmetrics`, tail sampling (errors, slow, small baseline), cardinality controls, routing by signal and tenant, with persistent queues and retries.
+- **Buffer**: optionally Kafka between gateways and backends for long outages and fan-out to a SIEM or data lake.
+- **Backends**: metrics (Prometheus-compatible store), traces, logs, plus object storage for cheap long-term retention.
+- **Operations**: config in Git, staged rollouts, OpAMP or GitOps for fleet management, and pipeline health alerts on an independent path.
+</QA>
+
+<QA q="Head sampling vs tail sampling: what are the trade-offs?">
+**Head sampling** decides at the root span, before the outcome is known, using a ratio on the trace ID; the decision propagates via `traceparent`. It is nearly free (unsampled spans are never sent) but drops errors and slow requests at the same rate as everything else.
+
+**Tail sampling** decides after the trace completes, in a gateway that has all spans, so it can keep every error and slow trace. It requires routing all spans of a trace to the same instance, buffering traces in memory for the decision window, and paying to move 100% of spans to the gateway. A common combination is moderate head sampling to cap volume, then tail sampling for interesting traces.
+</QA>
+
+<QA q="Why does tail sampling need a load-balancing exporter?">
+A sampling decision needs **every span** of a trace. In a distributed system, spans for one trace are produced by many services on many nodes and would naturally land on different gateway instances, each seeing a fragment. The `loadbalancing` exporter in the agent tier hashes the **trace ID** to pick a gateway, so all spans of that trace reach the same instance. It discovers gateways via DNS or the Kubernetes API, and uses consistent hashing so scaling the pool moves only a fraction of traces, though some traces may still be split during the change.
+</QA>
+
+<QA q="What is metric cardinality and how do you control it in the pipeline?">
+Cardinality is the number of unique time series: the product of the distinct values of every label on a metric. Adding a label like `user_id` multiplies series by the number of users, which drives storage, memory and query cost, and can make the metrics backend fall over.
+
+In the pipeline: **delete** unbounded labels with OTTL transforms, **normalise** values such as URL paths to route templates, **aggregate away** unneeded dimensions, use **allow-lists** of labels per metric, and enforce **per-tenant limits** in the backend. Move high-cardinality detail into traces and logs, and alert on series growth.
+</QA>
+
+<QA q="What happens when the telemetry backend is down?">
+With a well-built pipeline: exporters **retry** with backoff, data goes into **sending queues** (persistent on disk if configured), and the queue drains when the backend recovers. If the outage outlasts the buffer, the queue fills and data is **dropped and counted**. As memory rises, `memory_limiter` makes receivers **refuse** data, and OTLP senders retry, pushing backpressure upstream. For long outages or zero-loss requirements, put **Kafka** between tiers. Importantly, telemetry should never block the application: SDKs export asynchronously and drop rather than slow requests.
+</QA>
+
+<QA q="Agents vs gateways: what belongs where?">
+**Agents** (per node or sidecar) do work that needs locality or must happen early: receiving from local apps, reading log files, host metrics, adding Kubernetes metadata, PII redaction, and forwarding. They stay lightweight because they share nodes with workloads.
+
+**Gateways** do work that needs a global view or central control: tail sampling, `spanmetrics`, cross-team filtering and routing, backend credentials, and large persistent queues. They scale independently and can be upgraded without touching every node.
+</QA>
+
+<QA q="How would you cut a telemetry bill by half without losing debugging ability?">
+1. **Attribute cost** by service and team to find the biggest sources.
+2. **Drop noise**: health checks, debug logs, duplicate metrics, unused histogram buckets.
+3. **Fix cardinality**: remove unbounded labels and normalise paths.
+4. **Sample traces** with tail sampling, keeping errors and slow traces, and compute RED metrics before sampling.
+5. **Convert count-only logs to metrics**.
+6. **Tier storage**: short hot retention, archive to object storage with rehydration.
+7. Validate with on-call engineers that the data they use during incidents is still present, and watch for regressions in time to diagnose.
+</QA>
+
+<QA q="Where should PII redaction happen?">
+As **early** as possible: ideally in the application (do not log it at all), otherwise in the **agent** on the same node, so sensitive data never crosses the network or reaches a shared gateway. Use OTTL transforms or attribute processors to delete or hash known keys and regex-replace patterns such as card numbers in log bodies. Keep a second check at the gateway as defence in depth, and route regulated data to region-specific backends where residency rules apply.
+</QA>
+
+<Callout type="key">
+An observability pipeline **receives, processes, buffers and routes** telemetry between apps and backends. In interviews, describe the **agent plus gateway** topology with the OpenTelemetry Collector, explain **head vs tail sampling** (and why tail sampling needs trace-ID load balancing), control **cardinality** and **cost** with filtering and routing, and make the pipeline **reliable** with memory limits, persistent queues, backpressure and self-monitoring.
+</Callout>

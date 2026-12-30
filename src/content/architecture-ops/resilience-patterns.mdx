@@ -1,0 +1,379 @@
+export const meta = {
+  title: 'Resilience Patterns',
+  summary: 'Timeouts, retries, circuit breakers, bulkheads and friends: how to keep one failing dependency from taking down the whole system.',
+  level: 'Intermediate',
+  tags: ['timeouts', 'retries', 'backoff', 'jitter', 'circuit breaker', 'bulkhead', 'Resilience4j', 'load shedding', 'saga'],
+  order: 2,
+};
+
+<Callout type="tldr">
+In a distributed system, something is always failing. Resilience patterns limit the **blast radius**: **timeouts** stop you waiting forever, **retries with backoff and jitter** ride out blips, **circuit breakers** stop hammering a sick dependency, **bulkheads** isolate resources, and **fallbacks** keep the user experience alive in a degraded form.
+</Callout>
+
+## Definition
+
+**Resilience patterns** are design techniques that let a service keep working (fully or partially) when its dependencies are slow, failing or overloaded, and recover quickly once they come back.
+
+The core problem they address is the **cascading failure**: one slow database makes the service that calls it hold threads, that service slows down, its callers pile up threads too, and soon the whole call graph is down because of one component.
+
+```mermaid
+%% Without protection, one slow dependency exhausts threads all the way up the chain
+flowchart LR
+  U([Users]) --> GW[API gateway]
+  GW --> O[Order service]
+  O --> P[Payment service]
+  P --> DB[("Payments DB · slow")]
+  O -.->|threads blocked waiting| O
+  GW -.->|threads blocked waiting| GW
+  classDef bad stroke-dasharray: 4 4
+  class DB bad
+```
+
+## Why it matters
+
+- **Partial failure is normal**: networks drop packets, GC pauses happen, deploys restart pods, a zone goes down.
+- **Latency is worse than errors**: a fast error frees resources; a slow call holds a thread, a connection and memory.
+- **Fan-out multiplies risk**: if a page calls 20 services each at 99.9% availability, the page succeeds only about 98% of the time unless failures are handled.
+- **Retries can amplify outages**: naive retries turn a small overload into a large one (a retry storm).
+
+## The core patterns
+
+### Timeouts
+
+Every network call needs a **timeout**. Without one, a hung dependency holds your threads forever.
+
+- **Connect timeout**: how long to wait for the TCP/TLS handshake (short, e.g. 100 ms to 1 s).
+- **Request (read) timeout**: how long to wait for the response. Base it on the dependency's p99 or p99.9 latency plus headroom, not on a guess.
+- **Deadline propagation**: instead of each hop having its own fixed timeout, pass the remaining time budget downstream (gRPC deadlines do this natively). If the caller has 300 ms left, the callee should not start 2 s of work.
+
+```mermaid
+%% Deadline propagation: each hop gets only what is left of the original budget
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant A as API
+  participant B as Order service
+  participant D as Inventory service
+  C->>A: request, deadline = 800 ms
+  Note over A: spends 100 ms
+  A->>B: call, remaining = 700 ms
+  Note over B: spends 200 ms
+  B->>D: call, remaining = 500 ms
+  D-->>B: reply in 150 ms
+  B-->>A: reply
+  A-->>C: response within 800 ms
+  Note over D: if remaining budget hits 0, D aborts instead of doing wasted work
+```
+
+### Retries with exponential backoff and jitter
+
+Retry only **transient** failures (timeouts, 503, connection reset), never client errors like 400 or 404. Wait longer between each attempt (**exponential backoff**) and randomise the wait (**jitter**) so thousands of clients do not retry at the same instant.
+
+```java
+public <T> T callWithRetry(Supplier<T> op, int maxAttempts) {
+    long baseMs = 100, capMs = 5_000;
+    for (int attempt = 1; ; attempt++) {
+        try {
+            return op.get();
+        } catch (TransientException e) {
+            if (attempt >= maxAttempts) throw e;
+            // "Full jitter": sleep a random time between 0 and the exponential ceiling
+            long ceiling = Math.min(capMs, baseMs * (1L << attempt));
+            long sleep = ThreadLocalRandom.current().nextLong(ceiling + 1);
+            try { Thread.sleep(sleep); }
+            catch (InterruptedException ie) { Thread.currentThread().interrupt(); throw e; }
+        }
+    }
+}
+```
+
+| Strategy | Wait before retry n | Problem |
+| --- | --- | --- |
+| Immediate | 0 | Hammers the dependency while it is down |
+| Fixed | constant, e.g. 1 s | All clients retry in lockstep |
+| Exponential | `base * 2^n` | Still synchronised waves |
+| Exponential + full jitter | `random(0, min(cap, base * 2^n))` | Spreads load evenly; recommended by AWS |
+
+### Retry budgets and retry storms
+
+If each of 3 layers retries 3 times, one user request can become 3 x 3 x 3 = 27 calls to the bottom service, exactly when it is already struggling. This is a **retry storm**.
+
+Fixes:
+
+- **Retry at one layer only** (usually the edge or the caller closest to the failure).
+- **Retry budget**: allow retries only up to a fraction of normal traffic, e.g. retries must stay under 10% of requests (Envoy and Finagle support this). Once the budget is spent, fail fast.
+- **Honour `Retry-After`** and server-signalled overload responses.
+
+### Idempotency keys
+
+Retries are only safe if repeating the request does not repeat the side effect. A timeout does not tell you whether the server did the work. **Idempotency keys** solve this: the client sends a unique key (e.g. `Idempotency-Key: 7f3a...`); the server stores the result per key and returns the stored result for duplicates.
+
+```java
+public PaymentResult charge(String idempotencyKey, ChargeRequest req) {
+    // putIfAbsent makes "first writer wins" atomic; in production this is a DB unique constraint
+    PaymentResult existing = results.putIfAbsent(idempotencyKey, PaymentResult.pending());
+    if (existing != null) return existing;          // duplicate: return the earlier outcome
+    PaymentResult result = gateway.charge(req);
+    results.put(idempotencyKey, result);
+    return result;
+}
+```
+
+Stripe popularised this for payments; the same idea underpins exactly-once effects on top of at-least-once messaging.
+
+### Circuit breaker
+
+A **circuit breaker** wraps calls to a dependency and tracks failures. When the failure rate crosses a threshold it **opens** and fails calls immediately (no network call), giving the dependency time to recover. After a wait it lets a few **trial** calls through (half-open); if they succeed, it closes again.
+
+```mermaid
+%% Circuit breaker state machine
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: failure rate over threshold in window
+  Open --> HalfOpen: wait duration elapsed
+  HalfOpen --> Closed: trial calls succeed
+  HalfOpen --> Open: a trial call fails
+  note right of Open
+    Calls fail fast or use fallback
+  end note
+```
+
+| State | Behaviour |
+| --- | --- |
+| Closed | Calls pass through; failures and slow calls are counted in a sliding window |
+| Open | Calls rejected immediately (or sent to fallback) for a wait duration |
+| Half-open | A limited number of trial calls allowed; result decides closed or open |
+
+With **Resilience4j** (the standard Java library):
+
+```java
+CircuitBreakerConfig config = CircuitBreakerConfig.custom()
+    .failureRateThreshold(50)                         // open at 50% failures
+    .slowCallDurationThreshold(Duration.ofSeconds(2)) // slow calls count as failures
+    .slowCallRateThreshold(50)
+    .slidingWindowSize(20)
+    .waitDurationInOpenState(Duration.ofSeconds(30))
+    .permittedNumberOfCallsInHalfOpenState(3)
+    .build();
+
+CircuitBreaker cb = CircuitBreaker.of("payments", config);
+Supplier<Receipt> guarded = CircuitBreaker.decorateSupplier(cb, () -> paymentClient.pay(order));
+
+Receipt receipt = Try.ofSupplier(guarded)
+    .recover(CallNotPermittedException.class, ex -> Receipt.queuedForLater(order))
+    .get();
+```
+
+Follow the breaker configured above through one full cycle: closed, tripping open, failing fast, probing in half-open and closing again.
+
+<Walkthrough
+  title="Circuit breaker: closed to open to half-open to closed"
+  height={340}
+  nodes={[
+    { id: 'svc', label: 'Checkout service', sub: 'calling code', x: 10, y: 50, kind: 'service' },
+    { id: 'cb', label: 'Circuit breaker', sub: 'Resilience4j, in-process', x: 42, y: 50, kind: 'lb' },
+    { id: 'pay', label: 'Payments API', sub: 'POST /charge', x: 84, y: 22, kind: 'external' },
+    { id: 'q', label: 'Retry queue', sub: 'SQS fallback', x: 84, y: 80, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'cb', to: 'pay', label: 'CLOSED: POST /charge', detail: 'In the closed state every call goes through. Results are recorded in a sliding window of the last 20 calls.' },
+    { from: 'pay', to: 'cb', label: '503 / timeout after 2 s', tone: 'bad', detail: 'Payments starts failing. Each error and each call slower than 2 seconds counts as a failure.' },
+    { from: 'cb', to: 'cb', label: 'failure rate 60% ≥ 50% → OPEN', tone: 'bad', detail: 'Once the window is full and the failure rate crosses the threshold, the breaker trips open for 30 seconds.' },
+    { from: 'svc', to: 'cb', label: 'pay(order 77)', detail: 'A new checkout arrives while the breaker is open.' },
+    { from: 'cb', to: 'svc', label: 'CallNotPermittedException', tone: 'warn', detail: 'The call is rejected in microseconds with no network traffic. Threads are not tied up and payments gets room to recover.' },
+    { from: 'svc', to: 'q', label: 'SendMessage charge order 77', detail: 'The fallback queues the charge for later and tells the user the order is being processed.' },
+    { from: 'cb', to: 'cb', label: '30 s elapsed → HALF_OPEN', detail: 'After the wait duration the breaker allows a small number of trial calls, here 3.' },
+    { from: 'cb', to: 'pay', label: 'trial call 1 of 3', detail: 'Only the permitted trial calls reach payments. Any extra calls are still rejected.' },
+    { from: 'pay', to: 'cb', label: '200 OK', tone: 'ok', detail: 'The trial calls succeed. If any had failed, the breaker would go straight back to OPEN for another wait.' },
+    { from: 'cb', to: 'cb', label: 'trials passed → CLOSED', tone: 'ok', detail: 'Normal traffic flows again and the queued charges can be drained at a controlled rate.' },
+  ]}
+/>
+
+### Bulkhead
+
+Named after ship compartments: a leak in one does not sink the ship. Give each dependency its **own bounded pool** of threads or connections, so a slow dependency can only exhaust its own share.
+
+```mermaid
+%% Bulkheads: each dependency gets its own pool, so a slow one cannot starve the rest
+flowchart LR
+  REQ([Incoming requests]) --> SVC[Product page service]
+  subgraph P1 ["Pool A · 20 threads"]
+    R[Reviews client]
+  end
+  subgraph P2 ["Pool B · 30 threads"]
+    I[Inventory client]
+  end
+  subgraph P3 ["Pool C · 10 threads"]
+    RC[Recommendations client]
+  end
+  SVC --> R --> RS[(Reviews)]
+  SVC --> I --> IS[(Inventory)]
+  SVC --> RC --> RECS[("Recs · slow")]
+```
+
+If recommendations hang, only pool C fills up; product pages still render with reviews and stock, just without recommendations. Variants: separate **connection pools** per downstream, a **semaphore** limiting concurrent calls, or separate deployments (cells) per tenant tier.
+
+### Rate limiting and load shedding
+
+- **Rate limiting** caps how much a client may send (token bucket, sliding window). It protects you from noisy neighbours and abuse.
+- **Load shedding** is the server protecting itself: when it is near capacity, it rejects excess work early (HTTP 503 or 429) rather than accepting everything and timing out on all of it. Shed the least important traffic first (prefetch, analytics) and keep checkout.
+- **Queue limits**: bound every queue. An unbounded queue turns overload into unbounded latency and memory growth.
+
+### Fallback and graceful degradation
+
+When a call fails or the breaker is open, return something useful instead of an error:
+
+- Cached or stale data ("prices as of 2 minutes ago").
+- A default ("popular items" instead of personalised recommendations).
+- A reduced feature (hide the reviews widget).
+- Queue the work for later (accept the order, charge asynchronously).
+
+Fallbacks must be **simpler and more reliable** than the primary path; a fallback that calls another fragile service just moves the problem.
+
+### Saga
+
+Long business transactions spanning several services cannot use one database transaction. A **saga** splits them into local transactions, each with a **compensating action** (cancel reservation, refund payment) that runs if a later step fails. Orchestrated sagas have a coordinator; choreographed sagas react to events. See the Distributed Transactions topic for the full treatment.
+
+### Sidecar and service mesh
+
+A **sidecar** is a helper process deployed next to each service instance (same pod) that handles cross-cutting concerns: retries, timeouts, mTLS, metrics. A **service mesh** (Istio, Linkerd) is a fleet of sidecars plus a control plane. Resilience policy then lives in config instead of every codebase, in every language.
+
+### Strangler fig
+
+A migration pattern rather than a runtime one: put a routing layer in front of a legacy system and move features to new services one route at a time, until the old system can be retired. It lowers risk because each step is small and reversible.
+
+## Putting it together
+
+The patterns layer naturally around each outbound call:
+
+```mermaid
+%% Typical order of decorators around one outbound call
+flowchart LR
+  CALL([Business code]) --> RL["Rate limiter"]
+  RL --> BH["Bulkhead"]
+  BH --> CB{"Circuit breaker"}
+  CB -->|closed| RT["Retry · backoff + jitter"]
+  RT --> TO["Timeout"]
+  TO --> DEP[(Dependency)]
+  CB -->|open| FB["Fallback"]
+```
+
+Resilience4j's default aspect order is similar: Retry wraps CircuitBreaker, which wraps RateLimiter, TimeLimiter and Bulkhead. The key point is that retries should go through the breaker so retries also count toward opening it.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Contains failures so one bad dependency does not cascade',
+    'Faster failure frees threads, connections and memory',
+    'Graceful degradation keeps core features available',
+    'Self-healing: breakers and backoff give dependencies room to recover',
+  ]}
+  cons={[
+    'More configuration to tune; bad thresholds cause flapping or hide real outages',
+    'Retries without idempotency can duplicate side effects',
+    'Fallbacks can mask problems if not monitored',
+    'Extra complexity in testing: failure paths need chaos or fault-injection tests',
+  ]}
+/>
+
+## Best practices
+
+- **Set a timeout on every remote call**, derived from measured latency, and propagate deadlines.
+- **Retry only idempotent or idempotency-keyed operations**, with capped exponential backoff, full jitter and a retry budget.
+- **Retry at one layer**, not every layer.
+- **Count slow calls as failures** in circuit breakers; latency is the usual precursor to outages.
+- **Bound every pool and queue**; prefer rejecting early to queueing forever.
+- **Monitor breaker state, retry rates and fallback rates** and alert on them.
+- **Test failure** with fault injection (Envoy fault filter, Chaos Monkey, AWS Fault Injection Service).
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix Hystrix** made circuit breakers and bulkheads mainstream in 2012. It went into maintenance mode in 2018, and Netflix pointed users to **Resilience4j** and to adaptive concurrency limits.
+- **AWS Builders' Library** articles ("Timeouts, retries, and backoff with jitter", "Avoiding insurmountable queue backlogs") describe how Amazon uses capped backoff with jitter, retry tokens in the AWS SDKs, and load shedding.
+- **Envoy outlier detection** ejects backend hosts that return consecutive 5xx or have high error rates, a passive per-host circuit breaker. Envoy also has connection and pending-request limits that act as bulkheads.
+- **Stripe** uses idempotency keys on all mutating API calls so clients can retry payments safely.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Adaptive concurrency limits** replace fixed thresholds: Netflix's `concurrency-limits` library and Envoy's adaptive concurrency filter adjust the allowed in-flight requests from observed latency (TCP congestion-control ideas such as Vegas and gradient algorithms).
+- **Durable execution engines** such as **Temporal** and **Restate** persist each workflow step, so long-running processes (sagas, payments, onboarding) survive crashes and retry automatically without hand-written state machines.
+- **Mesh-level resilience policies**: Istio, Linkerd and the Kubernetes Gateway API let you declare timeouts and retries in config. Linkerd uses retry budgets by default, and Istio ambient mode moves this logic out of per-pod sidecars into shared node and waypoint proxies.
+- **AWS SDKs** ship standard and adaptive retry modes with client-side rate limiting built in, so hand-rolled retry loops are increasingly unnecessary.
+</Callout>
+
+## Comparison with related concepts
+
+| Pattern | Protects against | Acts on | Typical tool |
+| --- | --- | --- | --- |
+| Timeout | Hung calls | Single request | HTTP client, gRPC deadline |
+| Retry | Transient blips | Single request | Resilience4j Retry, SDK retry modes |
+| Circuit breaker | Persistently failing dependency | All calls to a dependency | Resilience4j, Envoy outlier detection |
+| Bulkhead | One dependency exhausting shared resources | Pools of threads or connections | Thread pools, semaphores, Envoy limits |
+| Rate limiter | Too much inbound traffic from a client | Callers | API gateway, token bucket |
+| Load shedding | Server overload | All inbound traffic | Adaptive concurrency, priority queues |
+| Fallback | Any failure the user would see | Response | Cache, defaults |
+
+## Analogy
+
+<Callout type="analogy">
+Think of an **electrical house**. **Timeouts** are you hanging up when nobody answers the phone. **Retries with jitter** are calling back a little later, not all neighbours at the same second. The **circuit breaker** is the fuse box: it trips to stop a short circuit from burning the house, and you test it before switching back on. **Bulkheads** are separate circuits for the kitchen and the bedroom, so a blown toaster does not kill the lights. The **fallback** is the candle you light meanwhile.
+</Callout>
+
+## Interview questions
+
+<QA q="Explain the three states of a circuit breaker.">
+- **Closed**: normal. Calls go through, and the breaker records successes, failures and slow calls in a sliding window (count or time based).
+- **Open**: the failure rate crossed the threshold. Calls fail immediately (or go to a fallback) without touching the dependency, for a configured wait duration.
+- **Half-open**: after the wait, a small number of trial calls are allowed. If they succeed the breaker closes; if any fail it opens again.
+
+The point is to fail fast, free the caller's resources and give the dependency time to recover instead of hammering it.
+</QA>
+
+<QA q="Why add jitter to exponential backoff?">
+Without jitter, all clients that failed at the same moment compute the same backoff and retry at the same moment, producing synchronised waves of traffic that can knock the recovering service over again. Jitter randomises the wait, spreading retries across the interval. AWS's analysis shows **full jitter** (`random(0, min(cap, base * 2^n))`) gives the lowest total work and fast completion. Always cap the backoff and the number of attempts.
+</QA>
+
+<QA q="How do retries relate to idempotency?">
+A retry repeats a request whose outcome is unknown: the first attempt may have succeeded and only the response was lost. If the operation is not idempotent (charge card, create order), a retry can duplicate the effect. So:
+
+- Retry freely only for naturally idempotent operations (GET, PUT with full state, DELETE).
+- For others, send an **idempotency key**; the server records the key with the result (unique constraint) and returns the stored result for duplicates.
+- Consumers of at-least-once queues use the same idea: dedupe by message ID.
+</QA>
+
+<QA q="Give a concrete example of the bulkhead pattern.">
+A product page service calls reviews, inventory and recommendations. If all share one 200-thread pool and recommendations start hanging for 10 s, all 200 threads soon wait on recommendations and the page goes down entirely.
+
+With bulkheads, each client gets its own bounded pool or semaphore (say 30, 50 and 20 slots). When recommendations hang, only its 20 slots fill; further calls are rejected instantly and a fallback (popular items) is shown. Reviews and inventory keep working. The same applies to database connection pools per tenant, or separate deployments (cells) for premium customers.
+</QA>
+
+<QA q="How do you prevent cascading failures in a microservice architecture?">
+1. **Timeouts** on every call, and **deadline propagation** so downstream work stops when the caller has given up.
+2. **Circuit breakers** to fail fast on sick dependencies.
+3. **Bulkheads** so one dependency cannot exhaust shared threads or connections.
+4. **Limited retries** with backoff, jitter, a retry budget and retries at one layer only.
+5. **Load shedding and bounded queues** so overloaded services reject early instead of slowing everyone.
+6. **Fallbacks** and graceful degradation for non-critical features.
+7. **Async decoupling** with queues where a synchronous response is not needed.
+8. Verify with **chaos and fault-injection testing**, and monitor breaker and retry metrics.
+</QA>
+
+<QA q="What is a retry storm and how do you stop it?">
+A retry storm happens when many clients (or many layers) retry against an already overloaded service, multiplying its load. With 3 layers each retrying 3 times, one request can become 27 calls at the bottom. Stop it by retrying at a single layer, using capped exponential backoff with jitter, enforcing a **retry budget** (retries capped at a small percentage of normal traffic, e.g. 10%), honouring `Retry-After`, and letting circuit breakers fail fast so retries stop entirely during a real outage.
+</QA>
+
+<QA q="Saga vs two-phase commit: when would you choose each?">
+**Two-phase commit (2PC)** gives atomicity across resources with a coordinator that asks all participants to prepare, then commit. It is strongly consistent but blocking: participants hold locks while waiting, and a coordinator failure can leave them stuck. It also needs every participant to support XA-style transactions.
+
+A **saga** runs a sequence of local transactions, each with a compensating action, and accepts eventual consistency. It scales and fits microservices with separate databases, but you must design compensations and handle intermediate states being visible.
+
+Choose 2PC for a small number of tightly coupled resources needing strict atomicity (often inside one database cluster). Choose sagas for cross-service business workflows such as order, payment and shipping.
+</QA>
+
+<Callout type="key">
+Resilience = **fail fast, contain, degrade, recover**. In interviews, mention timeouts on every call, retries with backoff plus jitter only for idempotent operations, circuit breakers with their three states, bulkheads for isolation, load shedding under overload, and how you avoid retry storms.
+</Callout>

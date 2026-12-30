@@ -1,0 +1,419 @@
+export const meta = {
+  title: 'HLD: Design YouTube / Netflix',
+  summary: 'A full system design walkthrough for a video platform: resumable uploads, a parallel transcoding pipeline, HLS and DASH packaging, CDN distribution with ISP-embedded caches, adaptive bitrate playback, view counting and recommendations.',
+  level: 'Advanced',
+  tags: ['HLD', 'video streaming', 'YouTube', 'Netflix', 'transcoding', 'HLS', 'DASH', 'adaptive bitrate', 'CDN', 'Open Connect', 'S3', 'Kafka'],
+  order: 4,
+};
+
+<Callout type="tldr">
+A video platform has two very different halves. The **upload side** accepts huge files with **resumable multipart uploads** to object storage, then runs a **transcoding DAG** that splits the video into chunks, encodes them **in parallel** into a ladder of resolutions, bitrates and codecs, and packages them as **HLS and DASH** segments. The **playback side** is almost entirely a **CDN problem**: segments are served from caches close to viewers (Netflix even places **Open Connect** appliances inside ISPs), and the player uses **adaptive bitrate** logic to switch quality segment by segment. Metadata, view counts and recommendations sit beside these paths.
+</Callout>
+
+## Definition
+
+A **video streaming platform** lets creators or studios upload video and lets viewers watch it on any device with fast start-up and no buffering. YouTube is user-generated, upload-heavy and long-tail; Netflix is a curated catalogue with fewer titles but enormous, predictable viewing. The same building blocks serve both.
+
+## Step 1: Requirements
+
+### Functional
+
+- **Upload** videos of up to several hours and many gigabytes, resumable on bad connections.
+- **Process** uploads into streamable formats for phones, browsers and TVs, with thumbnails and captions.
+- **Watch** videos with seeking, quality selection and fast start.
+- **Video page**: title, description, channel, view count, likes.
+- **Recommendations** and a home page of suggested videos.
+- Out of scope: comments, live streaming, monetisation, search ranking details.
+
+### Non-functional
+
+- **Fast start**: playback begins within about 2 seconds.
+- **Smooth playback**: rebuffering on a tiny fraction of play time, quality adapted to the network.
+- **Massive egress**: tens to hundreds of terabits per second at peak.
+- **Durability** of originals and processed outputs; no lost uploads.
+- **Availability** of playback over freshness of metadata; a view count that lags a few minutes is fine.
+- **Cost efficiency**: storage, encoding compute and bandwidth dominate the bill.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 500 hours of video uploaded per minute (the figure YouTube has publicly used), 1B hours watched per day, about 3 Mbps average streaming bitrate, about 20 GB stored per hour of video across the original and all renditions.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Upload volume | 500 h x 1,440 min | about 720K hours of new video per day |
+| New storage | 720K h x 20 GB | about 14 PB per day (before replication) |
+| Average concurrent viewers | 1B h / 24 h | about 42M streams at once |
+| Average egress | 42M x 3 Mbps | about 125 Tbps (peak 2 to 3x) |
+| Transcoding compute | 720K h x about 50 CPU-hours per video hour | about 36M CPU-hours per day, roughly 1.5M cores busy all day |
+| Video page views | 5B views per day / 86,400 s | about 58K metadata reads per second |
+
+<KeyNumbers items={[
+  { value: '~720K h/day', label: 'new video uploaded' },
+  { value: '~14 PB/day', label: 'new storage across renditions' },
+  { value: '~125 Tbps', label: 'average egress, served by CDN' },
+  { value: '~1.5M cores', label: 'transcoding around the clock' },
+  { value: 'under 2 s', label: 'target time to first frame' },
+]} />
+
+Two conclusions: egress at this scale **must** come from caches near viewers, and transcoding is a large, embarrassingly parallel batch workload.
+
+## Step 3: API design
+
+```http
+POST /v1/uploads
+Authorization: Bearer <token>
+{ "fileName": "trip.mov", "sizeBytes": 7340032000, "contentType": "video/quicktime", "sha256": "9f2c..." }
+
+201 Created
+{ "uploadId": "up_51a", "partSizeBytes": 16777216,
+  "parts": [ { "partNumber": 1, "url": "https://raw-uploads.s3.amazonaws.com/up_51a?partNumber=1&X-Amz-Signature=..." } ] }
+
+PUT <pre-signed part URL>          (repeat per part, in parallel; retry failed parts only)
+200 OK  ETag: "a54f..."
+
+GET /v1/uploads/up_51a             -> which parts are already received (used to resume)
+
+POST /v1/uploads/up_51a/complete
+{ "parts": [ { "partNumber": 1, "etag": "a54f..." } ], "title": "Trip to Goa", "visibility": "public" }
+202 Accepted
+{ "videoId": "v123", "status": "PROCESSING" }
+
+GET /v1/videos/v123                -> metadata, status, thumbnails, view count
+
+GET /v1/playback/v123?device=tv&codecs=av1,hevc,h264
+200 OK
+{ "manifestUrl": "https://oca-17.isp-mumbai.example.net/v123/master.m3u8?token=...",
+  "fallbackHosts": ["oca-04.ixp-mumbai.example.net", "cdn.example.com"],
+  "drmLicenseUrl": "https://license.example.com/widevine" }
+
+POST /v1/events                    -> playback heartbeats: position, bitrate, rebuffer events
+```
+
+- Uploads go **directly to object storage** using pre-signed part URLs; the upload service only tracks the session.
+- `complete` returns **202 Accepted** because processing takes minutes.
+- The playback API returns **where** to stream from (a short, ranked list of cache hosts), not the video itself.
+
+## Step 4: Data model
+
+| Store | Key / schema | Notes |
+| --- | --- | --- |
+| Videos (MySQL sharded with Vitess, or Spanner) | `video_id` PK; `channel_id`, `title`, `description`, `status`, `duration_s`, `created_at` | Small rows, read-heavy, cached in Memcached or Redis |
+| Renditions | `(video_id, codec, height)`; `bitrate`, `manifest_path`, `segment_count` | Tells the playback API what exists for a device |
+| Upload sessions | `upload_id`; `user_id`, `size`, `parts_received`, `expires_at` | Lets clients resume; abandoned sessions are cleaned up |
+| Object storage (S3, GCS) | `raw/<videoId>/original` and `vod/<videoId>/<codec>/<height>/seg_00042.m4s` | Originals kept for re-encoding with future codecs |
+| View counts | counters per `video_id` in Bigtable, Cassandra or Redis, fed by a stream job | Approximate, eventually consistent |
+| Watch history | partition `user_id`, clustering `watched_at DESC` (Cassandra) | Resume position and input to recommendations |
+| Events | Kafka topics `playback.events`, `video.uploaded`, `video.ready` | Decouple pipelines |
+
+## Step 5: High-level architecture
+
+```mermaid
+%% Upload and processing on top, playback through the CDN below, analytics on the side
+flowchart LR
+  CR([Creator]) --> UP["Upload service"]
+  CR -.->|"multipart PUT"| RAW[("S3 · raw uploads")]
+  UP -- "video.uploaded" --> K[["Kafka"]]
+  K --> ORCH["Transcoding orchestrator · DAG"]
+  ORCH --> WK["Encoder workers · autoscaled"]
+  WK --> RAW
+  WK --> VOD[("S3 · packaged segments")]
+  ORCH --> META[("Metadata DB · Vitess")]
+  ORCH -- "video.ready" --> K
+  K --> IDX["Search indexer"]
+  VOD --> ORIGIN["Origin / mid-tier cache"]
+  ORIGIN --> EDGE["CDN edge · ISP caches"]
+  V([Viewer]) --> PB["Playback API · steering"]
+  PB --> META
+  V --> EDGE
+  V -- "heartbeats" --> EV["Events API"]
+  EV --> K
+  K --> FL["Flink · views, QoE"]
+  FL --> CNT[("View counters")]
+  K --> REC["Recommendation service"]
+```
+
+- **Control plane** (upload, metadata, playback API, recommendations) runs in a cloud region.
+- **Data plane** (segments) is served from **CDN or ISP-embedded caches**; the origin should see only a tiny share of requests.
+- Kafka connects the stages, so a slow indexer or analytics job never blocks publishing.
+
+## Step 6: Upload, transcode and publish
+
+<Walkthrough
+  title="Upload, transcode and publish a video"
+  height={380}
+  nodes={[
+    { id: 'creator', label: 'Creator app', sub: '7 GB .mov', x: 9, y: 50, kind: 'client' },
+    { id: 'upload', label: 'Upload service', sub: 'sessions', x: 30, y: 20, kind: 'service' },
+    { id: 's3', label: 'Object storage', sub: 'raw + segments', x: 30, y: 80, kind: 'db' },
+    { id: 'kafka', label: 'Kafka', sub: 'video.uploaded', x: 52, y: 50, kind: 'queue' },
+    { id: 'orch', label: 'Orchestrator', sub: 'transcode DAG', x: 70, y: 20, kind: 'service' },
+    { id: 'workers', label: 'Encoder workers', sub: 'thousands of pods', x: 70, y: 80, kind: 'worker' },
+    { id: 'meta', label: 'Metadata DB', sub: 'Vitess / MySQL', x: 91, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'creator', to: 'upload', label: 'POST /v1/uploads (7 GB)', detail: 'The app starts an upload session with the file size and checksum. Nothing heavy goes through this service.' },
+    { from: 'upload', to: 'creator', label: 'uploadId + pre-signed part URLs', detail: 'The file is split into 16 MB parts, each with its own signed URL that expires after a few hours.' },
+    { from: 'creator', to: 's3', label: 'PUT part 1..438 (parallel)', detail: 'Parts upload in parallel straight to object storage. If the network drops, the app asks which parts arrived and resends only the missing ones.' },
+    { from: 'creator', to: 'upload', label: 'POST /v1/uploads/up_51a/complete', detail: 'Object storage stitches the parts into one object. The service creates the video row with status PROCESSING and returns 202.' },
+    { from: 'upload', to: 'kafka', label: 'produce video.uploaded v123', detail: 'One event kicks off processing. Other consumers can react too, for example a copyright scanner.' },
+    { from: 'kafka', to: 'orch', label: 'consume video.uploaded', detail: 'The orchestrator probes the file (codec, resolution, frame rate, duration) and builds a DAG of tasks for this video.' },
+    { from: 'orch', to: 'workers', label: 'encode 150 chunks x 8 renditions', detail: 'The source is split at keyframes into about 4-second chunks. Each chunk and rendition pair is an independent task, so a 10-minute video is encoded in about the time of one chunk.' },
+    { from: 'workers', to: 's3', label: 'PUT vod/v123/h264/1080/seg_00042.m4s', detail: 'Workers write encoded, packaged CMAF segments. The orchestrator tracks completion and retries any failed task on another worker.' },
+    { from: 'orch', to: 's3', label: 'PUT master.m3u8 + manifest.mpd', detail: 'Once every rendition is done and verified, the HLS and DASH manifests are written. They list every rendition and segment.' },
+    { from: 'orch', to: 'meta', label: 'UPDATE videos SET status=READY', tone: 'ok', detail: 'The video becomes watchable. A video.ready event notifies subscribers, the search indexer and the CDN pre-warming job.' },
+  ]}
+/>
+
+## Step 7: Deep dive: the transcoding pipeline
+
+Raw uploads come in every format imaginable. Transcoding turns each one into a standard set of outputs, and it is the most compute-hungry part of the system.
+
+```mermaid
+%% Transcoding DAG: split once, encode in parallel, join, package
+flowchart LR
+  SRC["Source file in S3"] --> PROBE["Probe and validate"]
+  PROBE --> SPLIT["Split at keyframes · 4 s chunks"]
+  PROBE --> AUD["Audio encode · AAC, Opus"]
+  PROBE --> THUMB["Thumbnails"]
+  PROBE --> ASR["Speech to text · captions"]
+  SPLIT --> E1["Encode chunk x 1080p H.264"]
+  SPLIT --> E2["Encode chunk x 720p H.264"]
+  SPLIT --> E3["Encode chunk x 1080p AV1"]
+  SPLIT --> EN["... every chunk x rendition"]
+  E1 --> QC["Join and quality check · VMAF"]
+  E2 --> QC
+  E3 --> QC
+  EN --> QC
+  AUD --> PKG["Package CMAF · HLS and DASH manifests"]
+  QC --> PKG
+  PKG --> DRM["Encrypt · Widevine, FairPlay, PlayReady"]
+  DRM --> PUB["Publish · status READY"]
+  THUMB --> PUB
+  ASR --> PUB
+```
+
+- **Chunking** at keyframe (GOP) boundaries makes each chunk independently decodable, so chunks can be encoded on different machines and joined without glitches.
+- **Encoding ladder**: each video is produced at several resolution and bitrate steps so the player can switch. A typical ladder:
+
+| Rendition | Resolution | H.264 bitrate | AV1 bitrate (about) |
+| --- | --- | --- | --- |
+| 240p | 426 x 240 | 0.3 Mbps | 0.2 Mbps |
+| 360p | 640 x 360 | 0.7 Mbps | 0.45 Mbps |
+| 480p | 854 x 480 | 1.2 Mbps | 0.8 Mbps |
+| 720p | 1280 x 720 | 3 Mbps | 1.8 Mbps |
+| 1080p | 1920 x 1080 | 5 to 6 Mbps | 3 Mbps |
+| 4K | 3840 x 2160 | 15 to 20 Mbps | 8 to 10 Mbps |
+
+- **Multiple codecs**: H.264 plays everywhere; VP9, HEVC and AV1 save 30 to 50% bandwidth but cost far more compute to encode and only work on newer devices. Encode expensive codecs first for **popular** videos, where the bandwidth saving pays for the compute.
+- **Per-title and per-shot encoding**: instead of a fixed ladder, analyse the content. A cartoon needs far fewer bits than a grainy action film for the same visual quality. Netflix described per-title encoding in 2015 and shot-based optimisation later.
+- **Packaging**: **CMAF** (fragmented MP4) segments can be shared by **HLS** (Apple) and **DASH** (everyone else), so you store segments once and write two manifests.
+- **DRM**: studio content is encrypted, with keys issued by license servers for Widevine (Android, Chrome), FairPlay (Apple) and PlayReady (Windows, many TVs).
+- **Orchestration**: a workflow engine (Temporal, Netflix Conductor or a custom DAG scheduler) tracks tasks, retries failures, and uses **priority queues** so a popular creator's upload or a new release does not wait behind a backlog. Spot or preemptible instances cut cost because tasks are short and retryable.
+
+## Step 8: Playback and adaptive bitrate
+
+The player never downloads "the video". It downloads a **manifest**, then a sequence of small **segments** (2 to 6 seconds each), choosing the quality of each one based on current conditions.
+
+```text
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"
+360p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"
+720p/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"
+1080p/index.m3u8
+```
+
+<Walkthrough
+  title="Playback start: manifest fetch and ABR switching"
+  height={360}
+  nodes={[
+    { id: 'player', label: 'Player', sub: 'smart TV app', x: 9, y: 50, kind: 'client' },
+    { id: 'api', label: 'Playback API', sub: 'steering + DRM', x: 36, y: 15, kind: 'service' },
+    { id: 'oca', label: 'ISP cache', sub: 'Open Connect / edge', x: 40, y: 82, kind: 'edge' },
+    { id: 'origin', label: 'Origin', sub: 'S3 + mid-tier', x: 76, y: 82, kind: 'db' },
+    { id: 'events', label: 'Events API', sub: 'to Kafka', x: 76, y: 15, kind: 'queue' },
+  ]}
+  steps={[
+    { from: 'player', to: 'api', label: 'GET /v1/playback/v123', detail: 'The player sends its device type and supported codecs. The API checks entitlement and picks renditions this device can decode.' },
+    { from: 'api', to: 'player', label: 'manifest URL + 3 cache hosts', tone: 'ok', detail: 'Steering returns a ranked list of nearby healthy caches that hold this title, plus a signed token and the DRM license URL.' },
+    { from: 'player', to: 'oca', label: 'GET /v123/master.m3u8', detail: 'The player fetches the master manifest from the first cache, which sits inside the viewer’s ISP network a few milliseconds away.' },
+    { from: 'oca', to: 'player', label: 'master playlist: 8 renditions', detail: 'The manifest lists every rendition with its bitrate, resolution and codec, and the URL of each rendition playlist.' },
+    { from: 'player', to: 'player', label: 'start at 720p (est. 5 Mbps)', detail: 'With no history, the player starts at a moderate quality so the first frame shows fast, then adjusts.' },
+    { from: 'player', to: 'oca', label: 'GET /v123/720p/seg_00001.m4s', tone: 'ok', detail: 'The first segments download quickly and playback starts. The player measures download speed for each segment.' },
+    { from: 'player', to: 'player', label: 'buffer 30 s, 18 Mbps: step up', detail: 'The buffer is healthy and measured throughput is well above the 1080p bitrate, so the ABR logic switches up at the next segment boundary.' },
+    { from: 'player', to: 'oca', label: 'GET /v123/1080p/seg_00008.m4s', detail: 'Segments of every rendition start on aligned keyframes, so switching quality is seamless.' },
+    { from: 'oca', to: 'origin', label: 'MISS: fill 1080p/seg_00008', tone: 'warn', detail: 'For a long-tail video the cache may not have this segment yet. It fetches it from the origin once and serves every later viewer locally.' },
+    { from: 'player', to: 'events', label: 'POST /v1/events heartbeat', detail: 'Every few seconds the player reports position, bitrate and any rebuffering. These feed view counts, resume points and quality monitoring.' },
+  ]}
+/>
+
+### ABR algorithms
+
+- **Throughput-based**: estimate bandwidth from recent segment downloads (with smoothing) and pick the highest rendition below it with a safety margin.
+- **Buffer-based** (for example BBA from Netflix research, or BOLA): choose quality from how full the buffer is. A full buffer means you can afford a higher bitrate; a draining buffer means step down. This avoids over-reacting to noisy bandwidth estimates.
+- **Hybrid** in practice: use throughput at start-up (no buffer yet), then mainly buffer level, with rules against switching too often because quality oscillation annoys viewers.
+- **Start-up tricks**: begin at a lower rendition, use short first segments, prefetch the first segments of likely next videos, and pick the cache with the best recent performance.
+
+```mermaid
+%% Buffer-driven ABR: quality follows buffer health
+stateDiagram-v2
+  [*] --> Startup
+  Startup --> Steady: buffer above 10 s
+  Steady --> StepUp: buffer above 25 s and throughput above next rung
+  StepUp --> Steady: switch at next segment
+  Steady --> StepDown: buffer below 8 s
+  StepDown --> Steady: buffer recovers
+  StepDown --> Rebuffer: buffer empty
+  Rebuffer --> Startup: refill
+```
+
+## Step 9: Deep dive: CDN and Open Connect
+
+At about 125 Tbps average, serving from a few data centres is impossible and transit costs would be enormous. Video is pushed as close to viewers as possible.
+
+```mermaid
+%% Netflix-style delivery: control plane in the cloud, bytes from caches inside ISPs
+flowchart TB
+  subgraph AWS ["Cloud region · control plane"]
+    PAPI["Playback API · steering"]
+    FILL["Fill planner · popularity forecast"]
+  end
+  subgraph ISP ["Viewer ISP network"]
+    OCA1["Embedded cache appliance"]
+    OCA2["Embedded cache appliance"]
+  end
+  IXP["Cache cluster at internet exchange"] --> OCA1
+  IXP --> OCA2
+  ORG[("Origin · S3")] --> IXP
+  FILL -.->|"nightly fill list"| IXP
+  FILL -.-> OCA1
+  V([Viewer TV]) --> PAPI
+  PAPI -- "ranked cache URLs" --> V
+  V --> OCA1
+```
+
+- **Netflix Open Connect**: Netflix gives ISPs dedicated cache servers (Open Connect Appliances) to install inside their networks, free of charge, and also runs larger caches at internet exchange points. The control plane (steering, accounts, recommendations) runs on AWS, while video bytes come from these appliances.
+- **Proactive fill**: Netflix's catalogue is relatively small and viewing is predictable, so it forecasts what will be popular in each region and **pre-loads content during off-peak hours**. During the evening peak almost all bytes are served from within the ISP.
+- **YouTube** has a huge long tail, so it relies more on **pull-through caching**: Google's edge network plus Google Global Cache nodes inside ISPs, filling on demand and keeping popular segments hot.
+- **Tiered caching**: edge, then regional mid-tier, then origin. Each miss is collapsed so that thousands of viewers asking for a new segment cause one origin fetch.
+- **Steering**: the playback API picks caches based on the viewer's network, cache health and load, and which caches hold the title. Clients fail over to the next host on errors.
+- **Segments are immutable** and named by content, so they cache forever; only manifests for live streams change.
+- **Multi-CDN**: many services use several commercial CDNs (Akamai, Cloudflare, Fastly, CloudFront) and switch per region based on real-time quality data.
+
+## Step 10: View counting and recommendations
+
+### View counting
+
+- The player sends heartbeats; a **view** is counted only when a rule is met (for example watched at least about 30 seconds), not on page load.
+- Events go to Kafka; a **Flink** job filters bots and replays (per user and IP rate limits, known fraud patterns), deduplicates, and aggregates counts per video per minute.
+- Aggregates are added to a counter store (Bigtable, Cassandra counters or Redis) in batches, so a viral video does not create one write per view.
+- The displayed count is **eventually consistent** and may be held back briefly for validation on very fresh, fast-growing videos. YouTube famously used to freeze counts near 300 for this reason.
+- The raw event stream also feeds creator analytics, watch-time metrics and the recommendation models.
+
+### Recommendations at a high level
+
+- **Two stages**: **candidate generation** narrows millions of videos to a few hundred (embedding similarity, co-watch, subscriptions), then a **ranking model** scores them using watch history, context and predicted watch time. YouTube's 2016 paper on deep neural networks for recommendations describes exactly this split.
+- **Features** come from a feature store fed by the same playback events; models are retrained frequently.
+- **Netflix** also personalises **artwork**, picking which thumbnail to show each member for the same title.
+- Results are precomputed for the home page and refreshed by events, with a cheaper popular-in-your-region fallback.
+
+## Scaling and bottlenecks
+
+| Bottleneck | Why it hurts | Fix |
+| --- | --- | --- |
+| Egress bandwidth | Hundreds of Tbps | ISP-embedded caches, tiered CDN, efficient codecs (AV1) |
+| Transcoding compute | Millions of CPU-hours per day | Chunk-parallel encoding, spot instances, hardware encoders (GPUs, custom chips), expensive codecs only for popular titles |
+| Storage growth | About 14 PB per day | Tiered storage: cold originals in archive classes, drop rarely used renditions of unpopular videos and re-encode on demand |
+| Viral video | Sudden demand for one title | Request collapsing at caches, pre-warming on `video.ready` for big channels |
+| Metadata reads | Every page and playback start | Cache video rows in Memcached, shard with Vitess, read replicas |
+| View counter hot keys | Millions of increments on one video | Pre-aggregate in the stream job, batch writes, sharded counters |
+| Upload spikes | Events and new releases | Queue-based processing with priorities, autoscaling workers |
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Upload connection drops | Large uploads restart from zero | Resumable multipart upload; resend missing parts only |
+| Encoder task fails | Video stuck in processing | Idempotent tasks, retries on other workers, dead-letter queue and alerting |
+| Bad encode (corruption) | Viewers see glitches | Automated quality checks (VMAF, decode test) before publish |
+| Cache appliance down | Viewers in that ISP lose their local cache | Steering returns several hosts; client fails over to the next one |
+| Origin overload on misses | Slow start for long-tail videos | Mid-tier caches, request collapsing, origin shield |
+| Playback API region down | No new playback can start | Multi-region control plane; cached manifest URLs keep current streams running |
+| Event pipeline lag | View counts and resume points stale | Kafka buffering; counts are allowed to lag; playback unaffected |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Upload | Resumable multipart to object storage | Single PUT through API servers fails on big files and wastes bandwidth |
+| Encoding | Chunk-parallel, per-title ladder | Whole-file encoding is simpler but far slower; fixed ladders waste bits |
+| Codecs | H.264 for all, AV1 or VP9 for popular titles | AV1 for everything costs too much compute on long-tail uploads |
+| Packaging | CMAF segments with HLS and DASH manifests | Separate HLS and DASH segment sets double storage |
+| Delivery | CDN plus ISP-embedded caches | Serving from a few data centres is impossibly expensive |
+| Caching policy | Proactive fill (Netflix) or pull-through (YouTube) | Depends on catalogue size and predictability |
+| Metadata | Sharded SQL (Vitess) plus cache | NoSQL works too, but relational fits channels, playlists and admin queries |
+| View counts | Async, aggregated, eventually consistent | Synchronous increments create hot keys and slow playback |
+
+## How real companies do it
+
+<Callout type="example">
+- **Netflix** runs its control plane on **AWS** and delivers video through **Open Connect**, its own CDN of appliances placed inside ISPs and at exchange points, filled proactively during off-peak hours. It has written about per-title and shot-based encoding, its Cosmos media processing platform, and streaming AV1 to many devices.
+- **YouTube** created **Vitess** to shard MySQL for its metadata, and serves video from Google's edge network and Google Global Cache nodes in ISPs. Google announced its own video transcoding chip, the **Argos VCU**, in 2021 to handle encoding at YouTube's scale.
+- **YouTube's recommendation system** was described in a 2016 paper with separate candidate generation and ranking neural networks.
+- **Twitch** and other live platforms run the same ABR and CDN ideas with much shorter segments and stricter latency targets.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **AV1 adoption**: hardware AV1 decoding is now common in phones, TVs and laptops, so large services stream AV1 widely; the Alliance for Open Media has announced its successor, AV2.
+- **Low-latency streaming**: Low-Latency HLS and chunked CMAF bring live latency down to a few seconds, and Netflix has been expanding live events on the same Open Connect network.
+- **AI in the pipeline**: automatic captions and dubbing, scene detection for chapters and thumbnails, and machine-learned encoding decisions per shot.
+- **Hardware encoding** on custom chips and GPUs to cut the cost and energy of transcoding.
+- **Content provenance**: C2PA metadata and labels for AI-generated or altered video are increasingly attached during upload processing.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **publishing house with corner shops**. An author hands in a manuscript in any format (upload). The publisher splits it into chapters and has many translators work in parallel to produce editions in large print, pocket size and audiobook (transcoding into renditions). Copies are stocked in shops in every neighbourhood before demand peaks (Open Connect fill). A reader picks up one chapter at a time and switches to the pocket edition when their bag is full (adaptive bitrate).
+</Callout>
+
+## Interview questions
+
+<QA q="How do you upload a 10 GB video reliably from a phone on a bad network?">
+Use a **resumable multipart upload**. The client creates an upload session, gets a part size and pre-signed URLs, and uploads parts (for example 16 MB) **directly to object storage** in parallel. Each successful part returns an ETag. If the connection drops, the client asks the upload service which parts are already stored and resends only the missing ones. A final `complete` call stitches the parts and triggers processing. API servers never carry the bytes, and a checksum verifies the assembled file.
+</QA>
+
+<QA q="How do you make transcoding fast for a long video?">
+Split the source at keyframe boundaries into short chunks (a few seconds each) and encode every chunk and rendition pair as an **independent task** on a large worker pool, then join and verify. A two-hour film becomes thousands of small tasks, so wall-clock time is close to the time to encode one chunk plus overhead. A DAG orchestrator handles dependencies (probe, split, encode, join, package, DRM, publish), retries failed tasks and prioritises important uploads. Publish lower renditions first so the video becomes watchable sooner, and add expensive codecs like AV1 later for popular videos.
+</QA>
+
+<QA q="What is adaptive bitrate streaming and how does the player decide which quality to fetch?">
+The video is encoded at several bitrates and cut into aligned segments of 2 to 6 seconds. A manifest (HLS `.m3u8` or DASH `.mpd`) lists the renditions. For every segment, the player chooses a rendition: **throughput-based** logic picks the highest bitrate below the measured bandwidth with a margin, **buffer-based** logic steps up when the buffer is full and down when it drains. Real players combine both, start at a modest quality for fast start-up, and avoid frequent switches. Because segments align on keyframes, switching is seamless.
+</QA>
+
+<QA q="Why does Netflix put servers inside ISPs, and how does it decide what to store there?">
+Video is the majority of evening internet traffic. Serving it from inside the ISP removes transit and peering costs for both sides, avoids congested links and cuts latency, so start-up is faster and quality higher. Netflix's catalogue is bounded and viewing is predictable, so it **forecasts popularity per region** and fills appliances during off-peak hours, meaning peak traffic rarely leaves the ISP. The steering service in the cloud tells each player which nearby appliances hold the title. A long-tail platform like YouTube relies more on pull-through caching instead.
+</QA>
+
+<QA q="How would you count views for a video that gets 10 million views in an hour?">
+Never increment a database row per view. Players send heartbeats to an events API that writes to **Kafka**. A **stream job** (Flink) applies the view rule (for example 30 seconds watched), filters bots and repeated views per user, and aggregates counts per video per time window. It writes **batched increments** to a counter store, possibly sharded counters for the hottest videos. The displayed number is eventually consistent and may be validated before being shown for suspiciously fast growth. Raw events are kept for audits and creator analytics.
+</QA>
+
+<QA q="How do you choose which codecs and renditions to produce for each video?">
+Everything gets **H.264** at a standard ladder because every device can play it. Newer codecs (VP9, HEVC, AV1) save 30 to 50% bandwidth but cost several times more to encode, so produce them for videos that are, or are predicted to be, **popular**, where bandwidth savings outweigh the compute. Use **per-title or per-shot analysis** to shape the ladder to the content, and quality metrics like VMAF to stop adding bitrate where viewers cannot see a difference. Keep the original so you can re-encode when better codecs arrive.
+</QA>
+
+<QA q="A cache appliance serving thousands of viewers fails mid-stream. What happens?">
+The player's next segment request fails or times out. The playback API originally returned a **ranked list of hosts**, so the player retries the same segment from the next cache (another appliance in the ISP, an exchange-point cluster, or a commercial CDN). Its buffer (often tens of seconds) covers the switch, so most viewers see no interruption. Health checks remove the failed appliance from steering, and new sessions are routed elsewhere.
+</QA>
+
+<QA q="How do you keep start-up time under 2 seconds?">
+Return the manifest location and DRM license URL in one playback API call; steer to the **closest healthy cache** that holds the title; start with a modest rendition and short initial segments; keep manifests and first segments hot in the cache; reuse warm connections (HTTP/2 or QUIC) to the cache; prefetch the first seconds of the next likely video (autoplay, hover on TV rows); and cache the DRM license where policy allows. Measure time to first frame per device and network as a key QoE metric.
+</QA>
+
+<Callout type="key">
+Video platform = **parallel transcoding pipeline plus a CDN problem**. In interviews, size egress (about 125 Tbps) and storage (about 14 PB a day), use resumable multipart uploads to object storage, split and encode chunks in parallel into a bitrate ladder across codecs, package CMAF for HLS and DASH, serve segments from caches inside ISPs with a steering service, let the player run adaptive bitrate, and keep view counts and recommendations asynchronous via Kafka.
+</Callout>

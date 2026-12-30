@@ -1,0 +1,375 @@
+export const meta = {
+  title: 'Anycast & BGP',
+  summary: 'How the internet routes between networks with BGP, and how announcing one IP address from many locations sends every user to a nearby server.',
+  level: 'Advanced',
+  tags: ['BGP', 'anycast', 'autonomous system', 'AS path', 'RPKI', 'route hijack', 'CDN', 'DNS', 'DDoS', 'ECMP'],
+  order: 10,
+};
+
+<Callout type="tldr">
+The internet is a network of tens of thousands of independently run networks called **autonomous systems (ASes)**, glued together by **BGP**, the protocol they use to tell each other which IP prefixes they can reach. **Anycast** uses BGP to announce the **same IP prefix from many locations**; routers then send each user to the "nearest" one in routing terms. This gives CDNs, public DNS resolvers and DDoS scrubbing networks a single global IP with automatic **locality, failover and attack absorption**, at the cost of less control over exactly where traffic lands.
+</Callout>
+
+## Definition
+
+- **BGP (Border Gateway Protocol, version 4)** is the inter-domain routing protocol of the internet. Neighbouring routers open a TCP session on port 179 and exchange **routes**: an IP prefix plus attributes describing the path to reach it.
+- An **autonomous system (AS)** is a network under one administrative control with a single routing policy, identified by an **ASN** (for example, a cloud provider, an ISP, a university).
+- **Anycast** is an addressing and routing method where **one IP address is assigned to many servers in different places**, and the network delivers each packet to one of them, normally the topologically closest.
+
+| Addressing | One IP maps to | Delivered to | Typical use |
+| --- | --- | --- | --- |
+| Unicast | One host | That host | Almost everything |
+| Anycast | Many hosts | The nearest one in routing terms | DNS, CDNs, DDoS protection, global load balancers |
+| Multicast | A group of subscribers | All members of the group | Market data feeds, IPTV inside one network |
+| Broadcast | All hosts on a subnet | Everyone on the link | ARP, DHCP discovery |
+
+## Why it matters
+
+- **Latency**: users reach a nearby point of presence (PoP) without DNS tricks.
+- **Availability**: if a PoP fails, it stops announcing the prefix and traffic shifts to the next nearest one automatically.
+- **DDoS resilience**: attack traffic is spread across every PoP that announces the prefix instead of concentrating on one data centre. See [DDoS and WAF](#/security/ddos-waf).
+- **Simplicity for clients**: one static IP (for example a public DNS resolver) works worldwide, and you can hard-code it.
+- **Outage risk**: most large, global internet outages involve BGP: a bad announcement, a withdrawal or a route leak. Understanding BGP is understanding how the internet fails.
+
+<KeyNumbers items={[
+  { value: 'TCP 179', label: 'port used by BGP sessions between routers' },
+  { value: '/24 and /48', label: 'smallest IPv4 and IPv6 prefixes generally accepted on the global internet' },
+  { value: '~1M', label: 'IPv4 prefixes in the global routing table, roughly' },
+  { value: '180 s / 60 s', label: 'common default BGP hold time and keepalive interval' },
+  { value: 'sub-second', label: 'failure detection with BFD instead of BGP timers' },
+]} />
+
+## How BGP works
+
+### Sessions and the finite state machine
+
+Two BGP speakers (peers) configure each other explicitly, connect over TCP, exchange `OPEN` messages with their ASN, hold time and capabilities, and then send `KEEPALIVE` messages. Routes travel in `UPDATE` messages, which can **announce** new prefixes or **withdraw** old ones. If keepalives stop for longer than the hold time, the session drops and all routes learned over it are withdrawn.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Connect: start
+  Connect --> OpenSent: TCP established, OPEN sent
+  Connect --> Active: TCP failed, retry
+  Active --> OpenSent: TCP established
+  OpenSent --> OpenConfirm: valid OPEN received
+  OpenConfirm --> Established: KEEPALIVE received
+  Established --> Idle: hold timer expired or NOTIFICATION
+  OpenSent --> Idle: error
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R1 as Router AS64500
+  participant R2 as Router AS64501
+  R1->>R2: TCP SYN to port 179
+  R2-->>R1: SYN-ACK
+  R1->>R2: OPEN AS64500 hold 180
+  R2->>R1: OPEN AS64501 hold 180
+  R1->>R2: KEEPALIVE
+  R2->>R1: KEEPALIVE
+  Note over R1,R2: Session Established
+  R1->>R2: UPDATE announce 203.0.113.0/24 path 64500
+  R2->>R2: run best-path selection, install route
+  R1->>R2: UPDATE withdraw 203.0.113.0/24
+  R2->>R2: remove route, pick next best
+```
+
+### eBGP and iBGP
+
+- **eBGP** runs between different ASes (your border router and your ISP or a peer at an internet exchange).
+- **iBGP** runs between routers inside the same AS to share externally learned routes. iBGP routers do not re-advertise iBGP-learned routes to other iBGP peers, so large networks use **route reflectors** instead of a full mesh.
+
+### Path attributes and best-path selection
+
+Each route carries attributes. When a router learns several routes to the same prefix, it picks one using an ordered list of tie-breakers. The exact order varies a little by vendor, but the main steps are:
+
+| Order | Attribute | Prefer | Who controls it |
+| --- | --- | --- | --- |
+| 1 | Weight (Cisco-specific, local to the router) | Highest | Local router |
+| 2 | LOCAL_PREF | Highest | Your own AS: "which exit do we prefer" |
+| 3 | Locally originated | Own routes first | Local |
+| 4 | AS_PATH length | Shortest | Influenced by others via prepending |
+| 5 | ORIGIN | IGP over EGP over incomplete | Originator |
+| 6 | MED (multi-exit discriminator) | Lowest | Neighbour AS hint: "enter here" |
+| 7 | eBGP over iBGP | eBGP | Topology |
+| 8 | IGP cost to NEXT_HOP | Lowest | Internal topology ("hot potato") |
+| 9 | Router ID and other tie-breakers | Lowest | Deterministic tie-break |
+
+Two key points for system designers:
+
+- **BGP picks by policy and AS-path length, not by latency.** A path through two ASes across an ocean can beat a path through three ASes in the same city.
+- **Longest prefix match wins before BGP selection**: a router forwards to the most specific matching prefix. A /24 announced by anyone beats your /22, which is exactly how hijacks and some traffic engineering work.
+
+### Communities and traffic engineering
+
+- **Communities** are tags attached to routes (for example `64500:100`) that ask neighbours to do something: do not export to peers, lower local preference, blackhole this prefix.
+- **AS-path prepending**: repeat your own ASN in announcements from one site to make it look farther away and push traffic elsewhere.
+- **More-specific announcements**: announce a /24 from one site and the covering /22 everywhere, so the /24 attracts traffic for that range.
+- **Selective announcement**: announce a prefix only to certain transit providers or at certain internet exchanges.
+- **Blackhole communities** (RTBH): ask upstreams to drop traffic to a single attacked IP during a DDoS.
+
+## How anycast works
+
+Every PoP announces the **same prefix** from the **same origin ASN**. Each network on the internet sees several paths to that prefix and picks one using its own best-path rules. The result: users are drawn to a PoP that is close in BGP terms, which usually, but not always, means close in latency.
+
+```mermaid
+%% One prefix announced from three PoPs. Each ISP routes users to its preferred path.
+flowchart LR
+  U1(["User in Paris"]) --> ISP1["ISP A"]
+  U2(["User in Tokyo"]) --> ISP2["ISP B"]
+  U3(["User in Sao Paulo"]) --> ISP3["ISP C"]
+  ISP1 -->|"AS path length 1"| P1["PoP Frankfurt announces 198.51.100.0/24"]
+  ISP2 -->|"AS path length 1"| P2["PoP Tokyo announces 198.51.100.0/24"]
+  ISP3 -->|"AS path length 2"| P3["PoP Sao Paulo announces 198.51.100.0/24"]
+  ISP1 -.->|"longer path, backup"| P2
+  ISP3 -.->|"backup"| P1
+```
+
+### Health-driven announcements
+
+On each PoP, a BGP daemon (BIRD, FRR, ExaBGP, GoBGP) announces the service prefix **only while local health checks pass**. If the service fails, the daemon withdraws, the routers converge, and users drift to the next PoP.
+
+```text
+# BIRD 2 style: announce the anycast prefix to the upstream router
+protocol static anycast_routes {
+  ipv4;
+  route 198.51.100.0/24 blackhole;     # local route used as the announcement source
+}
+
+protocol bgp upstream1 {
+  local as 64500;
+  neighbor 192.0.2.1 as 64496;
+  hold time 90;
+  ipv4 {
+    import none;
+    export where proto = "anycast_routes";
+  };
+}
+```
+
+```python
+#!/usr/bin/env python3
+# ExaBGP health process: print announce or withdraw on stdout as health changes.
+import sys, time, urllib.request
+
+PREFIX = "198.51.100.0/24"
+announced = False
+
+def healthy() -> bool:
+    try:
+        return urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=1).status == 200
+    except Exception:
+        return False
+
+while True:
+    ok = healthy()
+    if ok and not announced:
+        sys.stdout.write(f"announce route {PREFIX} next-hop self\n"); announced = True
+    elif not ok and announced:
+        sys.stdout.write(f"withdraw route {PREFIX} next-hop self\n"); announced = False
+    sys.stdout.flush()
+    time.sleep(2)
+```
+
+Damp flapping: require several consecutive failures before withdrawing and several successes before re-announcing, or a sick PoP will bounce traffic back and forth.
+
+### Inside the PoP: ECMP and stateless load balancing
+
+Within a PoP, routers spread packets for the anycast IP across many servers with **ECMP** (equal-cost multi-path), hashing the 5-tuple so a TCP flow consistently hits the same server. When servers are added or removed, plain hashing remaps flows, so large operators place an L4 load balancer tier (such as Maglev-style consistent hashing or Katran, Meta's XDP-based balancer) that keeps flows stable. See [load balancers](#/traffic-edge/load-balancers).
+
+### Walkthrough: anycast failover
+
+<Walkthrough
+  title="Anycast resolver: normal path, PoP failure, BGP failover"
+  height={380}
+  nodes={[
+    { id: 'user', label: 'Laptop', sub: 'resolver 198.51.100.1', x: 9, y: 50, kind: 'client' },
+    { id: 'isp', label: 'ISP router', sub: 'AS64496', x: 32, y: 50, kind: 'lb' },
+    { id: 'fra', label: 'PoP Frankfurt', sub: 'announces /24', x: 62, y: 18, kind: 'edge' },
+    { id: 'ams', label: 'PoP Amsterdam', sub: 'announces /24', x: 62, y: 82, kind: 'edge' },
+    { id: 'dns', label: 'DNS servers', sub: 'behind ECMP', x: 90, y: 18, kind: 'service' },
+    { id: 'dns2', label: 'DNS servers', sub: 'Amsterdam', x: 90, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'fra', to: 'isp', label: 'UPDATE 198.51.100.0/24 path 64500', detail: 'Both PoPs announce the same prefix with the same origin AS. The ISP router learns two paths and, by its policy and path length, prefers Frankfurt.' },
+    { from: 'user', to: 'isp', label: 'DNS query to 198.51.100.1', detail: 'The laptop sends a UDP query to the anycast resolver IP. It has no idea that many servers share this address.' },
+    { from: 'isp', to: 'fra', label: 'forward via best path', detail: 'Longest prefix match finds the /24, and the best path points to Frankfurt.' },
+    { from: 'fra', to: 'dns', label: 'ECMP hash to one server', tone: 'ok', detail: 'Inside the PoP, routers hash the flow to one of many resolver servers, which answers from cache in about a millisecond.' },
+    { from: 'dns', to: 'dns', label: 'health check fails', tone: 'bad', detail: 'A bad deploy breaks the resolver process in Frankfurt. The local BGP daemon sees several consecutive failed health checks.' },
+    { from: 'fra', to: 'isp', label: 'UPDATE withdraw /24', tone: 'warn', detail: 'The Frankfurt PoP withdraws its announcement. The ISP router removes that path and promotes the Amsterdam path within seconds.' },
+    { from: 'isp', to: 'ams', label: 'forward via new best path', detail: 'New queries now flow to Amsterdam. Users notice at most a retried query; nobody changed DNS records or client config.' },
+    { from: 'ams', to: 'dns2', label: 'answer', tone: 'ok', detail: 'Amsterdam serves the traffic. UDP queries are unaffected by the switch. Long-lived TCP connections that were pinned to Frankfurt are reset and must reconnect.' },
+  ]}
+/>
+
+## Anycast and TCP
+
+UDP request-response (DNS) is the natural fit, since every packet is independent. TCP works too, and large CDNs run HTTP over anycast at massive scale, but there are caveats:
+
+- If routing changes mid-connection, packets start arriving at a **different PoP** that has no state for that connection, and it sends a reset. In practice routes are stable for the lifetime of most connections, so this is rare.
+- **Per-packet load balancing** in some ISPs could split one flow across PoPs. Most networks hash per flow, which avoids it.
+- **Long-lived connections** (WebSockets, large downloads) are the most exposed. Clients should reconnect gracefully.
+- QUIC connection IDs make it easier for a PoP's load balancer to route packets of one connection to the right server even when client addresses change.
+
+## Anycast vs GeoDNS
+
+| | Anycast | GeoDNS / latency-based DNS |
+| --- | --- | --- |
+| Steering decision | Internet routing (BGP) | Authoritative DNS answer per resolver |
+| Granularity | Per network path, coarse | Per resolver, or per client subnet with ECS |
+| Failover speed | Seconds (BGP convergence) | Bounded by DNS TTL and resolver caching |
+| Control | Indirect: prepending, communities, selective announcement | Direct: pick any IP per region |
+| DDoS absorption | Natural, attack is spread across PoPs | Attack goes to whichever IPs are returned |
+| Requirements | Own ASN and provider-independent IP space, BGP operations | Just a DNS provider |
+
+Many platforms combine them: anycast for the DNS servers and edge, GeoDNS for routing to regional origins. See [DNS](#/traffic-edge/dns) and [CDN](#/traffic-edge/cdn).
+
+## How BGP fails: leaks, hijacks and withdrawals
+
+- **Route hijack**: a network announces a prefix it does not own (often a more-specific). Traffic goes to the wrong place. Example: in 2008 Pakistan Telecom announced a more-specific of YouTube's prefix while trying to block YouTube domestically; it leaked globally and took YouTube offline for a couple of hours.
+- **Route leak**: a network re-advertises routes it learned from one provider to another provider, becoming an accidental transit path and overloading itself.
+- **Self-inflicted withdrawal**: in October 2021 Facebook's backbone was disconnected by a faulty maintenance command; their DNS servers, designed to withdraw their anycast routes when they could not reach the data centres, did so, and Facebook, Instagram and WhatsApp disappeared from the internet for about six hours.
+- **Slow convergence and flapping**: unstable announcements cause path hunting across the internet. Route flap damping exists but is applied carefully.
+
+### Defences
+
+- **RPKI and ROV (Route Origin Validation)**: prefix owners publish signed **ROAs** stating which ASN may originate their prefixes and the maximum length. Routers that validate drop **invalid** announcements. Adoption by major transit providers and clouds has grown a lot in recent years.
+- **Prefix filters and IRR data**: providers filter customer announcements against registered route objects.
+- **Max-prefix limits** on sessions so a peer that suddenly sends far too many routes is shut down.
+- **ASPA** (Autonomous System Provider Authorization), being standardised in the IETF, aims to detect route leaks by validating provider relationships along the AS path.
+- **BGPsec** signs entire paths but has very little deployment.
+- **Monitoring**: watch your prefixes with public route collectors and alerting services so you notice hijacks within minutes.
+
+## BGP inside the data centre
+
+BGP is not only for the internet edge. Large data centres often run **eBGP between every switch tier** (described in RFC 7938) because it is simple, scales well and gives fine-grained policy. On Kubernetes, **MetalLB** (BGP mode), **Calico** and **Cilium** can announce service or pod IPs to the top-of-rack routers, which is anycast within one data centre.
+
+## Real-world examples
+
+<Callout type="example">
+- **DNS root servers**: 13 named root server identities (A to M) are served by well over a thousand anycast instances worldwide.
+- **Public resolvers**: Cloudflare `1.1.1.1`, Google `8.8.8.8` and Quad9 `9.9.9.9` are anycast addresses served from many locations.
+- **Cloudflare**: announces its IP ranges from every data centre, so all services, including DDoS absorption, run on anycast.
+- **AWS Global Accelerator** and **Google Cloud global external load balancing**: give customers static anycast IPs that enter the provider network at the nearest edge and then travel over the private backbone.
+- **Facebook outage, October 2021**: a reminder that anycast withdrawal logic, though designed as a safety feature, can take an entire service offline when its assumptions break.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'One static IP works globally and routes users to a nearby PoP',
+    'Automatic failover by withdrawing routes, no client or DNS change',
+    'Spreads DDoS traffic across all locations',
+    'Fast failover compared with DNS TTL-based approaches',
+    'Simple clients: nothing to configure, works with any resolver',
+  ]}
+  cons={[
+    'BGP chooses by policy and path length, not latency, so some users land far away',
+    'Needs your own ASN, provider-independent prefixes and BGP expertise',
+    'Route changes can reset long-lived TCP connections',
+    'Hard to steer precisely or to drain one PoP gradually',
+    'Misconfiguration has global blast radius (leaks, withdrawals)',
+    'Debugging which PoP served a user requires extra tooling',
+  ]}
+/>
+
+## When to use it (and when not)
+
+- **Good fit**: DNS servers and resolvers, CDN and edge proxies, DDoS scrubbing, global API entry points, NTP, any stateless or short-lived request service.
+- **Use carefully**: long-lived TCP services; combine with graceful reconnects.
+- **Bad fit**: when you need precise per-user steering (data residency by country, A/B by region), when you cannot run BGP yourself (use a provider such as a CDN or global accelerator instead), or for stateful backends that must keep a user on one server.
+
+## Best practices
+
+- **Tie announcements to health checks** with hysteresis so a failing PoP withdraws, and a flapping one does not bounce.
+- **Announce from many diverse transit providers and IXPs** at each PoP so paths are short everywhere.
+- **Sign ROAs in RPKI** for every prefix and set correct max-length; validate routes you receive.
+- **Use BFD** for fast failure detection between your routers and upstreams.
+- **Keep a covering aggregate** announced so a missing more-specific does not black-hole traffic.
+- **Measure, do not assume**: use RUM data or probes to see which PoP users actually hit, and tune with prepending and communities.
+- **Drain before maintenance**: prepend or withdraw gracefully, wait, then work on the PoP.
+- **Have an out-of-band path** to your routers and DNS that does not depend on the network you are changing.
+
+## Common pitfalls
+
+- Assuming anycast equals lowest latency; it equals shortest **routing policy** path.
+- Withdrawing **all** PoPs at once because a shared dependency failed (the Facebook pattern).
+- Announcing prefixes longer than /24 (IPv4) or /48 (IPv6), which many networks filter.
+- Forgetting that a PoP which stays announced but is unhealthy is a black hole.
+- Not monitoring for hijacks of your own prefixes.
+
+## What's new
+
+<Callout type="trend">
+- **RPKI ROV adoption** has grown steadily: many large transit networks and cloud providers now drop RPKI-invalid routes, which makes accidental hijacks of signed prefixes far less effective.
+- **ASPA** is progressing through the IETF as a practical way to detect route leaks, with early implementations in open-source routing software.
+- **Anycast for everything at the edge**: edge compute platforms and global accelerators expose anycast IPs as a standard product, so most teams consume anycast rather than run their own BGP.
+- **QUIC and HTTP/3** connection IDs make anycast edges more robust to address changes and help load balancers keep connections on the right server.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Anycast', tagline: 'Same IP, many places, routing picks', points: ['Steering by BGP', 'Failover in seconds by withdrawal', 'Absorbs DDoS naturally', 'Needs ASN and BGP operations'] },
+  { title: 'GeoDNS', tagline: 'Different IP per region via DNS', points: ['Steering by DNS answer', 'Failover limited by TTL and caching', 'Precise control per country or region', 'Easy with a managed DNS provider'] },
+  { title: 'Unicast with a global LB', tagline: 'One region, one IP', points: ['Simplest to run', 'All users travel to one place', 'Failover needs DNS or IP moves', 'Fine for regional services'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+**A national emergency number.** Everyone in the country dials the same short number, but your call is answered by the nearest call centre, chosen by how the phone network is wired, not by a map. If one call centre goes down, the network quietly sends calls to the next one. You never needed to know which centre exists or where. The catch: the phone network's idea of "nearest" sometimes differs from the actual distance.
+</Callout>
+
+## Interview questions
+
+<QA q="What is BGP and how does it differ from internal routing protocols like OSPF?">
+BGP is the **inter-domain** routing protocol: autonomous systems use it to exchange which prefixes they can reach. It is a **path-vector** protocol that runs over TCP 179 and selects routes by **policy** (local preference, AS-path length, MED, communities). OSPF and IS-IS are **link-state interior** protocols that compute shortest paths by link cost inside one network. BGP is about business relationships and control between networks; IGPs are about fast, metric-based routing within one.
+</QA>
+
+<QA q="What is anycast and how does it route users to the nearest server?">
+Anycast assigns the same IP prefix to servers in many locations, and each location announces it via BGP. Every router on the internet sees several paths to the prefix and picks one using normal best-path selection, typically the shortest AS path given its policies. Users therefore land on a PoP that is close in routing terms. If a PoP withdraws its announcement, routers pick the next best path automatically.
+</QA>
+
+<QA q="Why is anycast great for DNS but trickier for TCP?">
+DNS over UDP is a single request and response, so if routing changes between queries nothing breaks. TCP keeps state on one server; if the route shifts mid-connection, packets reach a different PoP that has no state and replies with a reset. In practice internet routes are stable enough that CDNs run TCP and TLS over anycast successfully, but long-lived connections must handle resets, and per-flow hashing at ISPs and within PoPs is essential.
+</QA>
+
+<QA q="How does BGP pick the best route?">
+After longest prefix match picks the most specific prefix, BGP compares candidate routes for that prefix in order: highest weight (vendor-specific), highest LOCAL_PREF, locally originated, shortest AS_PATH, lowest ORIGIN type, lowest MED, eBGP over iBGP, lowest IGP cost to the next hop, then deterministic tie-breakers such as router ID. Operators influence others with AS-path prepending, MED, communities and more-specific prefixes.
+</QA>
+
+<QA q="What is a BGP hijack and how do you defend against it?">
+A hijack is when an AS announces a prefix it does not own, often a more-specific one, which wins by longest prefix match and draws traffic away. Defences: sign **ROAs in RPKI** so validating networks reject invalid origins, ask providers to enforce **ROV and prefix filters**, set **max-prefix limits**, announce your own **/24s** where practical so hijackers cannot be more specific, and **monitor** route collectors for unexpected origins. ASPA will add leak detection.
+</QA>
+
+<QA q="How would you build automatic failover for an anycast service?">
+Run a BGP daemon (BIRD, FRR, ExaBGP, GoBGP) on each PoP or load balancer that announces the service prefix only while local health checks pass, with hysteresis to avoid flapping. Use BFD for fast link failure detection. Keep enough capacity at neighbouring PoPs to absorb a failed site. Guard against correlated withdrawal: if a health check depends on a shared backend, a global outage of that backend would withdraw every PoP at once, so health checks should reflect local ability to serve.
+</QA>
+
+<QA q="Compare anycast and GeoDNS for global traffic steering.">
+- **Anycast** steers with BGP: one IP, failover in seconds, natural DDoS spreading, but coarse control and you need an ASN and BGP skills.
+- **GeoDNS** steers with DNS answers: precise per-region control and easy to operate, but failover is limited by TTLs and resolver caching, and steering is by resolver location unless EDNS Client Subnet is used.
+
+Many systems use both: anycast for edge and DNS servers, GeoDNS for choosing regional origins.
+</QA>
+
+<QA q="What happened in the October 2021 Facebook outage and what is the lesson?">
+A maintenance command unintentionally disconnected Facebook's backbone. Their DNS servers were designed to withdraw their anycast BGP routes if they could not reach the data centres, assuming the problem was local. Because every site lost connectivity at once, every DNS site withdrew, so Facebook's domains stopped resolving worldwide, and internal tools that depended on the same network made recovery slow. Lessons: avoid correlated withdrawal logic, keep out-of-band access, and test failure modes where every site fails together.
+</QA>
+
+<QA q="How do you steer traffic away from one anycast PoP without fully withdrawing it?">
+- **AS-path prepending** from that PoP to make it look farther away.
+- **BGP communities** asking upstreams to lower local preference or not export to certain peers.
+- **Selective announcement**: stop announcing to some transit providers or exchanges only.
+- **More-specific prefixes** from other PoPs to pull specific ranges elsewhere.
+
+Effects are indirect and depend on other networks' policies, so measure the shift with real user data.
+</QA>
+
+<Callout type="key">
+BGP = **how networks tell each other what they can reach**, chosen by policy, not latency. Anycast = **one prefix announced from many places**, so routing delivers users to a nearby PoP, with failover by withdrawal and natural DDoS spreading. In interviews, cover best-path basics, health-driven announcements, the TCP caveat, anycast vs GeoDNS, and BGP failure modes with defences: RPKI, filters, monitoring and avoiding correlated withdrawals.
+</Callout>

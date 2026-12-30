@@ -1,0 +1,308 @@
+export const meta = {
+  title: 'Storage Engines: B-Trees, LSM Trees & WAL',
+  summary: 'How databases actually put bytes on disk: write-ahead logs, B+tree pages, LSM memtables and compaction, and the read, write and space costs of each.',
+  level: 'Advanced',
+  tags: ['WAL', 'B+ tree', 'LSM tree', 'SSTable', 'compaction', 'bloom filter', 'RocksDB', 'InnoDB', 'MVCC', 'VACUUM'],
+  order: 9,
+};
+
+<Callout type="tldr">
+A **storage engine** is the part of a database that stores and retrieves bytes on disk. Almost all engines first append changes to a **write-ahead log (WAL)** for durability. Then they either update sorted pages **in place** (**B+trees**: InnoDB, PostgreSQL indexes) or buffer writes in memory and write sorted, immutable files that are merged later (**LSM trees**: RocksDB, Cassandra). B+trees favour reads; LSM trees favour writes. Every design trades **read, write and space amplification** against each other.
+</Callout>
+
+## Definition
+
+The **storage engine** sits below the query planner. Its job: make writes **durable**, make reads **fast**, survive **crashes**, and support **concurrency** (locks or MVCC). Some databases let you pick one (MySQL with InnoDB or MyRocks), others have one built in (PostgreSQL heap and B-tree, Cassandra LSM).
+
+Key building blocks:
+
+- **Write-ahead log (WAL)**: an append-only file of changes, flushed before a commit is acknowledged.
+- **Page cache / buffer pool**: in-memory copies of disk pages (InnoDB buffer pool, Postgres `shared_buffers` plus the OS page cache).
+- **Checkpointing**: periodically writing dirty pages to their home location so old WAL can be recycled.
+- **Index structure**: a B+tree (update in place) or an LSM tree (append, then merge).
+
+```mermaid
+%% Where a write goes in a classic page-based engine
+flowchart LR
+  TX["COMMIT"] --> WAL[("WAL on disk: append + fsync")]
+  TX --> BP["Buffer pool: modify page in memory (dirty)"]
+  BP -->|"checkpoint / background writer"| DATA[("Data files: pages written in place")]
+  WAL -->|"after checkpoint"| RECYCLE["Old WAL segments recycled or archived"]
+```
+
+## Why it matters
+
+- **Performance shape**: write-heavy ingest (logs, metrics, messages) suits LSM; read-heavy OLTP with range scans suits B+trees.
+- **Hardware cost**: write amplification wears out SSDs and eats I/O budget; space amplification multiplies storage bills.
+- **Operational surprises** come from the engine: Postgres table bloat and vacuum, RocksDB compaction stalls, InnoDB page splits from random UUID keys.
+- Interviewers use this topic to test whether you understand **why** a database is fast or slow, not just which one to pick.
+
+## The write-ahead log
+
+**Rule: log first, data later.** Before a change to a data page may reach disk, the log record describing it must be on disk.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant E as Engine
+  participant B as Buffer pool
+  participant W as WAL file
+  participant D as Data file
+  C->>E: UPDATE accounts SET balance = 90 WHERE id = 1
+  E->>B: Modify page 812 in memory (now dirty)
+  E->>W: Append redo record with LSN 5001
+  C->>E: COMMIT
+  E->>W: fsync up to commit LSN
+  E-->>C: COMMIT OK
+  Note over B,D: Later, at a checkpoint
+  B->>D: Write dirty page 812 in place
+  Note over W: WAL before the checkpoint can now be recycled
+```
+
+Why this works:
+
+- **Durability with sequential I/O**: one sequential append plus `fsync` per commit (group commit batches many) is far cheaper than random writes to every touched page.
+- **Crash recovery**: on restart, the engine starts at the last checkpoint and **replays** WAL records (redo). Changes from uncommitted transactions are undone (InnoDB uses its undo log; Postgres simply never marks them committed).
+- **Replication and CDC**: the same log streams to replicas (Postgres streaming replication) and to tools like Debezium.
+
+**Checkpoints** bound recovery time. Postgres checkpoints every `checkpoint_timeout` (5 minutes by default) or when `max_wal_size` (1 GB by default) fills. After a checkpoint, Postgres writes the **full page image** on the first change to each page (`full_page_writes`) so a torn, half-written page can be repaired. InnoDB solves the same problem with its **doublewrite buffer**.
+
+## B+trees
+
+A **B+tree** keeps keys sorted in fixed-size pages (8 KB in Postgres, 16 KB in InnoDB). Internal pages hold separator keys and child pointers; leaf pages hold the keys plus either the row (clustered) or a pointer to it, and are linked left to right for range scans. With a fan-out of hundreds, three or four levels cover billions of keys.
+
+### Page splits
+
+When an insert lands in a full leaf, the engine **splits** it:
+
+```mermaid
+%% Inserting key 25 into a full leaf
+flowchart TB
+  subgraph Before ["Before"]
+    P0["Parent keys: 10, 40"] --> L0["Leaf: 10 15 20 30 35 (full)"]
+  end
+  subgraph After ["After split"]
+    P1["Parent keys: 10, 25, 40"] --> LA["Leaf A: 10 15 20"]
+    P1 --> LB["Leaf B: 25 30 35"]
+  end
+  Before ==>|"INSERT 25"| After
+```
+
+1. Allocate a new page and move roughly half the entries to it.
+2. Insert a new separator key into the **parent**.
+3. If the parent is full too, it splits as well; a split at the root adds a level, which is how the tree grows in height.
+
+Every split dirties several pages and leaves both halves part-empty. **Random keys** (UUIDv4) cause splits all over the tree and poor cache locality; **sequential keys** (auto-increment, UUIDv7, Snowflake IDs) append at the right edge, and InnoDB then fills pages almost completely.
+
+### InnoDB vs PostgreSQL layout
+
+<Compare items={[
+  { title: 'InnoDB (MySQL)', tagline: 'Clustered index', points: ['The table is a B+tree ordered by primary key; rows live in the leaves', 'Secondary indexes store the primary key, so lookups go secondary → primary', 'Old row versions live in the undo log (MVCC), purged by a background thread', 'Redo log + doublewrite buffer for crash safety'] },
+  { title: 'PostgreSQL', tagline: 'Heap + separate indexes', points: ['Rows live in an unordered heap; every index (including the primary key) points to a tuple ID', 'UPDATE writes a new tuple version; the old one stays until VACUUM', 'HOT updates avoid touching indexes when no indexed column changes', 'WAL + full-page writes for crash safety'] },
+]} />
+
+### PostgreSQL MVCC and VACUUM
+
+Each heap tuple carries `xmin` (the transaction that created it) and `xmax` (the one that deleted or replaced it). A query sees the versions that are valid for its snapshot. That gives readers and writers no blocking, but:
+
+- **Dead tuples** accumulate after updates and deletes. **VACUUM** (usually **autovacuum**) marks their space reusable and updates the **visibility map**, which also enables index-only scans.
+- Long-running transactions hold back the cleanup horizon, so tables **bloat**.
+- Transaction IDs are 32-bit, so old tuples must be **frozen** before the counter wraps around. Ignoring autovacuum can eventually force the database to stop accepting writes.
+
+## LSM trees
+
+A **log-structured merge tree** never updates data in place. Writes go to memory, are flushed as sorted immutable files and are merged in the background.
+
+```mermaid
+%% LSM write path and read path
+flowchart LR
+  W["Put(key, value)"] --> WAL[("WAL")]
+  W --> MT["Memtable (sorted, in RAM)"]
+  MT -->|"full: becomes immutable"| IMM["Immutable memtable"]
+  IMM -->|"flush"| L0[("L0 SSTables")]
+  L0 -->|"compaction"| L1[("L1")]
+  L1 -->|"compaction"| L2[("L2 ... Ln")]
+  R["Get(key)"] -.->|"1"| MT
+  R -.->|"2"| IMM
+  R -.->|"3: bloom filter first"| L0
+  R -.->|"4"| L1
+```
+
+- **Memtable**: a sorted in-memory structure (a skiplist in RocksDB). In RocksDB `write_buffer_size` defaults to 64 MB.
+- **SSTable** (sorted string table): an immutable file of sorted key-value blocks plus an **index block** and a **bloom filter**.
+- **Deletes** are written as **tombstones**; the old value disappears only when compaction merges the tombstone with it.
+- **Reads** check the memtable, then SSTables from newest to oldest, and stop at the first hit. Bloom filters skip files that certainly do not contain the key.
+
+<Walkthrough
+  title="Write path in an LSM engine (RocksDB)"
+  height={380}
+  nodes={[
+    { id: 'client', label: 'App', sub: 'db->Put()', x: 9, y: 50, kind: 'service' },
+    { id: 'db', label: 'RocksDB', sub: 'write thread', x: 32, y: 50, kind: 'service' },
+    { id: 'wal', label: 'WAL', sub: '000122.log', x: 58, y: 14, kind: 'db' },
+    { id: 'mem', label: 'Memtable', sub: 'skiplist in RAM', x: 58, y: 50, kind: 'cache' },
+    { id: 'l0', label: 'L0 SSTables', sub: '000123.sst', x: 86, y: 50, kind: 'db' },
+    { id: 'l1', label: 'L1 SSTables', sub: 'non-overlapping', x: 86, y: 86, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'db', label: 'Put(user:42, profile_v2)', detail: 'The application writes a key. It is an overwrite, but the engine never looks up or modifies the old value.' },
+    { from: 'db', to: 'wal', label: 'append WriteBatch record', detail: 'The record goes to the end of the WAL. With WriteOptions.sync = true it is fsynced before returning; the default only hands it to the OS, trading a little durability for speed.' },
+    { from: 'db', to: 'mem', label: 'insert into skiplist', detail: 'The key is placed in sorted order in the active memtable. Readers see it immediately.' },
+    { from: 'db', to: 'client', label: 'Status::OK()', tone: 'ok', detail: 'The write is acknowledged after one sequential append and one in-memory insert, which is why LSM writes are fast.' },
+    { from: 'mem', to: 'mem', label: 'reaches 64 MB → immutable', tone: 'warn', detail: 'When the memtable hits write_buffer_size it is frozen. A fresh memtable and a new WAL file take new writes without pausing.' },
+    { from: 'mem', to: 'l0', label: 'flush → 000123.sst', detail: 'A background thread writes the frozen memtable as one sorted SSTable with index blocks and a bloom filter. L0 files may overlap each other in key range.' },
+    { from: 'db', to: 'wal', label: 'delete 000122.log', detail: 'Everything in that WAL is now safely in an SSTable, so the log file is no longer needed for recovery.' },
+    { from: 'l0', to: 'l1', label: 'compaction: merge L0 + overlapping L1', detail: 'Leveled compaction merge-sorts the L0 files with the L1 files whose ranges overlap. Only the newest version of user:42 survives; older versions and tombstoned keys are dropped.' },
+    { from: 'l1', to: 'l1', label: 'install new files, drop inputs', tone: 'ok', detail: 'The new SSTables are recorded in the MANIFEST and the input files are deleted. Each level is about 10 times larger than the one above it.' },
+  ]}
+/>
+
+### Compaction strategies
+
+<Compare items={[
+  { title: 'Size-tiered', tagline: 'Merge files of similar size', points: ['Low write amplification, great for ingest', 'Up to about 2x temporary disk space during big compactions', 'A key may exist in many files, so reads check more of them', 'Cassandra STCS, RocksDB universal compaction'] },
+  { title: 'Leveled', tagline: 'Each level is one sorted run', points: ['Each level about 10x the size of the previous one', 'Point reads touch at most one file per level', 'Low space amplification (around 10% overhead)', 'Higher write amplification; RocksDB default, Cassandra LCS'] },
+]} />
+
+Cassandra also has **time-window compaction** (TWCS) for time-series data with TTLs, and Cassandra 5.0 added the **Unified Compaction Strategy** (UCS), which can be tuned between tiered and leveled behaviour.
+
+### Bloom filters
+
+A **bloom filter** is a compact bit array that answers "is this key possibly in this file?" It can return false positives but **never false negatives**. With about 10 bits per key the false-positive rate is roughly 1%, so a point lookup for a missing key skips almost every SSTable without reading it from disk. Bloom filters do not help range scans; prefix bloom filters and range filters are partial fixes.
+
+## Read, write and space amplification
+
+- **Read amplification**: disk reads per logical read.
+- **Write amplification**: bytes written to disk per byte the application writes.
+- **Space amplification**: bytes on disk per byte of live data.
+
+| | B+tree (InnoDB, Postgres) | LSM, leveled (RocksDB default) | LSM, size-tiered |
+| --- | --- | --- | --- |
+| Read amplification | Low: one root-to-leaf path, inner pages cached | Medium: memtable plus about one file per level, helped by bloom filters | Higher: many overlapping files |
+| Write amplification | Medium-high: whole pages rewritten for small changes, plus WAL | High: data is rewritten at each level (often 10-30x) | Lower |
+| Space amplification | Medium: pages part-empty after splits, MVCC bloat | Low: about 1.1x | High: up to about 2x or more during compaction |
+| Write pattern | Random page writes | Sequential, large writes | Sequential, large writes |
+| Best for | Read-heavy OLTP, range scans | Mixed workloads, SSD space efficiency | Write-heavy ingest |
+
+The **RUM conjecture** says you can optimise at most two of read, update and memory (space) overhead at the expense of the third.
+
+## Where you meet each engine
+
+| Engine | Structure | Used in |
+| --- | --- | --- |
+| InnoDB | B+tree, clustered on primary key | MySQL, MariaDB default |
+| PostgreSQL heap | Heap + B-tree (and GIN, GiST, BRIN) indexes | PostgreSQL |
+| WiredTiger | B-tree | MongoDB default |
+| RocksDB | LSM, leveled by default | MyRocks, TiKV, CockroachDB (Pebble is a Go rewrite), Kafka Streams state, many more |
+| Cassandra / ScyllaDB | LSM | Cassandra, ScyllaDB |
+| Bigtable / HBase | LSM | Google Bigtable, Apache HBase |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'B+tree: fast, predictable point and range reads',
+    'B+tree: each key lives in one place, simple locking and transactions',
+    'LSM: very high write throughput with sequential I/O',
+    'LSM: compact on disk, good compression, gentle on SSDs per useful byte',
+  ]}
+  cons={[
+    'B+tree: random writes, page splits and fragmentation; Postgres needs VACUUM',
+    'LSM: background compaction uses CPU and I/O and can stall writes if it falls behind',
+    'LSM: reads and range scans may touch many files; tombstones slow scans',
+    'Both: tuning (buffer sizes, checkpoints, compaction) strongly affects performance',
+  ]}
+/>
+
+## Best practices
+
+- Use **sequential or time-ordered primary keys** (bigint identity, UUIDv7) for B+tree tables to avoid random page splits.
+- Size the **buffer pool** (`innodb_buffer_pool_size`, Postgres `shared_buffers` plus OS cache) so the hot working set fits in memory.
+- In Postgres, **monitor autovacuum**, dead tuples and transaction ID age; avoid long idle-in-transaction sessions.
+- Spread **checkpoints** out (Postgres `checkpoint_completion_target`) to avoid I/O spikes.
+- For LSM engines, watch **pending compaction bytes** and L0 file counts; write stalls mean compaction cannot keep up.
+- Pick the **compaction strategy** to match the workload: leveled for read-heavy, tiered for ingest, time-window for TTL time-series.
+- Be careful with **delete-heavy** LSM workloads; tombstones pile up and slow range reads.
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta** built **MyRocks** (MySQL on RocksDB) and moved its user database to it, cutting storage substantially compared with InnoDB thanks to better compression and lower space amplification.
+- **CockroachDB** replaced RocksDB with **Pebble**, its own Go LSM engine compatible with the RocksDB format.
+- **TiKV** (the storage layer of TiDB) stores each Raft region in RocksDB.
+- **Uber** published its move from PostgreSQL to MySQL (2016), citing Postgres write amplification on its update-heavy tables with many indexes, a classic heap-plus-MVCC trade-off.
+- **Discord's** Cassandra and later ScyllaDB clusters are LSM based, and compaction tuning was a big part of their operational work.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **PostgreSQL 17** (2024) reduced VACUUM memory use substantially with a new internal structure for dead tuple IDs, and added incremental backups.
+- **PostgreSQL 18** (2025) introduced an **asynchronous I/O** subsystem (`io_method`, with `io_uring` on Linux) for sequential scans, bitmap heap scans and vacuum, and **skip scan** for multicolumn B-tree indexes.
+- **Cassandra 5.0** (2024) shipped the Unified Compaction Strategy and storage-attached indexes (SAI).
+- **LSM on object storage**: engines like SlateDB write SSTables straight to S3-style storage, trading latency for cheap, durable, separated storage, following the disaggregated designs of Aurora and Neon.
+- **OrioleDB**, an alternative Postgres table engine using undo logs instead of heap bloat and vacuum, is under active development with backing from Supabase.
+</Callout>
+
+## Comparison with related concepts
+
+| | Storage engine | Database indexing | Replication |
+| --- | --- | --- | --- |
+| Question it answers | How are bytes laid out and made durable? | Which extra structures speed up lookups? | How are copies kept on other machines? |
+| Key pieces | WAL, pages or SSTables, buffer pool, compaction | B-tree, hash, GIN, covering indexes | WAL or binlog shipping, sync vs async |
+| Link | Indexes are built on the engine's structures | Uses the engine's B+tree or LSM | Usually ships the engine's WAL |
+
+## Analogy
+
+<Callout type="analogy">
+A **B+tree** is a carefully ordered **filing cabinet**: to change a document you open the right drawer and edit it in place, and when a drawer overflows you split it into two. An **LSM tree** is an **inbox plus a sorting room**: new papers are dropped in a tray instantly (memtable), the tray is bundled into a sorted folder when full (SSTable), and at night clerks merge folders and throw away outdated copies (compaction). The **WAL** is the receipt book you write in first, so nothing is lost if the lights go out.
+</Callout>
+
+## Interview questions
+
+<QA q="What is a write-ahead log and why do almost all databases use one?">
+An append-only log of changes that must reach disk **before** the corresponding data pages do. Commits only need a sequential append and `fsync` (batched by group commit), so they are fast. After a crash, the engine replays the log from the last checkpoint to restore every committed change. The same log feeds replication, point-in-time recovery and CDC.
+</QA>
+
+<QA q="B-tree vs LSM tree: when would you choose each?">
+**B+tree** (InnoDB, Postgres): reads and range scans are predictable and cheap, each key lives in one place, writes are random page updates. Good for read-heavy OLTP.
+
+**LSM** (RocksDB, Cassandra): writes are sequential appends to memory and immutable files, so ingest is very fast and data compresses well. Reads may check several files (bloom filters help) and compaction costs background I/O. Good for write-heavy workloads: logs, metrics, messaging, large key-value stores.
+</QA>
+
+<QA q="Explain read, write and space amplification.">
+- **Read amplification**: physical reads per logical read. Low in B+trees, higher in LSM trees with many files.
+- **Write amplification**: bytes written to disk per byte of user data. B+trees rewrite whole pages; leveled LSM rewrites data at each level (often 10-30x).
+- **Space amplification**: disk bytes per live byte. Leveled LSM is about 1.1x; size-tiered can briefly need 2x; B+trees waste space in part-full pages and MVCC bloat.
+
+You can only push down two at the expense of the third.
+</QA>
+
+<QA q="What happens during LSM compaction and what problems can it cause?">
+Compaction merge-sorts several SSTables into new ones, keeping only the newest version of each key and dropping deleted keys once tombstones are no longer needed. It controls read cost and space.
+
+Problems: it uses CPU and disk bandwidth, competing with foreground traffic; if it falls behind, L0 files pile up and the engine throttles or stalls writes; size-tiered compaction needs extra free disk; and many tombstones slow range scans until they are compacted away.
+</QA>
+
+<QA q="What is a page split and how do primary key choices affect it?">
+When an insert hits a full B+tree page, the engine allocates a new page, moves about half the entries and adds a separator key to the parent, possibly splitting upward. Random keys like UUIDv4 cause splits throughout the index, leaving half-empty pages and a poor cache hit rate. Sequential keys (identity columns, UUIDv7, Snowflake IDs) insert at the right edge, so pages fill and fewer splits happen.
+</QA>
+
+<QA q="Why does PostgreSQL need VACUUM while MySQL InnoDB does not in the same way?">
+Postgres MVCC writes a **new tuple version** in the heap on every update and leaves the old one in place, so dead tuples accumulate in the table and indexes until VACUUM reclaims them. VACUUM also freezes old tuples to prevent transaction ID wraparound.
+
+InnoDB updates the row in place in its clustered index and keeps the **previous version in the undo log**; a background purge thread cleans undo records. It still has cleanup work (history list length grows with long transactions), but table bloat is handled differently.
+</QA>
+
+<QA q="How do bloom filters speed up an LSM tree?">
+Each SSTable has a bloom filter over its keys. Before reading a file for a point lookup, the engine checks the filter: if it says 'definitely not here', the file is skipped without disk I/O. With around 10 bits per key the false-positive rate is about 1%, so a lookup for a missing key typically costs almost no disk reads. They do not help range queries.
+</QA>
+
+<QA q="What is checkpointing and what is the trade-off in its frequency?">
+A checkpoint flushes all dirty pages up to a WAL position to the data files and records that position, so recovery can start there and older WAL can be recycled. Frequent checkpoints mean faster crash recovery but more write I/O (and in Postgres more full-page images in the WAL). Infrequent ones reduce write load but lengthen recovery and need more WAL space. Engines spread checkpoint writes over time to avoid I/O spikes.
+</QA>
+
+<Callout type="key">
+Every engine logs first (**WAL**) and then either **updates pages in place** (B+tree: read-optimised) or **appends and merges later** (LSM: write-optimised). In interviews, explain the write path, the read path, the role of checkpoints or compaction, and the read, write and space amplification trade-off behind the choice.
+</Callout>

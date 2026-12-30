@@ -1,0 +1,299 @@
+export const meta = {
+  title: 'Latency, Throughput & Availability',
+  summary: 'How fast one request is, how many you can serve, and how often you are up: the three numbers every design is judged on.',
+  level: 'Core',
+  tags: ['latency', 'throughput', 'percentiles', 'p99', "Little's law", 'SLA', 'SLO', 'nines'],
+  order: 7,
+};
+
+<Callout type="tldr">
+**Latency** is how long one request takes, **throughput** is how many requests you finish per second, and **availability** is the fraction of time the system works. Measure latency in percentiles (p50, p99), not averages. Throughput rises with load until a knee, after which latency explodes. Availability is counted in nines, and every dependency in series lowers it.
+</Callout>
+
+## Definition
+
+- **Latency**: the time between sending a request and receiving the response. Usually in milliseconds. **Response time** as the user sees it includes network, queueing and processing.
+- **Throughput**: completed work per unit of time: requests per second (RPS or QPS), messages per second, MB/s.
+- **Bandwidth**: the maximum data rate of a link (for example 10 Gbit/s). Throughput is what you actually get through it.
+- **Availability**: the share of time (or of requests) the system serves correctly. `availability = uptime / (uptime + downtime)`, or `successful requests / valid requests`.
+
+```mermaid
+%% Latency is per request; throughput is per second; availability is over time
+flowchart LR
+  subgraph One["One request"]
+    L["Latency: 120 ms from send to last byte"]
+  end
+  subgraph Second["One second"]
+    T["Throughput: 4,000 requests completed"]
+  end
+  subgraph Month["One month"]
+    A["Availability: 99.95% good minutes"]
+  end
+  One --> Second --> Month
+```
+
+## Why it matters
+
+- Users feel latency directly. Small delays on a checkout or search page are known to reduce engagement and sales.
+- Throughput decides how many machines you need and what it costs.
+- Availability is usually written into contracts (**SLAs**) with money back when you miss it.
+- The three pull against each other: batching raises throughput but adds latency; replication raises availability but adds write latency.
+
+## Latency in depth
+
+### Percentiles and tail latency
+
+An **average** hides the slow requests. Sort all request times and read off percentiles:
+
+- **p50 (median)**: half of requests are faster than this. The typical experience.
+- **p95 / p99**: 95% or 99% of requests are faster. The **tail**.
+- **p99.9**: what your heaviest users and largest pages hit.
+
+| Metric | Example value | What it tells you |
+| --- | --- | --- |
+| Mean | 80 ms | Skewed by outliers; rarely useful alone |
+| p50 | 45 ms | The typical request |
+| p95 | 180 ms | One in twenty requests is slower than this |
+| p99 | 900 ms | One in a hundred is this slow or worse |
+| max | 7 s | Often one stuck request or GC pause |
+
+**Why the tail matters more at scale**: if one page load calls 100 backends in parallel and each has a 1% chance of being slow, then `1 - 0.99^100 ≈ 63%` of page loads wait for at least one slow call. This is the core point of Dean and Barroso's paper *The Tail at Scale*.
+
+```mermaid
+%% Fan-out: the page is as slow as its slowest backend call
+flowchart LR
+  U([User request]) --> API["API aggregator"]
+  API --> S1["Shard 1: 12 ms"]
+  API --> S2["Shard 2: 15 ms"]
+  API --> S3["Shard 3: 480 ms (GC pause)"]
+  API --> S4["Shard 4: 11 ms"]
+  S1 --> R["Response after 480 ms"]
+  S2 --> R
+  S3 --> R
+  S4 --> R
+```
+
+Ways to cut tail latency: **hedged requests** (send a second copy after the p95 time and use whichever answers first), timeouts with fast fallbacks, avoiding GC pauses and noisy neighbours, smaller fan-out, and caching.
+
+### Where the time goes in one request
+
+A first visit to a page over a new connection pays for several network round trips before the server does any work.
+
+<Walkthrough
+  title="Where time goes in one HTTPS page load"
+  height={340}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'RTT 30 ms to region', x: 9, y: 50, kind: 'client' },
+    { id: 'dns', label: 'DNS resolver', sub: 'ISP recursive', x: 36, y: 16, kind: 'external' },
+    { id: 'lb', label: 'Load balancer', sub: 'TLS termination', x: 40, y: 76, kind: 'lb' },
+    { id: 'app', label: 'App server', sub: 'renders HTML', x: 68, y: 76, kind: 'service' },
+    { id: 'db', label: 'PostgreSQL', sub: 'same AZ', x: 88, y: 30, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'browser', to: 'dns', label: 'A? shop.example', detail: 'Cache miss, so the resolver walks the DNS hierarchy. About 20 ms here; zero if the answer is cached.' },
+    { from: 'dns', to: 'browser', label: 'A 203.0.113.7 (TTL 60)', detail: 'The browser now knows the load balancer address. Running total: 20 ms.' },
+    { from: 'browser', to: 'lb', label: 'TCP SYN → SYN-ACK', detail: 'The TCP handshake costs one round trip, 30 ms. Running total: 50 ms.' },
+    { from: 'browser', to: 'lb', label: 'TLS 1.3 ClientHello → Finished', detail: 'TLS 1.3 needs one more round trip (TLS 1.2 needed two). Running total: 80 ms. HTTP/3 over QUIC merges this with the transport handshake.' },
+    { from: 'browser', to: 'lb', label: 'GET /product/42 (HTTP/2)', detail: 'The actual request leaves the browser. Half a round trip until it arrives: about 15 ms.' },
+    { from: 'lb', to: 'app', label: 'GET /product/42', detail: 'Inside the datacenter a hop costs well under a millisecond, but a queue on a busy server can add much more.' },
+    { from: 'app', to: 'db', label: 'SELECT … WHERE id = 42', detail: 'An indexed lookup takes about 2 ms. An N+1 query loop here is the classic way to turn 2 ms into 200 ms.' },
+    { from: 'app', to: 'lb', label: '200 OK, 48 KB HTML', detail: 'Server time in total is about 25 ms: routing, queries and templating.' },
+    { from: 'lb', to: 'browser', label: '200 OK (first byte at ~135 ms)', tone: 'ok', detail: 'Time to first byte is around 135 ms. The rest of the 48 KB arrives over the next round trips as TCP slow start opens the window.' },
+    { from: 'browser', to: 'browser', label: 'parse, CSS, JS, paint', tone: 'warn', detail: 'Fetching CSS and JavaScript, layout and paint often take longer than everything before. The page becomes visible after roughly 300 to 500 ms.' },
+  ]}
+/>
+
+| Phase | Typical cost | How to reduce it |
+| --- | --- | --- |
+| DNS lookup | 0-50 ms | Long enough TTLs, DNS prefetch, fast anycast DNS |
+| TCP handshake | 1 RTT | Keep-alive, connection pooling, servers close to users |
+| TLS handshake | 1 RTT (TLS 1.3) | TLS 1.3, session resumption, 0-RTT where safe, HTTP/3 |
+| Request transit | 0.5 RTT | CDN or edge termination near the user |
+| Server processing | 5-200 ms | Caching, indexes, fewer sequential calls, async work |
+| Download | 1+ RTT | Compression, smaller payloads, CDN |
+| Rendering | 50-1000 ms | Less JavaScript, critical CSS, server rendering |
+
+## Throughput in depth
+
+### Little's law
+
+For any stable system: `L = λ × W`
+
+- `L` = average number of requests **in the system** (in flight or queued)
+- `λ` = arrival rate (requests per second)
+- `W` = average time each request spends in the system
+
+Example: 2,000 RPS with 50 ms average latency means `2000 × 0.05 = 100` requests in flight at any moment. If each server handles 20 concurrent requests, you need at least 5 servers, plus headroom. It also works backwards: a connection pool of 50 and 10 ms queries caps you at `50 / 0.01 = 5,000` queries per second.
+
+### The queueing knee
+
+As utilisation approaches 100%, queues grow without limit. In the simplest queueing model (M/M/1), the time in the system is the service time multiplied by `1 / (1 - utilisation)`.
+
+```mermaid
+%% Latency multiplier vs utilisation (M/M/1): flat at first, then a sharp knee
+xychart-beta
+  title "Latency grows sharply past ~70-80% utilisation"
+  x-axis "Utilisation (%)" [10, 30, 50, 60, 70, 80, 90, 95]
+  y-axis "Time in system / service time" 0 --> 22
+  line [1.1, 1.4, 2, 2.5, 3.3, 5, 10, 20]
+```
+
+- At 50% busy, requests take 2x the bare service time; at 90%, 10x; at 95%, 20x.
+- So plan to run servers at **50-70%** of capacity, and auto-scale before the knee.
+- Past the knee, throughput stops rising (or falls, due to timeouts and retries) while latency shoots up. That is when you need **load shedding** and **backpressure**.
+
+### Raising throughput
+
+- **Horizontal scaling**: more instances behind a load balancer.
+- **Batching**: one disk write or network call for many items (Kafka producer batches, bulk inserts). Higher throughput, slightly higher latency per item.
+- **Pipelining and async I/O**: keep many requests in flight per connection.
+- **Parallelism**: partitions, shards, worker pools.
+- **Doing less work**: caching, precomputation, compression.
+
+## Availability in depth
+
+### The nines
+
+<KeyNumbers items={[
+  { value: '99%', label: '3.65 days down / year, 7.2 h / month' },
+  { value: '99.9%', label: '8.77 h / year, 43.8 min / month' },
+  { value: '99.95%', label: '4.38 h / year, 21.9 min / month' },
+  { value: '99.99%', label: '52.6 min / year, 4.4 min / month' },
+  { value: '99.999%', label: '5.26 min / year, 26 s / month' },
+]} />
+
+### SLA math
+
+- **Components in series** (all must work): multiply. API 99.9% × database 99.9% × cache 99.9% ≈ **99.7%**.
+- **Components in parallel** (any one is enough): `1 - (1 - a)^n`. Two independent 99% replicas give `1 - 0.01^2 = 99.99%`.
+- **SLI** is the measured signal (share of requests under 300 ms that return 2xx). **SLO** is your internal target (99.9% over 30 days). **SLA** is the contract with penalties, usually looser than the SLO.
+- **Error budget** = `1 - SLO`. At 99.9%, you may "spend" 43 minutes a month on incidents, risky deploys and experiments. When it is used up, you slow down releases.
+
+```mermaid
+%% Series lowers availability, redundancy raises it
+flowchart LR
+  subgraph Series["Series: 0.999 x 0.999 x 0.999 = 99.7%"]
+    direction LR
+    A1["API 99.9%"] --> B1["DB 99.9%"] --> C1["Cache 99.9%"]
+  end
+  subgraph Parallel["Parallel: 1 - 0.01 x 0.01 = 99.99%"]
+    direction LR
+    LB{{"LB"}} --> R1["Replica A 99%"]
+    LB --> R2["Replica B 99%"]
+  end
+```
+
+The parallel formula assumes **independent** failures. Two replicas sharing a rack, a region, a config push or a bug fail together, so real numbers are lower.
+
+## Trade-offs between the three
+
+| Technique | Latency | Throughput | Availability | Notes |
+| --- | --- | --- | --- | --- |
+| Batching | Worse per item | Much better | Neutral | Tune batch size and max wait (Kafka `linger.ms`) |
+| Caching | Much better on hits | Better | Better for reads | Stale data, cold-start misses |
+| Synchronous replication | Worse for writes | Neutral or worse | Better | No data loss on failover |
+| Asynchronous replication | Neutral | Better | Better | May lose recent writes on failover |
+| Retries | Worse in the tail | Worse under overload | Better for transient errors | Use backoff, jitter and retry budgets |
+| Timeouts and load shedding | Better in the tail | Protects goodput | Better overall | Some requests fail fast on purpose |
+
+<ProsCons
+  pros={[
+    'Percentiles show what real users feel, unlike averages',
+    "Little's law turns latency and traffic into a concurrency and capacity number",
+    'Nines and error budgets turn reliability into a shared, measurable target',
+    'Knowing the knee lets you size fleets and set auto-scaling thresholds sensibly',
+  ]}
+  cons={[
+    'Optimising one metric often costs another: batching hurts latency, replication hurts write speed',
+    'Percentiles cannot be averaged across servers; you need histograms',
+    'Each extra nine costs far more than the last in money and complexity',
+    'Availability math is only as good as the independence assumption behind it',
+  ]}
+/>
+
+## Best practices
+
+- Record latency as **histograms** (HdrHistogram, Prometheus histograms) and report p50, p95, p99 per endpoint.
+- Measure from the **client side** too; server-side timing misses DNS, TLS and queueing in front of the server.
+- Watch for **coordinated omission**: load tools that wait for a slow response before sending the next request under-report the tail.
+- Keep utilisation below the knee and scale on queue depth or concurrency, not only CPU.
+- Set timeouts on every network call, smaller than the caller's own timeout.
+- Define SLOs per user journey (login, checkout), not per machine.
+
+## Real-world examples
+
+<Callout type="example">
+- **Amazon DynamoDB** advertises single-digit millisecond latency at any scale, and its SLA is 99.99% for regional tables and 99.999% for global tables.
+- **Google SRE** popularised SLOs and error budgets: if a service burns its budget, launches pause until reliability recovers.
+- **Kafka** reaches very high throughput by batching and compressing records; producers trade a few milliseconds (`linger.ms`) for much larger batches.
+- **Search engines** use hedged and tied requests across replicas to keep p99 low despite fan-out to thousands of shards.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **HTTP/3 over QUIC** is now widely supported by browsers, CDNs and cloud load balancers, saving a round trip on new connections and avoiding TCP head-of-line blocking on lossy mobile networks.
+- **Post-quantum key exchange** (hybrid `X25519MLKEM768`) became the default in Chrome and at major CDNs during 2024-2025. It makes the TLS ClientHello larger, which engineers had to check against middleboxes and packet sizes.
+- **Interaction to Next Paint (INP)** replaced First Input Delay as a Core Web Vital in March 2024, shifting attention to how fast pages respond to every click, not just the first.
+- **OpenTelemetry** has become the common standard for traces and metrics, and added profiling as a new signal, so latency can be followed from a span down to the function that was slow.
+- **Cell-based architecture** and stricter **error budgets** are now common practice at large cloud providers to limit the blast radius of failures and protect availability.
+</Callout>
+
+## Comparison with related concepts
+
+| | Latency | Throughput | Bandwidth | Availability |
+| --- | --- | --- | --- | --- |
+| Unit | ms | requests/s, MB/s | bits/s | % of time or requests |
+| Question | How long does one take? | How many per second? | How big is the pipe? | How often does it work? |
+| Typical fix | Cache, move closer, fewer hops | Scale out, batch, parallelise | Bigger links, compression | Redundancy, failover, isolation |
+
+## Analogy
+
+<Callout type="analogy">
+A **highway**: latency is how long your one car takes to get from A to B; throughput is how many cars pass a point per hour; bandwidth is the number of lanes; availability is how often the road is open. Near rush hour (high utilisation), adding a few more cars causes a jam and travel time explodes: that is the queueing knee.
+</Callout>
+
+## Interview questions
+
+<QA q="Why do we report p99 latency instead of the average?">
+The average hides outliers and is pulled around by a few huge values. Percentiles describe real experience: p50 is the typical user, p99 the worst 1%. At scale the tail dominates: with fan-out to many services or many requests per page, almost every user hits the p99 of something. Percentiles also cannot be averaged across hosts, so collect histograms and compute percentiles from the merged data.
+</QA>
+
+<QA q="State Little's law and use it to size a service.">
+`L = λ × W`: concurrency equals arrival rate times time in system. With 5,000 RPS at a peak and 80 ms latency, `L = 5000 × 0.08 = 400` requests in flight. If one instance comfortably handles 40 concurrent requests, you need 10 instances, plus headroom for failures and spikes (say 14 to 15). It also sizes pools: 400 concurrent requests each holding a database connection needs around 400 connections or a smaller pool with queueing.
+</QA>
+
+<QA q="What happens to latency as a server approaches 100% utilisation?">
+Queueing delay grows non-linearly. In a simple queue, time in system is service time divided by `1 - utilisation`: 2x at 50%, 10x at 90%, unbounded near 100%. Past the knee, timeouts and client retries add even more load, so throughput can collapse. Keep utilisation around 50-70%, scale early, and shed load or apply backpressure instead of queueing forever.
+</QA>
+
+<QA q="Your service depends on three services, each 99.9% available. What is your availability?">
+In series, multiply: `0.999^3 ≈ 0.997`, about 99.7%, or roughly 26 hours of downtime a year. To do better: make calls optional with fallbacks (graceful degradation), cache responses, call dependencies asynchronously, or add redundancy so each dependency is effectively more available. Your SLO cannot be higher than the product of your hard dependencies.
+</QA>
+
+<QA q="How do batching and caching affect latency and throughput?">
+**Batching** groups many items into one operation, cutting per-item overhead (fsyncs, network round trips), so throughput rises a lot. Each item may wait for the batch to fill, so latency rises; bound it with a maximum wait. **Caching** improves both on hits: lower latency and fewer backend calls, so the backend can serve more. The costs are staleness, memory and a thundering herd on cold start or expiry.
+</QA>
+
+<QA q="What are SLI, SLO, SLA and an error budget?">
+- **SLI**: a measured indicator, such as the share of requests answered with 2xx in under 300 ms.
+- **SLO**: the internal target for that SLI, such as 99.9% over 28 days.
+- **SLA**: an external contract, usually looser than the SLO, with credits or penalties.
+- **Error budget**: `1 - SLO`, the amount of failure allowed. Teams spend it on releases and experiments and freeze risky changes when it runs out.
+</QA>
+
+<QA q="How would you reduce tail latency in a fan-out service?">
+- **Hedged requests**: after the p95 time, send a duplicate to another replica and take the first answer.
+- **Tight timeouts with partial results**: return what arrived and mark the response as partial.
+- **Reduce fan-out**: bigger shards, pre-aggregated results, caching.
+- **Fix sources of variance**: GC tuning, isolating noisy neighbours, avoiding synchronised background jobs.
+- **Load-aware routing**: least-request or power-of-two-choices balancing to avoid slow or busy hosts.
+</QA>
+
+<QA q="Is high throughput the same as low latency?">
+No. A system can move huge volumes slowly (a batch pipeline, a truck full of disks) or answer one request fast while handling few in parallel. They are linked by Little's law through concurrency: throughput equals concurrency divided by latency. Techniques like batching raise throughput at the cost of latency, while caching and moving closer to users mainly cut latency.
+</QA>
+
+<Callout type="key">
+Measure **latency as percentiles**, size **throughput with Little's law** and keep utilisation below the knee, and express **availability in nines** with series and parallel math. In interviews, state the target numbers first (p99 under 200 ms, 10K RPS, 99.95%), then show which design choices hit each one and what they cost the others.
+</Callout>

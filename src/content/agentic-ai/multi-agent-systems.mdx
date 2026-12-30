@@ -1,0 +1,466 @@
+export const meta = {
+  title: 'Multi-agent Systems',
+  summary: 'Supervisor and hierarchical agents, handoffs and swarms, debate, blackboards, sub-agents with isolated context, agent-to-agent protocols like A2A, coordination costs, failure propagation and budget limits.',
+  level: 'Advanced',
+  tags: ['multi-agent', 'supervisor', 'hierarchical agents', 'handoffs', 'swarm', 'debate', 'blackboard', 'sub-agents', 'A2A', 'agent cards', 'coordination', 'budgets'],
+  order: 5,
+};
+
+<Callout type="tldr">
+A **multi-agent system** splits one job across several LLM-driven agents, each with its own prompt, tools and context window, coordinated by a **topology**: a supervisor that delegates, peers that hand off control, debaters that critique each other, or workers that share a blackboard. The main real benefit is **context isolation and parallelism**: a sub-agent can read 200 pages and return one paragraph. The main cost is **coordination**: more tokens, more latency, and errors that propagate between agents. Use it when the work is genuinely parallel or needs separate expertise and permissions, cap every run with **budgets**, and prefer a single agent with good tools until you can show multi-agent wins on your evals.
+</Callout>
+
+## Definition
+
+- **Agent**: an LLM in a loop that decides which tool to call next, observes the result and continues until it reaches a goal or a limit (see [AI Agents](#/agentic-ai/ai-agents)).
+- **Multi-agent system (MAS)**: two or more agents that cooperate on one task, each with its own **instructions**, **tool set**, **context window** and often its own **model**.
+- **Topology**: the communication structure between agents: who can talk to whom, who decides what happens next, and who owns the final answer.
+- **Sub-agent**: an agent invoked by another agent as if it were a tool. It receives a task description, works in a fresh context and returns a compact result.
+- **Handoff**: transferring control of a conversation from one agent to another, together with the relevant state.
+- **Agent-to-agent protocol**: a wire format for agents built by different teams or vendors to discover each other and exchange tasks, for example Google's open **A2A** protocol.
+
+A multi-agent system is a **distributed system whose nodes are non-deterministic**. Everything you know about distributed systems (timeouts, retries, partial failure, idempotency, observability) applies, plus a new problem: nodes can be confidently wrong.
+
+## Why it matters
+
+- **Context windows are finite and attention degrades**: one agent that reads every file, web page and tool output fills its context with noise. Sub-agents keep the orchestrator's context small and focused.
+- **Parallelism**: research across ten sources, or reviewing twenty files, can run concurrently and cut wall-clock time.
+- **Separation of concerns**: a billing agent and a technical support agent need different tools, prompts and permissions. Splitting them limits blast radius, which also helps [Agent Security](#/agentic-ai/agent-security).
+- **Team ownership**: in large organisations different teams build different agents. A protocol lets them compose without sharing a codebase.
+- **But it often hurts**: many teams report that a multi-agent prototype was slower, more expensive and less reliable than one well-prompted agent. Knowing when not to use it is the senior-level answer.
+
+## How it works
+
+### The building blocks
+
+Every multi-agent design answers the same four questions:
+
+1. **Routing**: who decides which agent acts next? A supervisor LLM, deterministic code, or the current agent via a handoff tool.
+2. **State**: what does each agent see? The full shared history, a filtered view, or only a task brief.
+3. **Termination**: who decides the job is done, and what stops an endless loop?
+4. **Aggregation**: how are partial results combined into one answer, and who checks them?
+
+### Supervisor (orchestrator and workers)
+
+A **supervisor** agent receives the user request, breaks it into sub-tasks, delegates each to a **worker** agent and synthesises the results. Workers never talk to each other; all traffic goes through the supervisor. This is the most common production topology because it has one place for control, logging and budgets.
+
+```mermaid
+flowchart TB
+  U(["User"]) --> S["Supervisor agent"]
+  S -->|"task brief"| R["Research worker"]
+  S -->|"task brief"| C["Code worker"]
+  S -->|"task brief"| D["Data worker"]
+  R -->|"summary"| S
+  C -->|"diff + tests"| S
+  D -->|"table"| S
+  R --> W[("Web search")]
+  C --> SB["Code sandbox"]
+  D --> DB[("Warehouse SQL")]
+  S --> A(["Final answer"])
+```
+
+The supervisor exposes each worker as a **tool** with a clear description, so delegation is just tool calling (see [Tool Calling and MCP](#/agentic-ai/tool-calling-mcp)):
+
+```python
+from dataclasses import dataclass
+
+@dataclass
+class Budget:
+    max_tokens: int
+    max_tool_calls: int
+    max_seconds: float
+
+async def delegate(worker: str, task: str, budget: Budget) -> dict:
+    """Run a sub-agent in a fresh context and return a compact result."""
+    agent = WORKERS[worker]                      # own prompt, tools, model
+    result = await agent.run(
+        messages=[{"role": "user", "content": task}],   # task brief only, no parent history
+        budget=budget,
+    )
+    return {
+        "worker": worker,
+        "status": result.status,                 # ok, partial, failed, budget_exceeded
+        "summary": result.final_text[:4000],     # cap what flows back to the parent
+        "evidence": result.citations,
+        "cost_usd": result.cost_usd,
+    }
+
+SUPERVISOR_TOOLS = [
+    {
+        "name": "delegate",
+        "description": "Send a self-contained sub-task to a specialist. Include goal, inputs, "
+                       "constraints and the exact output format you need back.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "worker": {"enum": ["research", "code", "data"]},
+                "task": {"type": "string"},
+            },
+            "required": ["worker", "task"],
+        },
+    }
+]
+```
+
+Two details matter more than the framework: the **task brief** must be self-contained (the worker cannot see what the supervisor saw), and the **return value** must be compact and structured, otherwise the supervisor's context fills up anyway.
+
+### Hierarchical teams
+
+When one supervisor has too many workers, its tool list and decisions get unreliable. A **hierarchy** adds middle managers: a top supervisor delegates to team leads (research team, engineering team), each of which supervises its own workers. This mirrors an org chart and scales the number of agents, but every level adds latency, tokens and another chance to lose information in summarisation. Two levels is common; more than three is rare and hard to debug.
+
+### Handoffs and swarms
+
+In a **handoff** topology there is no central boss. The active agent owns the conversation and can call a `transfer_to_X` tool that passes control (and the conversation state) to another agent. The OpenAI Agents SDK and its predecessor Swarm popularised this pattern, and LangGraph supports it as a swarm-style graph.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Triage
+  Triage --> Billing: transfer_to_billing
+  Triage --> TechSupport: transfer_to_tech
+  Billing --> Refunds: transfer_to_refunds
+  TechSupport --> Billing: billing question found
+  Refunds --> Human: amount over limit
+  Billing --> [*]: resolved
+  TechSupport --> [*]: resolved
+  Refunds --> [*]: refund issued
+  Human --> [*]
+```
+
+Handoffs fit **customer support** and other conversational flows where one specialist at a time should talk to the user. They are cheaper than a supervisor (no extra synthesis call each turn) but harder to control: you need rules against ping-pong (A hands to B, B hands back to A) and a maximum number of handoffs per conversation.
+
+### Debate and critique
+
+Several agents (or several samples of the same model) answer independently, then read each other's answers and revise over a few rounds. A **judge** or a vote picks the final answer. Research on multi-agent debate has reported accuracy gains on reasoning and factuality tasks, but costs grow roughly with agents times rounds, and agents tend to converge on a confident majority even when it is wrong. A cheaper and often equally useful variant is **generator plus critic**: one agent drafts, another with a checklist reviews, the first revises once.
+
+### Blackboard
+
+Agents do not message each other directly. They read from and write to a shared **blackboard** (a structured store: task list, facts found, open questions, partial results). A controller, or the agents themselves, pick up work whose preconditions are met. This is an old AI architecture that maps well onto a database table plus a queue. It decouples agents in time, makes progress visible and recoverable, and makes it easy to add a new specialist. The risk is contention and inconsistent writes, so treat the blackboard like any shared state: versioned rows, optimistic concurrency, and append-only facts with provenance.
+
+### Specialised sub-agents with isolated context
+
+The most valuable pattern in practice is not a society of agents, but **context isolation**:
+
+- The parent sends a narrow brief: "Find all call sites of `chargeCard` and report file, line and whether it is inside a retry loop."
+- The sub-agent burns 80,000 tokens grepping and reading files in its own context.
+- It returns 600 tokens of structured findings. The parent never sees the noise.
+
+Coding agents (for example Claude Code's sub-agents) and deep-research products use this pattern. It improves the parent's reasoning quality because its context stays clean, and it enables **parallel fan-out**. The trade-off is lost nuance: the parent only knows what the sub-agent chose to report, so ask for evidence (paths, URLs, quotes) rather than conclusions alone.
+
+### Shared versus isolated state
+
+| Design | What each agent sees | Strength | Weakness |
+| --- | --- | --- | --- |
+| Shared transcript | Every message from every agent | Full context, simple | Context bloat, agents distracted by irrelevant turns |
+| Task brief only | The brief from its caller | Clean, cheap, parallel | Brief may omit something important |
+| Filtered view | Relevant slice chosen by code | Balanced | Needs careful engineering per agent |
+| Blackboard | Structured shared store | Durable, observable, decoupled | Concurrency and schema design |
+
+### Agent-to-agent protocols (A2A)
+
+Inside one codebase, agents are just functions. Across teams and vendors you need a protocol. **A2A (Agent2Agent)**, introduced by Google and later donated to the Linux Foundation, is an open protocol for this. Its core concepts are stable and worth knowing:
+
+- **Agent Card**: a JSON document, conventionally served at a well-known URL, describing the agent: name, description, endpoint, supported **skills**, input and output modes, and authentication requirements. It is the discovery mechanism.
+- **Task**: the unit of work. A client agent sends a message that creates a task; the task moves through states such as submitted, working, input-required, completed, failed or canceled.
+- **Messages and parts**: turns between the agents, made of typed parts (text, files, structured data).
+- **Artifacts**: the outputs a task produces.
+- **Transport**: JSON-RPC over HTTP, with streaming updates via Server-Sent Events and push notifications (webhooks) for long-running tasks.
+
+A simplified agent card:
+
+```json
+{
+  "name": "Invoice Reconciliation Agent",
+  "description": "Matches supplier invoices against purchase orders and flags mismatches.",
+  "url": "https://agents.example.com/invoice-recon/a2a",
+  "version": "1.4.0",
+  "capabilities": { "streaming": true, "pushNotifications": true },
+  "defaultInputModes": ["text", "application/pdf"],
+  "defaultOutputModes": ["application/json"],
+  "skills": [
+    {
+      "id": "reconcile",
+      "name": "Reconcile invoice",
+      "description": "Given an invoice PDF and PO number, return matched lines and discrepancies."
+    }
+  ],
+  "securitySchemes": { "oauth": { "type": "oauth2" } }
+}
+```
+
+**A2A versus MCP**: MCP connects an agent to **tools and data** (the agent stays in control and calls functions). A2A connects an agent to **another agent** that is opaque, has its own reasoning and may take minutes or ask for more input. They are complementary: an A2A agent often uses MCP internally.
+
+### A supervisor run, end to end
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant S as Supervisor
+  participant R1 as Research A
+  participant R2 as Research B
+  participant V as Verifier
+  U->>S: Compare vendors X and Y for SOC 2 and pricing
+  S->>S: plan 2 parallel sub-tasks, budget 60k tokens each
+  par fan-out
+    S->>R1: brief vendor X with output schema
+    S->>R2: brief vendor Y with output schema
+  end
+  R1-->>S: findings with 6 citations
+  R2-->>S: status partial, pricing page blocked
+  S->>V: check claims against citations
+  V-->>S: 1 unsupported claim removed
+  S-->>U: comparison table with gaps marked
+```
+
+<Walkthrough
+  title="Supervisor fan-out with budgets and a verifier"
+  height={400}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'analyst', x: 8, y: 50, kind: 'user' },
+    { id: 'sup', label: 'Supervisor', sub: 'plans and merges', x: 34, y: 50, kind: 'service' },
+    { id: 'wa', label: 'Worker A', sub: 'fresh context', x: 64, y: 16, kind: 'worker' },
+    { id: 'wb', label: 'Worker B', sub: 'fresh context', x: 64, y: 84, kind: 'worker' },
+    { id: 'web', label: 'Web and docs', sub: 'untrusted content', x: 92, y: 50, kind: 'external' },
+    { id: 'ledger', label: 'Budget ledger', sub: 'tokens, calls, time', x: 34, y: 12, kind: 'db' },
+    { id: 'ver', label: 'Verifier', sub: 'checks citations', x: 34, y: 88, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'user', to: 'sup', label: 'compare vendors X and Y', detail: 'The supervisor decides the task splits cleanly into two independent research jobs, so parallel workers are worth the overhead.' },
+    { from: 'sup', to: 'ledger', label: 'reserve 120k tokens, 40 tool calls', detail: 'The whole run gets a budget, and each worker gets a slice. The ledger is checked before every model and tool call.' },
+    { from: 'sup', to: 'wa', label: 'brief: vendor X, JSON schema', detail: 'The brief is self-contained: goal, constraints, sources to prefer, and the exact output shape. Worker A does not see the user conversation.' },
+    { from: 'sup', to: 'wb', label: 'brief: vendor Y, JSON schema', detail: 'Sent at the same time. Wall-clock time is roughly the slower worker, not the sum.' },
+    { from: 'wa', to: 'web', label: '14 searches, 9 pages read', detail: 'About 70k tokens of raw pages stay inside Worker A. Only structured findings with URLs will go back.' },
+    { from: 'wb', to: 'sup', label: 'status: partial, pricing blocked', tone: 'warn', detail: 'Worker B hit its tool-call limit after the pricing page refused access. It reports partial results honestly instead of guessing.' },
+    { from: 'wa', to: 'sup', label: 'findings + 6 citations', tone: 'ok', detail: 'Compact output keeps the supervisor context small, so its synthesis step reasons over 2k tokens instead of 140k.' },
+    { from: 'sup', to: 'ver', label: 'verify claims vs citations', detail: 'A separate checker with a narrow prompt flags one claim that no cited source supports. It is removed before the answer is written.' },
+    { from: 'sup', to: 'user', label: 'table with gaps marked', tone: 'ok', detail: 'The answer states what is unknown. Total cost and per-worker cost are logged for evals and cost attribution.' },
+  ]}
+/>
+
+## Coordination costs
+
+Every extra agent adds overhead that a single agent does not pay:
+
+- **Token multiplication**: briefs, summaries, synthesis and re-reading. Anthropic has written that its multi-agent research system used many times more tokens than a single chat interaction, which was worth it only for high-value, parallelisable research.
+- **Latency**: each delegation is at least one extra model round trip. Sequential chains of agents add up quickly.
+- **Information loss**: each summary drops detail. Two levels of summarisation can lose the one fact that mattered.
+- **Inconsistent decisions**: parallel workers make choices that conflict (two code agents editing the same file with different assumptions).
+- **Debugging difficulty**: a bad final answer can originate in any agent, so you need traces across agents (see [LLMOps and Observability](#/agentic-ai/llmops-observability)).
+
+<KeyNumbers items={[
+  { value: '1 + N + 1', label: 'minimum model calls for supervisor fan-out: plan, N workers, synthesise' },
+  { value: '~0.9^5', label: 'if each of 5 chained agents is 90% reliable, the chain is roughly 59% reliable' },
+  { value: '3 to 7', label: 'workers a single supervisor handles reliably before a hierarchy or routing code helps (rule of thumb)' },
+  { value: 'agents x rounds', label: 'how debate cost scales, so 3 agents and 3 rounds is about 9 answer calls plus a judge' },
+  { value: '2 to 5 KB', label: 'rule-of-thumb cap on what a sub-agent returns to its parent, to protect parent context' },
+]} />
+
+## When multi-agent helps versus hurts
+
+| Situation | Multi-agent helps? | Why |
+| --- | --- | --- |
+| Broad research across many independent sources | Yes | Parallel, context-heavy, results combine cleanly |
+| Large codebase exploration before an edit | Yes, as sub-agents | Isolates noisy search, parent keeps a clean plan |
+| Support with distinct domains and permissions | Yes, as handoffs | Each specialist has fewer tools and narrower access |
+| Writing one coherent document or one code change | Usually no | Needs a single consistent view, splitting causes conflicts |
+| Tightly coupled steps where each depends on the last | No | No parallelism, only extra latency and loss |
+| Low-value, high-volume requests | No | Token multiplication kills unit economics |
+| Tasks a deterministic workflow can do | No | Use [Agent Workflow Patterns](#/agentic-ai/agent-workflow-patterns) instead |
+
+A good test: if you could not explain to a human manager why this job needs a team rather than one competent person with good tools, it probably does not need multiple agents.
+
+## Failure propagation
+
+In a multi-agent system errors are rarely loud. They travel:
+
+- **Hallucination laundering**: a worker invents a fact, the supervisor summarises it confidently, the verifier never sees the source. By the final answer it looks authoritative.
+- **Cascading retries**: a supervisor retries a failing worker, which retries its tool, which retries its API. Without coordinated limits one bad dependency multiplies load.
+- **Loops**: agents hand work back and forth or a supervisor keeps re-delegating a task that cannot be solved.
+- **Prompt injection spreading**: a web page tells Worker A to write instructions into its summary; the supervisor, which has more powerful tools, follows them. Treat sub-agent output as **untrusted data** if the sub-agent read untrusted content.
+- **Partial failure**: one of five workers fails and the supervisor fills the gap by guessing.
+
+Defences borrowed from distributed systems:
+
+- **Structured status** on every result (`ok`, `partial`, `failed`, `budget_exceeded`) so the parent cannot mistake failure for an empty answer.
+- **Evidence over assertions**: require citations, file paths or tool outputs, and verify them in code where possible.
+- **Retry budgets** at one layer only, with backoff, as in [Resilience Patterns](#/architecture-ops/resilience-patterns).
+- **Circuit breakers** around flaky workers and tools.
+- **Durable checkpoints** so a failed worker can be retried without rerunning the whole run (see [Durable Agents](#/agentic-ai/durable-agents)).
+
+## Budget limits
+
+Agents are loops with a credit card. Every run needs hard limits enforced **in code**, not in the prompt:
+
+```typescript
+type Limits = { maxTokens: number; maxToolCalls: number; maxDepth: number; maxHandoffs: number; deadlineMs: number };
+
+class RunBudget {
+  private tokens = 0;
+  private calls = 0;
+  constructor(private limits: Limits, private startedAt = Date.now()) {}
+
+  child(share: number, depth: number): Limits {
+    if (depth >= this.limits.maxDepth) throw new Error('max delegation depth reached');
+    return {
+      ...this.limits,
+      maxTokens: Math.floor((this.limits.maxTokens - this.tokens) * share),
+      maxToolCalls: Math.floor((this.limits.maxToolCalls - this.calls) * share),
+      deadlineMs: this.remainingMs(),
+    };
+  }
+
+  charge(tokens: number, toolCalls = 0) {
+    this.tokens += tokens;
+    this.calls += toolCalls;
+    if (this.tokens > this.limits.maxTokens) throw new BudgetExceeded('tokens');
+    if (this.calls > this.limits.maxToolCalls) throw new BudgetExceeded('tool_calls');
+    if (this.remainingMs() <= 0) throw new BudgetExceeded('deadline');
+  }
+
+  remainingMs() { return this.limits.deadlineMs - (Date.now() - this.startedAt); }
+}
+class BudgetExceeded extends Error {}
+```
+
+- **Hierarchical budgets**: a child can never get more than what remains in its parent.
+- **Depth limit**: stops sub-agents spawning sub-agents forever.
+- **Handoff limit**: stops ping-pong in swarms.
+- **Deadline propagation**: like gRPC deadlines, the remaining time flows down to every call.
+- **Graceful exhaustion**: on budget exceeded, return the best partial answer with a clear status rather than an error page.
+- **Per-tenant quotas** in the [LLM Gateway](#/agentic-ai/llm-gateway) as a final backstop.
+
+## Variants at a glance
+
+| Topology | Control | Best for | Main risk |
+| --- | --- | --- | --- |
+| Supervisor and workers | Central LLM | Parallel research, multi-tool tasks | Supervisor becomes bottleneck, extra synthesis cost |
+| Hierarchical | Tree of supervisors | Many specialists, large tasks | Latency and summarisation loss per level |
+| Handoffs and swarm | Current agent | Conversational routing, support | Ping-pong, unclear ownership |
+| Debate | Rounds plus judge | Hard reasoning, high-stakes answers | Cost, convergence on wrong majority |
+| Generator and critic | Two roles, fixed loop | Quality improvement on drafts | Critic too lenient or too harsh |
+| Blackboard | Shared store | Long-running, many contributors | Contention and inconsistent state |
+| Sub-agents as tools | Parent agent | Context isolation, fan-out | Lost nuance in summaries |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Context isolation keeps each agent focused and the orchestrator context small',
+    'Parallel fan-out cuts wall-clock time on independent sub-tasks',
+    'Specialists can use different models, prompts, tools and permissions',
+    'Smaller tool sets per agent improve tool selection accuracy',
+    'Teams can own and evolve agents independently behind a protocol such as A2A',
+  ]}
+  cons={[
+    'Token cost often several times higher than a single agent',
+    'Extra latency for every delegation and synthesis step',
+    'Errors and injected instructions propagate silently between agents',
+    'Harder to debug, evaluate and reproduce',
+    'Coordination bugs: loops, ping-pong, conflicting parallel edits',
+  ]}
+/>
+
+## When to use and when not to
+
+- **Use** when sub-tasks are independent and context-heavy (research, codebase search, document review at scale).
+- **Use** when different steps need different permissions or data, so splitting reduces blast radius.
+- **Use** across team or vendor boundaries, where an agent is a product owned by someone else.
+- **Avoid** as a first design. Start with one agent and good tools, measure, then split where evals show a gain.
+- **Avoid** for tightly coupled work that needs one consistent mental model, such as a single refactor.
+- **Avoid** "role-play" teams (CEO agent, PM agent, engineer agent) whose roles add tokens but no new information or tools.
+
+## Best practices
+
+- **Write briefs like you would for a contractor**: goal, inputs, constraints, definition of done and output schema.
+- **Return structured results** with status, evidence and cost, and cap their size.
+- **Give each agent the fewest tools** it needs, with its own scoped credentials.
+- **Enforce budgets, depth and deadlines in code**, and propagate them down the tree.
+- **Prefer deterministic routing** (code, classifiers) where the decision is easy, and reserve LLM routing for ambiguous cases.
+- **Trace every agent** with one trace ID across delegations, using OpenTelemetry-style spans.
+- **Evaluate the system and each agent** separately, so you know which one regressed (see [Agent Evals](#/agentic-ai/agent-evals)).
+- **Checkpoint between agents** so a failure in one worker does not restart the run.
+- **Treat outputs from agents that touched untrusted content as untrusted input.**
+
+## Common pitfalls
+
+- **Multi-agent by default** because a framework makes it easy, without a baseline single agent to compare against.
+- **Leaky briefs**: the worker lacks context the supervisor assumed it had, and confidently solves the wrong problem.
+- **Unbounded fan-out**: a supervisor decides to spawn 50 workers for a simple question.
+- **Shared mutable state without concurrency control**, so parallel agents overwrite each other.
+- **Retries at every layer**, multiplying cost and load during an outage.
+- **No termination condition** other than the model saying it is done.
+
+## Real-world examples
+
+<Callout type="example">
+- **Deep research products** from several AI labs use an orchestrator that spawns parallel search sub-agents and then writes a cited report. Anthropic has published an engineering write-up of this design for Claude's research feature, including its token cost trade-offs.
+- **Coding agents** such as Claude Code use sub-agents for codebase exploration so the main agent keeps a clean context.
+- **Customer support platforms** commonly use a triage agent that hands off to billing, technical and account specialists, with escalation to a human.
+- **Frameworks**: LangGraph (supervisor and swarm patterns as graphs), the OpenAI Agents SDK (handoffs), Microsoft AutoGen and CrewAI (role-based teams), and Google's Agent Development Kit, which supports A2A.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Agent interoperability protocols**: A2A for agent-to-agent and MCP for agent-to-tool have become the common vocabulary. Expect agent cards, task lifecycles and OAuth-based auth to show up in enterprise designs.
+- **Sub-agents as a first-class feature** in coding and research tools, with per-sub-agent tool permissions and models.
+- **A shift in advice**: practitioner write-ups increasingly warn against splitting tightly coupled tasks across agents, and recommend context engineering and isolation over role-play teams.
+- **Cheaper small models as workers** with a stronger model as supervisor, to control cost.
+- **Agent registries and gateways** inside enterprises that catalogue internal agents, their cards, owners and permissions.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Single agent', tagline: 'One loop, many tools', points: ['One context, consistent view', 'Cheapest and easiest to debug', 'Context fills up on big tasks', 'Default starting point'] },
+  { title: 'Workflow', tagline: 'Code decides the steps', points: ['Deterministic control flow with LLM steps', 'Predictable cost and latency', 'Less flexible for open-ended tasks', 'See agent workflow patterns'] },
+  { title: 'Multi-agent', tagline: 'Several loops coordinating', points: ['Context isolation and parallelism', 'Separate permissions per specialist', 'Higher cost, latency and failure surface', 'Needs budgets, tracing and protocols'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A multi-agent system is a **consulting team**. A partner (supervisor) scopes the job and sends analysts (workers) off with written briefs. Each analyst reads a stack of reports in their own office and comes back with a one-page memo, so the partner never drowns in paper. It works well for big, separable research. It works badly when the job is writing one tight paragraph, because now four people are arguing over commas and billing hours. And if an analyst makes something up, the partner's polished slide deck makes the error look official.
+</Callout>
+
+## Interview questions
+
+<QA q="When would you choose a multi-agent design over a single agent?">
+When the task has **independent, context-heavy sub-tasks** that benefit from parallelism (broad research, scanning many files), when steps need **different tools or permissions** that should not be combined in one agent, or when agents are owned by **different teams** and must compose over a protocol. I would start with a single agent baseline and an eval set, then split only where the eval shows better quality or latency at acceptable cost. I would avoid it for tightly coupled work such as one code change or one coherent document.
+</QA>
+
+<QA q="Explain the supervisor pattern and its main failure modes.">
+A supervisor receives the request, plans sub-tasks, delegates each to a worker via a tool call with a self-contained brief, and synthesises structured results. Failure modes: the supervisor becomes a **bottleneck** and adds a model call per turn; **leaky briefs** cause workers to solve the wrong problem; **unbounded fan-out** explodes cost; **summaries lose detail**; and a worker's **hallucination or injected instruction** is laundered into the final answer. Mitigations are output schemas with status and evidence, budgets and depth limits, a verifier step, and tracing across all agents.
+</QA>
+
+<QA q="How do handoffs differ from supervisor delegation?">
+With delegation the supervisor **keeps control** and the worker returns a result. With a handoff, control of the conversation **moves** to another agent, which then talks to the user directly. Handoffs are cheaper (no synthesis step) and natural for support flows, but you lose a central point of control. You need a cap on handoffs, rules against ping-pong, clear ownership of state passed between agents, and an escalation path to a human.
+</QA>
+
+<QA q="What is context isolation and why is it the main benefit of sub-agents?">
+Each sub-agent works in a **fresh context window** containing only its brief and its own tool outputs. It can consume tens of thousands of tokens of noisy search results and return a few hundred tokens of findings. The parent's context stays small and relevant, which improves its reasoning, and sub-agents can run in parallel. The cost is that the parent only knows what the sub-agent reported, so the return format should include evidence such as file paths, URLs or quotes.
+</QA>
+
+<QA q="What is A2A and how does it relate to MCP?">
+A2A is an open agent-to-agent protocol. Agents publish an **Agent Card** (name, skills, endpoint, input and output modes, auth) for discovery. A client agent creates a **task** by sending a message; the task moves through states such as working, input-required, completed or failed, and produces **artifacts**. It runs over JSON-RPC on HTTP with streaming and push notifications for long tasks. MCP connects an agent to tools and data it controls; A2A connects it to another autonomous agent that is opaque and may run for a long time. They are complementary.
+</QA>
+
+<QA q="How do errors propagate in multi-agent systems and how do you contain them?">
+Errors propagate quietly: a fabricated fact is summarised confidently, retries cascade across layers, agents loop, and prompt injection from a web page travels from a low-privilege reader to a high-privilege actor. Contain them with **structured statuses**, **evidence requirements** verified in code, **retries at one layer** with backoff, **circuit breakers**, **budgets and depth limits**, **checkpoints** for partial recovery, and by treating outputs from agents that read untrusted content as untrusted data that cannot trigger privileged actions without checks.
+</QA>
+
+<QA q="How would you enforce cost limits in a hierarchical agent system?">
+A **run-level budget** (tokens, tool calls, wall-clock deadline, dollars) is created at the root and recorded in a ledger. Every delegation carves out a **child budget** that cannot exceed what remains, along with a **depth limit**. Every model and tool call charges the ledger before or after executing, and exceeding the budget raises a typed error that the agent handles by returning a partial result. Deadlines propagate down like gRPC deadlines. The LLM gateway enforces per-tenant quotas as a backstop, and costs are attributed per run, agent and tenant.
+</QA>
+
+<QA q="Does multi-agent debate improve accuracy? What are the trade-offs?">
+Published research has reported gains on some reasoning and factuality tasks when several agents answer, critique each other and revise. Trade-offs: cost scales with agents times rounds, latency grows per round, and agents often converge on a **confident majority** even when wrong, especially if they share the same model and biases. In production a single **generator plus critic** loop with a concrete checklist, or self-consistency voting on short answers, usually gets most of the benefit for less cost. I would only use debate for high-value decisions validated by evals.
+</QA>
+
+<QA q="Two parallel coding agents edited the same file and broke the build. How do you redesign?">
+Options: partition work by **ownership** (each agent gets disjoint files or modules), have workers propose **diffs** that a single integrator agent or deterministic merge step applies, use **optimistic concurrency** (apply only if the file version matches), or run workers in **separate worktrees** and merge with tests as the gate. Often the best answer is to parallelise the **reading and analysis** with sub-agents and keep **writing** in one agent with a consistent plan.
+</QA>
+
+<Callout type="key">
+Multi-agent systems are **distributed systems of unreliable reasoners**. Pick a topology (supervisor, hierarchy, handoffs, debate, blackboard) based on who controls flow and what each agent sees. The biggest real win is **context isolation and parallel fan-out**; the biggest costs are **tokens, latency and silent error propagation**. In interviews, start from a single-agent baseline, justify every split, and show **budgets, depth limits, structured results, verification, tracing and checkpoints**, plus protocols like **A2A** for cross-team agents.
+</Callout>

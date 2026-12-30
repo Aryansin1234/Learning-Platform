@@ -1,0 +1,271 @@
+export const meta = {
+  title: 'Cloud Cost Optimization (FinOps)',
+  summary: 'Make cloud spend visible, cut waste and buy capacity smartly, so engineering teams own cost the same way they own latency.',
+  level: 'Intermediate',
+  tags: ['FinOps', 'rightsizing', 'spot', 'savings plans', 'reserved instances', 'egress', 'NAT gateway', 'tagging', 'FOCUS', 'OpenCost', 'Kubecost'],
+  order: 14,
+};
+
+<Callout type="tldr">
+**FinOps** is the practice of bringing finance, engineering and product together to manage cloud spend. It runs as a loop: **inform** (see who spends what), **optimize** (remove waste, rightsize, buy commitments, use spot) and **operate** (budgets, policies, automation). The goal is not the lowest bill but the best **unit cost**, such as cost per request or per customer, for the reliability and speed you need.
+</Callout>
+
+## Definition
+
+**FinOps** (cloud financial operations) is a discipline and cultural practice, defined by the FinOps Foundation (part of the Linux Foundation), in which teams take ownership of their cloud usage and make cost a trade-off they reason about, alongside performance, reliability and delivery speed.
+
+Cloud pricing is **variable**: every engineer who launches an instance or writes a query is effectively spending money. Without visibility and ownership, spend grows faster than the business.
+
+## Why it matters
+
+- Cloud is often one of the largest costs after salaries for software companies.
+- Industry surveys regularly estimate that a large share of cloud spend, often around a quarter or more, is waste: idle resources, oversized instances, forgotten storage.
+- Architecture decisions decide most of the bill. A chatty cross-AZ design or traffic through a NAT gateway can cost more than the servers.
+- Good unit economics make pricing and growth decisions possible: if each customer costs more to serve than they pay, scale makes things worse.
+
+## The FinOps lifecycle
+
+```mermaid
+%% The FinOps Foundation lifecycle repeats continuously, per team and per service
+flowchart LR
+  I["Inform: allocate costs, showback, forecasts, unit costs"] --> O["Optimize: rightsize, commit, spot, tiering, architecture"]
+  O --> P["Operate: budgets, policies, anomaly alerts, reviews"]
+  P --> I
+```
+
+| Phase | Questions | Typical activities |
+| --- | --- | --- |
+| **Inform** | Who spends what, on what, and is it worth it? | Tagging, cost allocation, showback dashboards, forecasting, unit cost metrics |
+| **Optimize** | Where can we pay less for the same outcome? | Rightsizing, deleting idle resources, commitments, spot, storage tiering, architecture changes |
+| **Operate** | How do we keep it this way? | Budgets and alerts, anomaly detection, policy as code, regular cost reviews, cost in design reviews |
+
+## Main cost drivers
+
+| Driver | What you pay for | Common traps |
+| --- | --- | --- |
+| **Compute** | Instance hours, vCPU and memory, GPU hours, serverless invocations | Oversized instances, dev environments running nights and weekends, idle GPUs |
+| **Storage** | GB-month, IOPS and throughput, snapshots, requests | Old snapshots, unattached volumes, logs kept forever in hot storage |
+| **Data transfer (egress)** | Data leaving the cloud, crossing regions, or crossing AZs | Cross-AZ chatty services, serving downloads without a CDN, cross-region replication of everything |
+| **NAT gateway** | Hourly charge plus a per-GB processing fee (on AWS about 4.5 cents per GB in us-east-1) | Private subnets pulling container images, S3 or DynamoDB traffic through NAT |
+| **Managed services** | Per request, per shard, per GB ingested, per seat | Observability ingest (logs and metrics), over-provisioned databases, idle clusters |
+| **Licences and marketplace** | Per core or per seat software | Paying for licences on oversized instances |
+| **Public IPv4** | AWS charges for every public IPv4 address since February 2024 | Many instances with public IPs that do not need them |
+
+### Data transfer paths
+
+```mermaid
+%% The same bytes cost very different amounts depending on the path
+flowchart LR
+  APP["App in private subnet"] -->|"via NAT: hourly + per-GB fee"| NAT["NAT gateway"]
+  NAT --> S3A[("S3, same region")]
+  APP -->|"via gateway endpoint: no extra fee"| VPCE["S3 gateway endpoint"]
+  VPCE --> S3B[("S3, same region")]
+  APP -->|"cross-AZ: charged each direction"| OTHER["Service in another AZ"]
+  APP -->|"internet egress: most expensive"| NET(["Users on the internet"])
+```
+
+## Optimization levers
+
+### Rightsizing and cleanup
+
+- Compare provisioned size with real use (CPU, memory, network over 2 to 4 weeks). Tools: AWS Compute Optimizer, Azure Advisor, GCP Recommender.
+- Move to newer or cheaper families (for example ARM-based Graviton, Axion or Cobalt instances often give better price-performance).
+- Delete unattached volumes, old snapshots, idle load balancers, unused Elastic IPs and abandoned test environments.
+- Schedule non-production environments to turn off outside working hours.
+
+### Autoscaling
+
+- Scale on demand instead of sizing for peak: auto scaling groups, Kubernetes HPA for pods, Cluster Autoscaler or Karpenter for nodes.
+- Scale to zero where possible: serverless, KEDA on Kubernetes, scheduled scale-down.
+- Watch the floor: minimum replica counts are often set high and never revisited.
+
+### Buying models
+
+| Model | Discount vs on-demand | Commitment | Good for |
+| --- | --- | --- | --- |
+| **On-demand** | None | None | Spiky, new or short-lived workloads |
+| **Spot / preemptible** | Often 60% to 90% | None, but can be reclaimed (AWS gives a 2 minute warning, GCP and Azure about 30 seconds) | Stateless, fault-tolerant work: batch, CI, stateless web tiers, training with checkpoints |
+| **Savings Plans (AWS)** | Up to about 72% | 1 or 3 years of spend per hour | Steady baseline across instance types and services |
+| **Reserved Instances** | Up to about 72% | 1 or 3 years, specific instance attributes | Very stable databases and fixed fleets |
+| **Committed use discounts (GCP)** | Up to roughly 55% to 70% depending on type | 1 or 3 years | Steady baseline on Google Cloud |
+
+```mermaid
+%% Layer purchasing models on top of each other
+flowchart TB
+  P["Peak and spikes: on-demand or spot"] --> M["Variable middle: spot for tolerant workloads"]
+  M --> B["Steady baseline: savings plans, reservations, committed use"]
+```
+
+Commit only to the **steady baseline** you are confident about, and review coverage and utilisation monthly. An unused commitment is pure waste.
+
+### Storage tiering
+
+- Use lifecycle rules to move objects to cheaper classes as they age: for example S3 Standard to Standard-IA after 30 days, to Glacier after 90, delete after a year.
+- **S3 Intelligent-Tiering** or similar automatic tiering helps when access patterns are unknown.
+- Compress and use columnar formats (Parquet) for analytics; you pay for scanned bytes in many query engines.
+- Set log and metric retention deliberately; observability bills grow quietly.
+
+### Architecture
+
+- Keep chatty services in the same AZ where safe, or reduce chatter with batching and caching.
+- Put a **CDN** in front of downloads and media.
+- Use **VPC endpoints** for cloud APIs that private workloads call heavily.
+- Choose the right data store; a small key-value lookup does not need a large relational cluster.
+
+## Tagging, showback and chargeback
+
+- **Tags or labels** (`team`, `service`, `env`, `cost-center`) let you split the bill by owner. Enforce them with policy (AWS tag policies, Service Control Policies, Azure Policy, admission controllers in Kubernetes) and CI checks on infrastructure as code.
+- **Showback**: show each team its costs, with no money moving. Builds awareness.
+- **Chargeback**: actually bill each team's budget. Stronger incentives, more friction and disputes.
+- **Shared costs** (networking, support plans, shared clusters) need an agreed split: proportional to usage, even split, or kept central.
+
+## Unit economics
+
+Total spend going up is fine if the business is growing faster. Track **cost per unit of value**:
+
+- Cost per 1,000 API requests, per active user per month, per order, per GB processed, per tenant.
+- Plot it next to the volume. Rising unit cost is the signal to optimize.
+- Gross margin for SaaS depends directly on cost to serve per customer.
+
+Example: 120,000 USD monthly cloud bill, 40 million orders, gives **0.3 cents per order**. A change that raises the bill to 130,000 but doubles orders cuts unit cost to about 0.16 cents.
+
+## A real flow: tracking down a cost anomaly
+
+<Walkthrough
+  title="Cost anomaly traced to NAT gateway traffic and fixed with an S3 endpoint"
+  height={400}
+  nodes={[
+    { id: 'anom', label: 'Cost Anomaly Detection', sub: 'AWS', x: 11, y: 15, kind: 'service' },
+    { id: 'fin', label: 'FinOps analyst', sub: 'platform team', x: 38, y: 15, kind: 'user' },
+    { id: 'cur', label: 'Cost data', sub: 'CUR / FOCUS in Athena', x: 66, y: 15, kind: 'db' },
+    { id: 'team', label: 'Data platform team', sub: 'tag team=data', x: 88, y: 46, kind: 'user' },
+    { id: 'spark', label: 'Spark jobs', sub: 'EKS, private subnets', x: 64, y: 54, kind: 'worker' },
+    { id: 'nat', label: 'NAT gateway', sub: 'per-GB processing', x: 38, y: 54, kind: 'edge' },
+    { id: 's3', label: 'S3 data lake', sub: 'same region', x: 12, y: 54, kind: 'db' },
+    { id: 'vpce', label: 'S3 gateway endpoint', sub: 'no extra charge', x: 38, y: 86, kind: 'edge' },
+  ]}
+  steps={[
+    { from: 'anom', to: 'fin', label: 'EC2-Other +18k USD vs forecast', tone: 'bad', detail: 'The anomaly monitor flags a jump in the EC2-Other category, where NAT gateway charges show up on AWS bills.' },
+    { from: 'fin', to: 'cur', label: 'GROUP BY tag team, usage_type', detail: 'The analyst queries the detailed billing export and splits the increase by the team tag and usage type.' },
+    { from: 'cur', to: 'fin', label: 'team=data: NatGateway-Bytes', tone: 'warn', detail: 'Almost all of the increase is NAT data processing in accounts tagged to the data platform team, about 400 TB extra.' },
+    { from: 'fin', to: 'team', label: 'showback + ticket FIN-311', detail: 'The team gets the numbers in its showback dashboard and a ticket. Ownership is clear because the resources are tagged.' },
+    { from: 'spark', to: 'nat', label: 'GET s3://lake/events/…', tone: 'bad', detail: 'VPC Flow Logs show a new Spark job reading the data lake from private subnets. With no endpoint, the traffic goes out through the NAT gateway.' },
+    { from: 'nat', to: 's3', label: '0.045 USD per GB processed', tone: 'bad', detail: 'Same-region S3 traffic is free in itself, but the NAT gateway charges for every gigabyte it processes.' },
+    { from: 'team', to: 'vpce', label: 'add gateway endpoint + routes', detail: 'The team adds an S3 gateway VPC endpoint in Terraform and associates it with the private route tables.' },
+    { from: 'spark', to: 'vpce', label: 'GET s3://lake/events/… (no NAT)', tone: 'ok', detail: 'S3 traffic now follows the endpoint route instead of the NAT gateway. No code change in the jobs.' },
+    { from: 'vpce', to: 's3', label: 'private path, no per-GB fee', tone: 'ok', detail: 'Gateway endpoints for S3 and DynamoDB have no hourly or data charge. They only work for the same region.' },
+    { from: 'cur', to: 'fin', label: 'NAT bytes down 95% next day', tone: 'ok', detail: 'The next billing data confirms the drop. The saving is recorded, and a policy check now flags private subnets without S3 endpoints.' },
+  ]}
+/>
+
+## Kubernetes cost
+
+Kubernetes hides cost: the bill shows nodes, but teams think in pods and namespaces.
+
+- **Requests drive cost**. A pod requesting 4 vCPU reserves that capacity even if it uses 0.3. Rightsize requests with VPA recommendations or tools like Goldilocks.
+- **Bin packing**: Karpenter or Cluster Autoscaler with mixed instance types (including spot) packs pods onto fewer, cheaper nodes.
+- **Allocation**: **OpenCost** (an open source CNCF project) and **Kubecost** (built on OpenCost, commercial features) split node, storage and network costs by namespace, label and workload.
+- **Idle cost**: unrequested capacity on nodes is real money; show it explicitly instead of hiding it.
+
+## FOCUS billing specification
+
+Each cloud has its own billing export format, which makes multi-cloud reporting painful. **FOCUS** (FinOps Open Cost and Usage Specification) is an open standard from the FinOps Foundation that defines common columns such as `BilledCost`, `EffectiveCost`, `ServiceName`, `ChargeCategory`, `ResourceId` and `Tags`. AWS, Microsoft Azure, Google Cloud and Oracle Cloud offer FOCUS-formatted exports, so the same query works across providers.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Lower spend without hurting reliability or speed',
+    'Clear ownership: teams see and control their own costs',
+    'Unit costs connect engineering choices to business margins',
+    'Commitments and spot can cut compute costs by half or more',
+  ]}
+  cons={[
+    'Tagging and allocation take ongoing discipline',
+    'Commitments lock you in and can become waste if usage drops',
+    'Spot needs fault-tolerant design and interruption handling',
+    'Chargeback can create friction and arguments over shared costs',
+  ]}
+/>
+
+## Best practices
+
+- Make cost visible **per team and per service** first; optimisation without ownership does not stick.
+- Enforce tagging in infrastructure as code and reject untagged resources.
+- Turn on **anomaly detection** and budgets with alerts to team channels.
+- Rightsize and clean up before buying commitments, otherwise you commit to waste.
+- Cover the steady baseline with commitments, the tolerant work with spot, and the rest with on-demand.
+- Include **cost in design reviews**: data paths (NAT, cross-AZ, egress) and storage retention.
+- Track unit cost alongside latency and error rate on service dashboards.
+
+## Real-world examples
+
+<Callout type="example">
+- **NAT gateway surprise**: a classic AWS story; private workloads pulling large data from S3 or container images through NAT, fixed with gateway and interface endpoints.
+- **Spot for CI and batch**: many companies run build fleets and data processing on spot instances with Karpenter or managed instance groups.
+- **ARM migrations**: AWS markets Graviton instances as giving up to 40% better price-performance than comparable x86 instances, and many teams move stateless services first because they only need a multi-architecture container build.
+- **37signals** (Basecamp, HEY) publicly moved most workloads off public cloud to owned hardware, citing predictable steady usage, a reminder that the cheapest option depends on workload shape.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **FOCUS is real now**: version 1.0 was released in 2024, followed by 1.1 and 1.2, and the major clouds ship FOCUS-formatted billing exports.
+- **FinOps beyond cloud**: the FinOps Foundation updated its framework in 2025 with Scopes, so the same practice covers SaaS, licensing, data centre and AI spend, not only public cloud.
+- **AI and GPU costs**: GPU instances and per-token model APIs are now a fast-growing line item, so teams track cost per inference or per thousand tokens and use smaller models, caching and batching to control it.
+- **Kubernetes cost tooling**: IBM acquired Kubecost in 2024, and OpenCost continues as the open source CNCF standard for Kubernetes cost allocation.
+- **Pricing changes**: AWS started charging for all public IPv4 addresses in February 2024, and AWS, Google Cloud and Azure began waiving egress fees for customers moving data out to leave their platform.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Showback', tagline: 'Show teams what they cost', points: ['No money moves', 'Low friction, builds awareness', 'Good first step'] },
+  { title: 'Chargeback', tagline: 'Bill teams for what they use', points: ['Costs hit team budgets', 'Strong incentive to optimise', 'Needs fair shared-cost rules'] },
+  { title: 'Central budget', tagline: 'Platform team owns the bill', points: ['Simple to run', 'Engineers do not see cost', 'Waste tends to grow'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **household electricity bill**. Inform is installing a smart meter that shows which room uses what. Optimize is switching to LED bulbs (rightsizing), turning off lights in empty rooms (scheduling), and signing a fixed-rate contract for your base usage (commitments) while running the washing machine when power is cheap (spot). Operate is a monthly check and an alert when the bill jumps. The NAT gateway is the old fridge in the garage that nobody noticed was costing more than the TV.
+</Callout>
+
+## Interview questions
+
+<QA q="How would you reduce a company's cloud bill by 30%?">
+1. **Get visibility**: break the bill down by service, team and usage type; enforce tags.
+2. **Quick wins**: delete idle and unattached resources, schedule non-production environments, set storage lifecycle and log retention.
+3. **Rightsize** compute and databases from real metrics; move to newer or ARM instance families.
+4. **Fix architecture leaks**: NAT and cross-AZ traffic, missing CDN, chatty services.
+5. **Buy smart**: savings plans or committed use for the baseline, spot for batch and stateless work.
+6. **Operate**: budgets, anomaly alerts, cost in design reviews, and track unit cost so the savings stay.
+</QA>
+
+<QA q="What is the difference between reserved instances, savings plans and spot?">
+**Reserved instances** commit to specific instance attributes for 1 or 3 years for a large discount. **Savings plans** commit to a dollar amount of compute per hour, applying flexibly across instance families, sizes and regions (compute savings plans also cover Fargate and Lambda). **Spot** uses spare capacity at a big discount with no commitment, but the provider can reclaim it with short notice, so it fits fault-tolerant work only.
+</QA>
+
+<QA q="Why can a NAT gateway become one of the biggest line items?">
+On AWS a NAT gateway charges per hour **and** per GB processed, about 4.5 cents per GB in us-east-1. Workloads in private subnets that pull large data from S3, container registries or external APIs push every byte through it. Fixes: S3 and DynamoDB **gateway endpoints** (free), **interface endpoints** for other services, pulling images from a regional registry through endpoints, and keeping one NAT per AZ to avoid cross-AZ charges on top.
+</QA>
+
+<QA q="What are showback and chargeback?">
+**Showback** reports each team's cloud costs back to them without moving money, to create awareness. **Chargeback** actually assigns those costs to team budgets. Both depend on good tagging and a fair way to split shared costs such as networking and shared clusters. Most organisations start with showback and move to chargeback once allocation is trusted.
+</QA>
+
+<QA q="What are unit economics in a cloud cost context, and why do they matter more than total spend?">
+Unit economics measure cost per unit of business value: per request, per active user, per order, per tenant. Total spend naturally rises with growth, so it does not say whether you are efficient. A falling unit cost while volume grows means the architecture scales well; a rising unit cost is a signal to optimise, and it feeds directly into pricing and gross margin decisions.
+</QA>
+
+<QA q="How do you allocate cost in a shared Kubernetes cluster?">
+Use pod **resource requests** (and actual usage) per namespace or label as the basis, since requests reserve node capacity. Tools like **OpenCost** or Kubecost combine node prices with requests and usage to split compute, storage and network cost by team. Show **idle capacity** and shared system components (ingress, monitoring) separately, and agree how to distribute them. Rightsizing requests is then the main lever for teams.
+</QA>
+
+<QA q="When is spot capacity a bad idea?">
+For workloads that cannot tolerate sudden loss: single-instance stateful databases, long jobs without checkpoints, latency-critical services with no spare capacity, or anything needing a guaranteed instance type. Spot works when the system can drain and retry: stateless services spread across many instance types and AZs, CI runners, batch and queue workers, and training with frequent checkpoints.
+</QA>
+
+<Callout type="key">
+FinOps is a loop of **inform, optimize, operate** with teams owning their spend. The biggest wins come from visibility (tags, showback), removing waste, rightsizing, the right buying model (commitments for baseline, spot for tolerant work) and architecture fixes for data transfer. Judge success by **unit cost**, not the total bill.
+</Callout>

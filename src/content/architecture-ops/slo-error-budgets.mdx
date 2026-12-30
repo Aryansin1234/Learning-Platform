@@ -1,0 +1,287 @@
+export const meta = {
+  title: 'SLIs, SLOs, SLAs & Error Budgets',
+  summary: 'Measure what users feel, set a target that is good enough, and spend the gap between that target and perfection on shipping.',
+  level: 'Intermediate',
+  tags: ['SLI', 'SLO', 'SLA', 'error budget', 'burn rate', 'SRE', 'alerting', 'Sloth', 'OpenSLO'],
+  order: 10,
+};
+
+<Callout type="tldr">
+An **SLI** is a measurement of what users experience (for example, the share of requests that succeed). An **SLO** is the target for that measurement over a window (99.9% over 30 days). The **error budget** is what is left over (0.1%), and teams spend it on releases and experiments. An **SLA** is a contract with customers that says what happens, usually money back, when a promise is missed.
+</Callout>
+
+## Definition
+
+| Term | What it is | Who cares | Example |
+| --- | --- | --- | --- |
+| **SLI** (service level indicator) | A ratio of good events to valid events | Engineers | Successful `GET /checkout` requests ÷ all valid requests |
+| **SLO** (service level objective) | Target for an SLI over a time window | Engineering + product | 99.9% of checkout requests succeed over a rolling 28 days |
+| **Error budget** | `1 − SLO`, the allowed unreliability | Engineering + product | 0.1% of requests, about 40 minutes of full outage in 28 days |
+| **SLA** (service level agreement) | A legal or commercial promise with penalties | Customers, sales, legal | Below 99.9% monthly uptime: 10% service credit |
+
+The SLA is usually **looser** than the internal SLO. If your SLO is 99.95% and your SLA is 99.9%, you get warned (budget gone) well before you owe anyone money.
+
+```mermaid
+%% SLIs feed SLOs, SLOs define the budget, the SLA sits below as a safety margin
+flowchart LR
+  M["Raw telemetry: logs, metrics, traces"] --> SLI["SLI: good / valid events"]
+  SLI --> SLO["SLO: 99.95% over 28 days"]
+  SLO --> EB["Error budget: 0.05%"]
+  EB --> P{"Budget left?"}
+  P -->|yes| R["Ship features and experiments"]
+  P -->|no| F["Freeze risky releases, fix reliability"]
+  SLO -. stricter than .-> SLA["SLA: 99.9% with service credits"]
+```
+
+## Why it matters
+
+- **100% is the wrong target.** Users cannot tell 99.999% from 100% because their own Wi-Fi and phone fail more often than that. Each extra nine costs a lot more engineering and money.
+- **It ends the dev vs ops argument.** Instead of opinions about whether a release is risky, the budget decides: budget left means ship, budget gone means fix.
+- **It makes alerts meaningful.** You page on things that threaten the user-facing objective, not on CPU at 80%.
+- **It gives product a lever.** A product owner can choose to trade reliability for speed, explicitly, with a number.
+
+## Choosing good SLIs
+
+An SLI should be measured **as close to the user as possible** (load balancer logs, client telemetry, synthetic probes) and expressed as a ratio so it always sits between 0% and 100%.
+
+| SLI type | Good event | Valid event | Fits |
+| --- | --- | --- | --- |
+| **Availability** | Response is not a 5xx (and not a timeout) | All requests except health checks and bad client requests | APIs, web front ends |
+| **Latency** | Response served in under 300 ms | All successful requests | Interactive APIs, search |
+| **Freshness** | Data updated in the last 10 minutes | All reads of the dataset | Pipelines, dashboards, caches |
+| **Correctness** | Output matches a known-good check | All checked records | Billing, ML pipelines |
+| **Throughput / coverage** | Job processed in its window | All scheduled jobs | Batch and streaming jobs |
+| **Durability** | Object still readable | All stored objects | Storage systems |
+
+Tips:
+
+- Pick **3 to 5 SLIs per user journey**, not 50. "Can I log in", "can I search", "can I pay".
+- For latency use **percentile thresholds as ratios**: "99% of requests faster than 300 ms" instead of "average latency".
+- Exclude what is not your fault on purpose (4xx caused by bad input), and write the exclusion down.
+- Request-based SLIs (count of good requests) handle low and high traffic better than time-based ones ("minutes the service was up").
+
+## SLO targets and windows
+
+- **Start from what users tolerate and what you achieve today**, then tighten. A target you already miss every month is useless.
+- **Rolling windows** (last 28 or 30 days) are best for engineering decisions because they never reset. **Calendar windows** (this month) match how SLAs and invoices work.
+- **28 days** is popular because every window contains exactly four of each weekday.
+- Your SLO cannot be higher than the product of the SLOs of the hard dependencies on the request path. Three serial dependencies at 99.9% each give about 99.7% at best.
+
+<KeyNumbers items={[
+  { value: '99%', label: '7.2 h of budget per 30 days' },
+  { value: '99.5%', label: '3.6 h per 30 days' },
+  { value: '99.9%', label: '43.2 min per 30 days' },
+  { value: '99.95%', label: '21.6 min per 30 days' },
+  { value: '99.99%', label: '4.3 min per 30 days' },
+  { value: '99.999%', label: '26 s per 30 days' },
+]} />
+
+## Error budget math
+
+With a request-based SLO the budget is a **count of bad requests**, not minutes.
+
+- SLO 99.9%, 30 days, 100 million requests in the window.
+- Budget = `0.001 × 100,000,000` = **100,000 failed requests**.
+- A bad deploy that fails 5% of traffic for 20 minutes at 1,000 req/s fails `0.05 × 1,000 × 1,200` = **60,000 requests**, so it burns **60% of the month's budget** in 20 minutes.
+
+**Burn rate** is how fast you are spending the budget compared with the speed that would use it up exactly at the end of the window.
+
+- Burn rate 1 = you will run out exactly when the window ends.
+- Burn rate = `observed error ratio ÷ (1 − SLO)`. An error ratio of 1.44% with a 99.9% SLO is a burn rate of **14.4**.
+- At burn rate 14.4 a 30-day budget is gone in about **2 days**; 2% of it goes in 1 hour.
+
+## Burn-rate alerts (multi-window, multi-burn-rate)
+
+Alerting on "error rate above 0.1% for 5 minutes" pages too often on blips and too late on slow leaks. The Google SRE Workbook recommends alerting on **burn rate over two windows at once**: a long window that proves the problem is significant and a short window (about 1/12 of the long one) that proves it is **still happening**, so the alert clears quickly after a fix.
+
+| Severity | Long window | Short window | Burn rate | Budget used when it fires |
+| --- | --- | --- | --- | --- |
+| Page | 1 h | 5 min | 14.4 | 2% |
+| Page | 6 h | 30 min | 6 | 5% |
+| Ticket | 3 days | 6 h | 1 | 10% |
+
+```mermaid
+%% Both windows must be over the threshold before the page fires
+flowchart TB
+  E["Error ratio from SLI metrics"] --> L["1 h window burn rate"]
+  E --> S["5 min window burn rate"]
+  L --> C{"Both above 14.4?"}
+  S --> C
+  C -->|yes| PG["Page on-call"]
+  C -->|no| N["No page"]
+  E --> L2["6 h window"] --> C2{"6 h and 30 min above 6?"}
+  C2 -->|yes| PG
+  E --> L3["3 day window"] --> C3{"3 day and 6 h above 1?"}
+  C3 -->|yes| TK["Open ticket"]
+```
+
+In Prometheus the fast-burn rule looks like this (tools such as Sloth and Pyrra generate these rules for you):
+
+```yaml
+- alert: CheckoutErrorBudgetFastBurn
+  expr: |
+    (sum(rate(http_requests_total{job="checkout",code=~"5.."}[1h]))
+      / sum(rate(http_requests_total{job="checkout"}[1h]))) > (14.4 * 0.001)
+    and
+    (sum(rate(http_requests_total{job="checkout",code=~"5.."}[5m]))
+      / sum(rate(http_requests_total{job="checkout"}[5m]))) > (14.4 * 0.001)
+  labels:
+    severity: page
+```
+
+## A real flow: a bad deploy burns the budget
+
+<Walkthrough
+  title="Bad deploy, fast-burn page, rollback, budget policy"
+  height={380}
+  nodes={[
+    { id: 'cd', label: 'CD pipeline', sub: 'Argo CD', x: 10, y: 18, kind: 'service' },
+    { id: 'api', label: 'Checkout API', sub: 'v2.14.0', x: 40, y: 18, kind: 'service' },
+    { id: 'prom', label: 'Prometheus', sub: 'SLI + burn rules', x: 70, y: 18, kind: 'db' },
+    { id: 'am', label: 'Alertmanager', sub: 'routing', x: 88, y: 55, kind: 'queue' },
+    { id: 'pd', label: 'PagerDuty', sub: 'on-call rota', x: 62, y: 85, kind: 'external' },
+    { id: 'eng', label: 'On-call engineer', sub: 'checkout team', x: 30, y: 85, kind: 'user' },
+    { id: 'board', label: 'SLO review', sub: 'eng + product', x: 10, y: 55, kind: 'user' },
+  ]}
+  steps={[
+    { from: 'cd', to: 'api', label: 'sync v2.14.0 (100% rollout)', detail: 'A release goes to all pods at once. It contains a bug that makes about 3% of payment calls return 500.' },
+    { from: 'api', to: 'prom', label: '5xx ratio 3% (SLO 99.9%)', tone: 'bad', detail: 'Prometheus scrapes request counters. The error ratio is 30 times the allowed 0.1%, a burn rate of 30.' },
+    { from: 'prom', to: 'prom', label: '1h and 5m burn > 14.4', tone: 'warn', detail: 'After a few minutes both the 1 hour and 5 minute windows cross 14.4, so the fast-burn rule fires. About 2% of the month is already gone.' },
+    { from: 'prom', to: 'am', label: 'alert CheckoutFastBurn', detail: 'The firing alert goes to Alertmanager, which groups it and routes severity=page to the checkout team.' },
+    { from: 'am', to: 'pd', label: 'create incident (high urgency)', detail: 'PagerDuty opens an incident and starts the escalation policy.' },
+    { from: 'pd', to: 'eng', label: 'phone + push: page', detail: 'The primary on-call is paged. The alert links to the SLO dashboard and the runbook.' },
+    { from: 'eng', to: 'cd', label: 'rollback to v2.13.2', detail: 'The dashboard shows the error jump lines up with the deploy. Roll back first, debug later.' },
+    { from: 'api', to: 'prom', label: '5xx ratio 0.02%', tone: 'ok', detail: 'Errors drop. The 5 minute window falls below the threshold, so the alert resolves quickly even though the 1 hour window is still high.' },
+    { from: 'eng', to: 'board', label: 'budget used: 35% in 40 min', detail: 'The incident spent a third of the 30 day budget. The postmortem is attached to the SLO review.' },
+    { from: 'board', to: 'cd', label: 'policy: canary required, freeze', tone: 'warn', detail: 'Per the budget policy, risky launches pause if the budget runs out, and this service must use canary rollouts from now on.' },
+  ]}
+/>
+
+## Error budget policy
+
+An error budget only works if everyone agreed in advance what happens when it runs out. A typical written policy:
+
+1. **Budget healthy**: ship as normal, run chaos experiments, take planned risks.
+2. **Budget under 25% left**: extra review on risky changes, prefer canaries and feature flags.
+3. **Budget exhausted**: freeze feature releases for that service (security fixes and reliability work are allowed) until the rolling window recovers.
+4. **One incident burns more than 20%**: mandatory postmortem with at least one P0 action item.
+5. **Disagreements** escalate to a named person (for example the CTO), not to whoever is loudest.
+
+```mermaid
+%% Budget state decides release behaviour
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy --> Caution: under 25% left
+  Caution --> Healthy: window rolls forward
+  Caution --> Exhausted: budget at 0
+  Exhausted --> Caution: budget recovers
+  Exhausted --> Exhausted: only fixes and security patches ship
+```
+
+## SLAs and penalties
+
+- SLAs usually measure **monthly uptime** and pay **service credits**, not cash. For example, many cloud compute SLAs give 10% credit below 99.99% and more credit at lower tiers.
+- Credits rarely cover your real loss, so an SLA is a commercial promise, not a reliability strategy.
+- Define precisely: what counts as downtime, how it is measured, exclusions (planned maintenance, customer misuse), and how a customer claims the credit.
+- Your SLA can never be better than the SLAs of the providers you depend on, unless you add redundancy across them.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Shared, numeric definition of reliable enough',
+    'Fewer noisy alerts: page only when user experience is at risk',
+    'Objective rule for when to slow down releases',
+    'Lets teams take sensible risks while budget remains',
+  ]}
+  cons={[
+    'Picking good SLIs takes real effort and iteration',
+    'Budget policies fail without leadership support',
+    'Low-traffic services give noisy ratios; need synthetic traffic or longer windows',
+    'Easy to game by excluding too many events',
+  ]}
+/>
+
+## Best practices
+
+- Measure at the **edge** (LB or client), not inside the service that may be the one failing.
+- Write SLOs per **user journey**, owned by one team.
+- Keep the SLO **below** what you can achieve in a good month, and the SLA below the SLO.
+- Use **multi-window burn-rate alerts**; delete threshold alerts on causes like CPU unless they predict user pain.
+- Review SLOs every quarter: too easy (never close to budget) or too hard (always exhausted) both mean the target is wrong.
+- Store SLO definitions as code (OpenSLO YAML, Sloth or Pyrra specs) next to the service.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google SRE**: introduced error budgets and the release freeze policy; the SRE Workbook (2018) is the source of the multi-window burn-rate alerting table.
+- **AWS, Azure and GCP**: publish SLAs per service with tiered service credits, while running internal targets that are stricter.
+- **Data pipelines**: a freshness SLO such as "dashboard data no older than 15 minutes for 99% of the day" is common for analytics platforms.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **SLOs as code**: OpenSLO (a vendor-neutral YAML spec), Sloth and Pyrra generate Prometheus recording and burn-rate rules from short definitions, and Grafana, Datadog, Dynatrace, New Relic and Honeycomb all ship built-in SLO and burn-rate features.
+- **OpenTelemetry** semantic conventions for HTTP became stable, so SLIs built on span and metric attributes are more portable across vendors.
+- **Safer rollouts after big outages**: the July 2024 CrowdStrike incident, where one content update crashed millions of Windows machines, pushed many teams to tie staged rollouts and automatic rollback to SLO signals.
+- **SLOs for AI features**: LLM-backed services now define SLIs such as time to first token, tokens per second and the share of answers that pass an evaluation check.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'SLO', tagline: 'Internal target', points: ['Owned by engineering and product', 'Missing it triggers the budget policy', 'Tighter than the SLA'] },
+  { title: 'SLA', tagline: 'External contract', points: ['Owned by sales and legal', 'Missing it costs credits or money', 'Looser than the SLO'] },
+  { title: 'KPI', tagline: 'Business metric', points: ['Revenue, conversion, sign-ups', 'Not about reliability directly', 'SLO misses often show up here later'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **monthly phone data plan**. The SLO is the plan size, the error budget is the data you can use, and burn rate is how fast you are using it. Streaming 4K video on day 2 (a bad deploy) means a text warning (fast-burn page). Once the data is gone, you stop streaming (release freeze) until next cycle. The SLA is what the carrier refunds you if the network itself was down.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between an SLI, an SLO and an SLA?">
+An **SLI** is a measurement, a ratio of good events to valid events (for example successful requests ÷ all requests). An **SLO** is a target for that SLI over a window (99.9% over 28 days). An **SLA** is a contract with customers that states consequences, usually service credits, when a promise is missed. The SLA is set looser than the SLO so the team gets warned before money is owed.
+</QA>
+
+<QA q="How do you calculate an error budget, and what is burn rate?">
+Budget = `1 − SLO` applied to the window. For 99.9% over 30 days that is 43.2 minutes of total outage, or 0.1% of requests (100,000 bad requests out of 100 million).
+
+**Burn rate** = observed error ratio ÷ allowed error ratio. Burn rate 1 spends the budget exactly at the end of the window. Burn rate 14.4 spends a 30 day budget in about 2 days and uses 2% of it per hour.
+</QA>
+
+<QA q="Why use multi-window, multi-burn-rate alerts instead of a simple error-rate threshold?">
+A simple threshold is either too sensitive (pages on every short blip) or too slow (misses a slow leak). Burn-rate alerts tie the alert to budget impact: a fast burn (14.4 over 1 hour) pages, a slow burn (1 over 3 days) creates a ticket.
+
+The **short window** (about 1/12 of the long one) must also be over the threshold. This confirms the problem is still happening and lets the alert clear minutes after a fix instead of an hour later.
+</QA>
+
+<QA q="How would you choose SLIs for a checkout service?">
+Start from the user journey: the user wants to pay and get a confirmation.
+
+- **Availability**: share of `POST /checkout` requests that do not return 5xx or time out, measured at the load balancer.
+- **Latency**: share of successful checkouts that finish under, say, 800 ms.
+- **Correctness**: share of orders whose payment and order records match (checked by a reconciliation job).
+
+Exclude 4xx caused by bad input, and measure from the edge so a dead service still counts as failing.
+</QA>
+
+<QA q="What happens when a team runs out of error budget?">
+Whatever the **error budget policy** says, agreed in advance with product and leadership. Usually: freeze feature launches for that service, allow only reliability and security fixes, require a postmortem for the incidents that spent it, and resume when the rolling window recovers. Without that prior agreement the budget is just a chart.
+</QA>
+
+<QA q="Your service depends on three services each with a 99.9% SLO. What SLO can you offer?">
+If all three are hard, serial dependencies, the best case is roughly `0.999³ ≈ 99.7%`, before counting your own failures. To offer more you must reduce coupling: cache responses, degrade gracefully when a dependency is down, call dependencies in parallel with fallbacks, or make some of them asynchronous.
+</QA>
+
+<QA q="How do you handle SLOs for a low-traffic service?">
+With a few hundred requests a day, a handful of failures swings the ratio wildly and burn-rate alerts become noisy. Options: add **synthetic probes** to create steady traffic, use **longer windows**, group several small endpoints into one SLO, or use a time-based SLI (minutes with at least one successful probe).
+</QA>
+
+<Callout type="key">
+SLI = measurement, SLO = target, error budget = allowed failure, SLA = contract. In interviews, show the budget math (99.9% is 43 minutes a month), explain burn-rate alerts with a long and a short window, and say what the budget policy does when the budget runs out.
+</Callout>

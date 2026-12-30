@@ -1,0 +1,312 @@
+export const meta = {
+  title: 'Infrastructure as Code',
+  summary: 'Define servers, networks and cloud services in version-controlled code, then let a tool plan and apply the changes reliably and repeatably.',
+  level: 'Intermediate',
+  tags: ['Terraform', 'OpenTofu', 'CloudFormation', 'CDK', 'Pulumi', 'state', 'drift', 'GitOps', 'OPA', 'policy as code'],
+  order: 8,
+};
+
+<Callout type="tldr">
+**Infrastructure as Code (IaC)** describes infrastructure in files that live in Git, get reviewed in pull requests and are applied by a tool instead of by clicking in a console. Declarative tools like **Terraform / OpenTofu**, **CloudFormation** and **Pulumi** compare the desired state with what exists, show a **plan**, and make only the needed changes. The hard parts are **state management, drift and safe review**, which is why IaC runs through CI with locking and policy checks.
+</Callout>
+
+## Definition
+
+**Infrastructure as Code** is the practice of provisioning and managing infrastructure (networks, VMs, databases, DNS, IAM, Kubernetes clusters) through machine-readable definition files rather than manual processes.
+
+Two styles:
+
+<Compare items={[
+  { title: 'Declarative', tagline: 'Describe the end state', points: ['You write: there should be 3 subnets and one RDS instance', 'The tool works out create, update or delete', 'Idempotent: applying twice changes nothing', 'Terraform, OpenTofu, CloudFormation, Pulumi, Kubernetes manifests'] },
+  { title: 'Imperative', tagline: 'Describe the steps', points: ['You write: create subnet, then create instance', 'You handle what already exists', 'Re-running can create duplicates unless scripted carefully', 'AWS CLI scripts, SDK scripts, classic Ansible playbooks (procedural tasks)'] },
+]} />
+
+Configuration management tools (Ansible, Chef, Puppet) traditionally configure software **inside** machines; provisioning tools (Terraform, CloudFormation) create the machines and cloud resources. With containers and immutable images, most teams now provision with IaC and bake images instead of mutating servers.
+
+## Why it matters
+
+- **Repeatable**: the same code builds dev, staging and production, and can rebuild a region after a disaster.
+- **Reviewable**: every change is a pull request with a diff and a plan, which gives an audit trail.
+- **Fast and consistent**: no snowflake servers or forgotten console tweaks.
+- **Testable and governable**: policies run before anything is created.
+
+## Terraform and OpenTofu
+
+### Core concepts
+
+- **Providers**: plugins that talk to an API (AWS, Azure, Google, Kubernetes, Cloudflare, GitHub, Datadog). Thousands exist in the registry.
+- **Resources and data sources**: resources are things Terraform manages; data sources read things it does not.
+- **State**: a JSON file mapping your code to real resource IDs, plus their last known attributes. It is how Terraform knows that `aws_s3_bucket.logs` is bucket `acme-logs-prod`. State can contain secrets, so store it encrypted and restrict access.
+- **Plan and apply**: `plan` refreshes state from the real APIs, diffs against the code and prints the actions; `apply` executes them, ideally from a saved plan file.
+- **Modules**: reusable packages of resources with inputs and outputs (a standard VPC module, a service module).
+- **Remote state and locking**: state lives in a shared backend (S3, GCS, Azure Blob, HCP Terraform) with a lock so two applies never run at once.
+
+```mermaid
+%% The core Terraform loop
+flowchart LR
+  CODE["HCL code in Git"] --> INIT["terraform init: providers, backend"]
+  INIT --> PLAN["terraform plan"]
+  STATE[("Remote state")] --> PLAN
+  CLOUD["Cloud APIs (refresh)"] --> PLAN
+  PLAN --> REVIEW{Reviewed and approved?}
+  REVIEW -->|yes| APPLY["terraform apply plan.tfplan"]
+  APPLY --> CLOUD2["Create / update / delete via APIs"]
+  APPLY --> STATE
+```
+
+### HCL example
+
+```hcl
+terraform {
+  required_version = ">= 1.6"
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+  backend "s3" {
+    bucket         = "acme-tf-state"
+    key            = "prod/network/terraform.tfstate"
+    region         = "eu-west-1"
+    encrypt        = true
+    dynamodb_table = "terraform-locks"   # newer versions: use_lockfile = true
+  }
+}
+
+provider "aws" {
+  region = var.region
+}
+
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 5.0"
+
+  name            = "prod"
+  cidr            = "10.0.0.0/16"
+  azs             = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+  private_subnets = ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
+  public_subnets  = ["10.0.101.0/24", "10.0.102.0/24", "10.0.103.0/24"]
+}
+
+resource "aws_db_instance" "orders" {
+  identifier                  = "orders-prod"
+  engine                      = "postgres"
+  instance_class              = "db.r6g.large"
+  allocated_storage           = 100
+  multi_az                    = true
+  db_subnet_group_name        = aws_db_subnet_group.orders.name
+  manage_master_user_password = true   # password kept in Secrets Manager
+  deletion_protection         = true
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
+## A real change, end to end
+
+The usual workflow: plans run on every pull request, a human reviews the plan, and the apply runs only after merge, holding the state lock. Tools like **Atlantis**, **HCP Terraform**, **Spacelift**, **env0** or plain GitHub Actions implement this.
+
+<Walkthrough
+  title="Pull request to applied infrastructure"
+  height={380}
+  nodes={[
+    { id: 'dev', label: 'Engineer', sub: 'laptop', x: 9, y: 50, kind: 'user' },
+    { id: 'gh', label: 'GitHub', sub: 'infra repo', x: 30, y: 18, kind: 'external' },
+    { id: 'ci', label: 'CI runner', sub: 'GitHub Actions, OIDC role', x: 40, y: 66, kind: 'worker' },
+    { id: 'aws', label: 'AWS APIs', sub: 'eu-west-1', x: 84, y: 18, kind: 'external' },
+    { id: 's3', label: 'S3 state', sub: 'acme-tf-state', x: 84, y: 52, kind: 'db' },
+    { id: 'lock', label: 'DynamoDB', sub: 'terraform-locks', x: 84, y: 86, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'dev', to: 'gh', label: 'git push + open PR #42', detail: 'The change adds a read replica and a security group rule. Nobody touches the console.' },
+    { from: 'gh', to: 'ci', label: 'pull_request event', detail: 'The workflow assumes a read-only AWS role through OIDC (no long-lived keys), then runs terraform init, fmt, validate and plan.' },
+    { from: 'ci', to: 'aws', label: 'refresh: Describe* / Get* calls', detail: 'Plan reads current state from S3 and asks the real APIs what exists, so it can also spot drift.' },
+    { from: 'ci', to: 'gh', label: 'comment: Plan: 2 to add, 1 to change', detail: 'The plan and policy results (OPA or Checkov) are posted on the PR so reviewers see exactly what will change.' },
+    { from: 'dev', to: 'gh', label: 'approve + merge to main', tone: 'ok', detail: 'A second engineer reviews the code and the plan. Branch protection requires the checks to pass.' },
+    { from: 'gh', to: 'ci', label: 'push main: terraform apply', detail: 'The apply job runs with a write role, often behind an environment approval gate.' },
+    { from: 'ci', to: 'lock', label: 'PutItem LockID (if not exists)', tone: 'warn', detail: 'A conditional write takes the state lock. If another apply holds it, this one fails instead of corrupting state.' },
+    { from: 'ci', to: 'aws', label: 'CreateDBInstanceReadReplica …', detail: 'Terraform walks the dependency graph and calls the APIs in order, in parallel where resources are independent.' },
+    { from: 'ci', to: 's3', label: 'PutObject terraform.tfstate', tone: 'ok', detail: 'The new state with the replica ID is written back. S3 versioning keeps earlier versions for recovery.' },
+    { from: 'ci', to: 'lock', label: 'DeleteItem LockID', tone: 'ok', detail: 'The lock is released and the next apply can run.' },
+  ]}
+/>
+
+```mermaid
+%% Same flow as a sequence, including the lock
+sequenceDiagram
+  autonumber
+  participant PR as Pull request
+  participant CI as CI runner
+  participant L as Lock (DynamoDB)
+  participant S as State (S3)
+  participant API as Cloud APIs
+  PR->>CI: opened: run plan
+  CI->>S: read state
+  CI->>API: refresh resources
+  CI-->>PR: post plan + policy results
+  PR->>CI: merged: run apply
+  CI->>L: acquire lock
+  CI->>API: create / update resources
+  CI->>S: write new state
+  CI->>L: release lock
+```
+
+## Other IaC tools
+
+| Tool | Language | State | Clouds | Notes |
+| --- | --- | --- | --- | --- |
+| **Terraform** | HCL | Your backend or HCP Terraform | Any, via providers | Largest ecosystem; Business Source License since 2023 |
+| **OpenTofu** | HCL | Your backend | Any, same providers | Open-source (MPL) fork under the Linux Foundation; adds features like state encryption |
+| **CloudFormation** | YAML / JSON | Managed by AWS | AWS only | No state file to manage; stacks, change sets, StackSets |
+| **AWS CDK** | TypeScript, Python, Java, C#, Go | CloudFormation | AWS | Real code with loops and classes, synthesises CloudFormation |
+| **Pulumi** | TypeScript, Python, Go, C#, Java, YAML | Pulumi Cloud or your backend | Any | General-purpose languages, unit testing with normal test frameworks |
+| **Crossplane** | Kubernetes YAML | Kubernetes API | Any | Cloud resources as Kubernetes objects, continuously reconciled |
+| **Bicep** | Bicep DSL | Managed by Azure | Azure | Friendlier syntax over ARM templates |
+
+## Drift detection
+
+**Drift** is when real infrastructure differs from the code: someone changed a security group in the console, or an autoscaler modified a value.
+
+- Run `terraform plan -detailed-exitcode` on a schedule; exit code 2 means changes are pending, so alert on it.
+- CloudFormation has built-in **drift detection** on stacks.
+- HCP Terraform, Spacelift and env0 offer scheduled drift checks; Crossplane and GitOps controllers reconcile continuously and simply revert drift.
+- Prevent drift: read-only console access in production, break-glass roles that are audited, and `ignore_changes` only for fields that are legitimately managed elsewhere.
+
+## IaC and GitOps
+
+**GitOps** applies the same idea continuously: Git is the source of truth, and an agent inside the platform (Argo CD, Flux) pulls and **reconciles** the live state to match, rather than CI pushing changes.
+
+```mermaid
+%% Push-based IaC CI vs pull-based GitOps reconciliation
+flowchart LR
+  subgraph PUSH [Push: Terraform in CI]
+    G1[Git merge] --> CI[CI runs apply] --> C1[Cloud]
+  end
+  subgraph PULL [Pull: GitOps]
+    G2[Git merge] --> AG["Argo CD / Flux in cluster"]
+    AG -->|"watch and reconcile"| K[Cluster state]
+    K -->|"drift detected"| AG
+  end
+```
+
+A common split: Terraform or OpenTofu builds the cloud foundation (VPCs, clusters, databases, IAM), and GitOps deploys everything that runs inside Kubernetes.
+
+## Policy as code
+
+Policies are checked automatically against the plan before apply:
+
+- **OPA / Rego** (Open Policy Agent), via **Conftest** for Terraform plans, or **Gatekeeper / Kyverno** for Kubernetes admission.
+- **HashiCorp Sentinel** in HCP Terraform and Terraform Enterprise, with advisory, soft-mandatory and hard-mandatory levels.
+- **Checkov, tfsec / Trivy, KICS**: static scanners with hundreds of built-in rules (public buckets, open security groups, unencrypted volumes).
+- **AWS CloudFormation Guard** and Service Control Policies as a last line of defence at the account level.
+
+```rego
+package terraform.s3
+
+deny contains msg if {
+  rc := input.resource_changes[_]
+  rc.type == "aws_s3_bucket_public_access_block"
+  rc.change.after.block_public_acls == false
+  msg := sprintf("%s must block public ACLs", [rc.address])
+}
+```
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Repeatable environments and fast disaster recovery',
+    'Peer review, history and audit trail for every change',
+    'Policy and security checks before anything is created',
+    'Reusable modules spread good defaults across teams',
+  ]}
+  cons={[
+    'State files need careful storage, locking and access control',
+    'A bad plan can delete production resources if reviews are careless',
+    'Learning curve and provider version upgrades',
+    'Drift when people still change things by hand',
+    'Huge monolithic state files make plans slow and blast radius large',
+  ]}
+/>
+
+## Best practices
+
+- Remote state with **encryption, versioning and locking**; never commit state to Git.
+- Split state by **environment and component** (network, data, apps) to limit blast radius and speed up plans.
+- **Pin** provider and module versions; upgrade deliberately.
+- Plan on PR, apply only from CI after merge, from a **saved plan file**.
+- Use **OIDC** federation for CI credentials instead of static keys.
+- `prevent_destroy` and deletion protection on stateful resources; read the plan for any `destroy` or `must be replaced`.
+- Keep secrets out of code; reference Secrets Manager or Vault, and mark outputs `sensitive`.
+- Use `terraform import` or `import` blocks to adopt hand-made resources rather than recreating them.
+
+## Real-world examples
+
+<Callout type="example">
+- **Platform teams** publish internal module catalogues (a standard VPC, an EKS cluster, a service with alarms) so product teams compose infrastructure without being cloud experts.
+- **Regional rebuild**: with everything in code, standing up a new region becomes a parameter change and an apply, plus data migration.
+- **Account vending**: AWS Control Tower Account Factory for Terraform (AFT) creates new AWS accounts with baseline guardrails from a pull request.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **License change and fork**: HashiCorp moved Terraform to the Business Source License in August 2023. The community fork **OpenTofu** joined the Linux Foundation and shipped 1.6 GA in January 2024; later releases added client-side **state encryption** and other features Terraform does not have.
+- **IBM completed its acquisition of HashiCorp** in early 2025. Terraform Cloud was renamed **HCP Terraform** in 2024.
+- **S3 native state locking**: Terraform 1.10 introduced `use_lockfile` for the S3 backend (an S3 lock object using conditional writes), and 1.11 made it generally available, so a DynamoDB lock table is no longer required and is being deprecated.
+- **Ephemeral values** (Terraform 1.10) keep secrets out of plan and state files.
+- **AI-assisted IaC**: code assistants now generate HCL and CDK, which makes plan review and policy checks even more important.
+</Callout>
+
+## Comparison with related concepts
+
+| | IaC (Terraform) | Configuration management (Ansible) | GitOps (Argo CD) |
+| --- | --- | --- | --- |
+| Manages | Cloud resources | Software and files on hosts | Kubernetes objects |
+| Model | Declarative, plan and apply | Mostly procedural tasks, idempotent modules | Declarative, continuous reconcile |
+| Trigger | CI or human run | Run on demand or schedule | Agent watches Git |
+| Drift handling | Detected at next plan | Corrected at next run | Corrected automatically |
+
+## Analogy
+
+<Callout type="analogy">
+IaC is an **architect's blueprint** instead of instructions shouted at builders. The blueprint lives in the archive (Git), changes need sign-off (PR review), the site manager compares it with the building and lists what to change (plan), and only one crew can work on the site at a time (state lock). If someone knocks down a wall without updating the blueprint, that is drift.
+</Callout>
+
+## Interview questions
+
+<QA q="What is Terraform state and why is remote state with locking important?">
+State maps resources in your code to real resource IDs and stores their last known attributes; Terraform uses it to compute diffs and to know what to destroy. Local state on a laptop cannot be shared and is easily lost. **Remote state** (S3, GCS, HCP Terraform) makes it shared and durable; **locking** (S3 lockfile, DynamoDB, or backend-native locks) prevents two applies from writing simultaneously, which could corrupt state or create duplicate resources. Encrypt it and restrict access, because it can contain secrets.
+</QA>
+
+<QA q="Declarative vs imperative IaC: what is the difference?">
+**Declarative** tools take the desired end state and compute the actions; they are idempotent and can show a plan. **Imperative** approaches list the steps; you must handle existing resources and ordering yourself. Declarative is preferred for provisioning because it supports diffs, drift detection and safe re-runs. Pulumi and CDK use imperative languages to **build** a declarative model, which is then diffed like Terraform.
+</QA>
+
+<QA q="How do you detect and handle configuration drift?">
+Detect it by running `plan` on a schedule (exit code 2 with `-detailed-exitcode`), using CloudFormation drift detection, or platform features in HCP Terraform or Spacelift. Then decide: if the manual change was wrong, re-apply the code; if it was right, update the code to match. Prevent drift with read-only production console access, audited break-glass roles, and GitOps or Crossplane where continuous reconciliation is acceptable.
+</QA>
+
+<QA q="How would you structure Terraform for many teams and environments?">
+- Shared, versioned **modules** for common building blocks.
+- **Separate state** per environment and per component (network, data, compute), so a plan touches a small blast radius and runs quickly.
+- Environments as separate directories or workspaces with their own variables and accounts.
+- Outputs from one layer consumed by another via remote state data sources or a parameter store.
+- CI with plan on PR, apply after merge, OIDC credentials and policy checks; CODEOWNERS on sensitive stacks.
+</QA>
+
+<QA q="What is policy as code and where does it run in the pipeline?">
+Policy as code expresses rules (no public buckets, required tags, allowed instance types, encryption on) as code that is versioned and tested. It runs on the **plan output** in CI (OPA with Conftest, Sentinel, Checkov), at **admission** for Kubernetes (Gatekeeper, Kyverno), and at the **account level** as a backstop (AWS SCPs, Azure Policy). Failing hard-mandatory policies block the apply; advisory ones warn on the PR.
+</QA>
+
+<QA q="Why did OpenTofu appear and how does it differ from Terraform?">
+In August 2023 HashiCorp relicensed Terraform from MPL to the Business Source License, which restricts competing commercial use. The community forked the last MPL version as **OpenTofu**, now under the Linux Foundation (1.6 GA in January 2024). It is largely compatible with Terraform HCL, providers and state, and has added features such as client-side state encryption. The two are diverging slowly, so check feature compatibility before switching.
+</QA>
+
+<QA q="A terraform plan shows a database will be replaced. What do you do?">
+Stop and find out why. Replacement usually comes from changing an immutable attribute (identifier, engine, subnet group, encryption setting) or from a provider upgrade. Options: revert or restructure the change, use `lifecycle { ignore_changes }` if the field is managed elsewhere, use `moved` blocks or `terraform state mv` if a resource was only renamed in code, or plan a controlled migration (snapshot, restore, cut over). Protect stateful resources with `prevent_destroy` and deletion protection so this cannot happen by accident.
+</QA>
+
+<Callout type="key">
+IaC = **infrastructure described in Git, changed through plan, review and apply**. In interviews, explain state and locking, declarative diffs, drift, module and state structure, CI with policy checks, and the Terraform versus OpenTofu split.
+</Callout>

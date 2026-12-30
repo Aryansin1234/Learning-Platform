@@ -1,0 +1,372 @@
+export const meta = {
+  title: 'Deployment Strategies & CI/CD',
+  summary: 'How code gets from a commit to production safely: pipelines, rolling, blue-green, canary, feature flags, GitOps and zero-downtime database changes.',
+  level: 'Intermediate',
+  tags: ['CI/CD', 'rolling update', 'blue-green', 'canary', 'feature flags', 'GitOps', 'ArgoCD', 'Argo Rollouts', 'expand-contract'],
+  order: 3,
+};
+
+<Callout type="tldr">
+**CI/CD** automates build, test and release so changes ship small and often. **Deployment strategies** decide how a new version replaces the old one: all at once (recreate), a few instances at a time (rolling), by switching between two environments (blue-green), or by exposing a small slice of users first (canary). Pair them with **feature flags** and **backward-compatible database migrations** to make releases boring and rollbacks fast.
+</Callout>
+
+## Definition
+
+- **Continuous Integration (CI)**: every change is merged to the main branch frequently and verified automatically (build, unit tests, lint, security scans).
+- **Continuous Delivery**: every change that passes CI produces a releasable artifact; deploying to production is a button press.
+- **Continuous Deployment**: every change that passes the pipeline goes to production automatically, with no manual gate.
+- **Deployment strategy**: the method used to replace the running version with the new one while controlling downtime and risk.
+
+## The CI/CD pipeline
+
+```mermaid
+%% A typical pipeline: every stage is a gate; a failure stops the change
+flowchart LR
+  C([Commit / PR]) --> B["Build · compile"]
+  B --> T["Test · unit + integration"]
+  T --> S["Scan · SAST, deps, secrets"]
+  S --> A[("Artifact · signed image + SBOM")]
+  A --> STG["Deploy to staging"]
+  STG --> E2E["E2E + smoke tests"]
+  E2E --> PROD["Deploy to prod · canary"]
+  PROD --> V{"Verify metrics"}
+  V -->|healthy| FULL["Promote to 100%"]
+  V -->|regression| RB["Automatic rollback"]
+```
+
+Key principles:
+
+- **Build once, deploy many**: the same immutable artifact (container image by digest) moves through every environment; only configuration changes.
+- **Fast feedback**: keep CI under about 10 minutes so developers wait for it instead of context-switching.
+- **Everything as code**: pipeline definitions, infrastructure (Terraform) and deployment manifests live in Git.
+- **Verify after deploy**: a deploy is not done when pods are running; it is done when metrics confirm it is healthy.
+
+## Deployment strategies
+
+### Recreate
+
+Stop all old instances, then start the new ones. Simple and cheap, but there is **downtime** between the two. Acceptable for dev environments, batch jobs, or apps that cannot run two versions side by side.
+
+### Rolling update
+
+Replace instances gradually: start some new pods, wait until they are ready, stop some old ones, repeat. This is the Kubernetes Deployment default.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%        # up to 3 extra pods above 10 during the rollout (rounded up)
+      maxUnavailable: 0    # never drop below 10 ready pods
+  template:
+    spec:
+      containers:
+        - name: orders
+          image: registry.example.com/orders@sha256:4f1c...
+          readinessProbe:
+            httpGet: { path: /ready, port: 8080 }
+```
+
+- `maxSurge` controls how many extra pods may exist; `maxUnavailable` controls how many may be missing. `maxUnavailable: 0` with a positive `maxSurge` gives zero capacity loss at the cost of temporary extra resources.
+- **Readiness probes** gate traffic; without them, pods get traffic before they can serve.
+- Both versions run at once during the rollout, so they must be **backward compatible** (APIs, message formats, DB schema).
+- Rollback is another rolling update (`kubectl rollout undo`), so it is not instant.
+
+### Blue-green
+
+Run two full environments. **Blue** serves live traffic; deploy the new version to **green**, test it, then switch the router to green. Keep blue around for instant rollback.
+
+```mermaid
+%% Blue-green: the switch is one router change, and so is the rollback
+flowchart LR
+  U([Users]) --> R{{"Router / LB"}}
+  R ==>|"100% live"| BLUE["Blue · v1"]
+  R -.->|after switch| GREEN["Green · v2"]
+  BLUE --> DB[(Shared database)]
+  GREEN --> DB
+```
+
+- **Pros**: near-instant cutover and rollback, full testing of the new environment before it takes traffic.
+- **Cons**: double the infrastructure during the release; the database is usually shared, so schema changes must still be compatible with both; all users switch at once, so a bug hits everyone until rolled back.
+
+### Canary and progressive delivery
+
+Send a small share of real traffic (1%, 5%, 25%...) to the new version, compare its metrics with the stable version, and promote step by step. **Progressive delivery** automates this: an analysis step queries Prometheus or Datadog and aborts automatically on regression.
+
+```mermaid
+%% Automated canary analysis with a progressive delivery controller
+sequenceDiagram
+  autonumber
+  participant G as Git / CI
+  participant R as Rollout controller
+  participant M as Mesh / ingress
+  participant P as Metrics (Prometheus)
+  G->>R: new image v2
+  R->>M: route 5% to v2
+  R->>P: query error rate, p99 latency
+  P-->>R: within thresholds
+  R->>M: route 25%, then 50%
+  R->>P: query again
+  alt metrics regress
+    R->>M: route 100% back to v1
+  else metrics healthy
+    R->>M: route 100% to v2, scale down v1
+  end
+```
+
+An Argo Rollouts canary is declared like this:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: orders
+spec:
+  strategy:
+    canary:
+      steps:
+        - setWeight: 5
+        - pause: { duration: 10m }
+        - analysis:
+            templates:
+              - templateName: error-rate-below-1pct
+        - setWeight: 50
+        - pause: { duration: 10m }
+```
+
+Here is that Rollout in action with Istio doing the traffic split. The first analysis passes, the second one catches a latency regression at 50% and the controller rolls back. On a passing run it would continue to 100% and scale down v1.
+
+<Walkthrough
+  title="Canary with Argo Rollouts: promote one step, then roll back"
+  height={380}
+  nodes={[
+    { id: 'ctl', label: 'Argo Rollouts', sub: 'controller', x: 36, y: 14, kind: 'worker' },
+    { id: 'prom', label: 'Prometheus', sub: 'metrics', x: 80, y: 14, kind: 'db' },
+    { id: 'users', label: 'Users', sub: 'live traffic', x: 9, y: 62, kind: 'user' },
+    { id: 'mesh', label: 'Istio gateway', sub: 'VirtualService weights', x: 40, y: 66, kind: 'lb' },
+    { id: 'v1', label: 'orders v1', sub: 'stable ReplicaSet', x: 80, y: 50, kind: 'service' },
+    { id: 'v2', label: 'orders v2', sub: 'canary ReplicaSet', x: 80, y: 86, kind: 'service' },
+  ]}
+  steps={[
+    { from: 'ctl', to: 'v2', label: 'create ReplicaSet orders-v2', detail: 'CI committed the new image tag, Argo CD synced the Rollout, and the controller starts canary pods next to the stable ones.' },
+    { from: 'ctl', to: 'mesh', label: 'setWeight 5: v1 95 / v2 5', detail: 'The controller rewrites the VirtualService route weights. No DNS or load balancer change is needed.' },
+    { from: 'users', to: 'mesh', label: 'GET /orders', detail: 'Real user requests keep arriving at the same gateway.' },
+    { from: 'mesh', to: 'v2', label: '5% of requests', detail: 'One request in twenty reaches v2. The other 95% keep going to v1.' },
+    { from: 'ctl', to: 'prom', label: 'AnalysisRun: 5xx rate, p99', detail: 'After the 10 minute pause, the AnalysisTemplate runs PromQL queries scoped to the canary pods.' },
+    { from: 'prom', to: 'ctl', label: 'errors 0.2%, p99 180 ms', tone: 'ok', detail: 'Both values are inside the success condition, so the rollout moves on to the next step.' },
+    { from: 'ctl', to: 'mesh', label: 'setWeight 50: v1 50 / v2 50', detail: 'Promotion is gradual. Half the traffic now hits the new version.' },
+    { from: 'ctl', to: 'prom', label: 'AnalysisRun at 50%', detail: 'The same checks run again under more load, where problems like connection pool limits tend to show up.' },
+    { from: 'prom', to: 'ctl', label: 'p99 1.4 s > 500 ms limit', tone: 'bad', detail: 'The analysis fails. No human has to notice; the failed AnalysisRun aborts the rollout.' },
+    { from: 'ctl', to: 'mesh', label: 'abort: v1 100 / v2 0', tone: 'warn', detail: 'Traffic snaps back to v1 within seconds and the canary is scaled down. The Rollout is marked Degraded for the team to investigate.' },
+  ]}
+/>
+
+Good canary metrics are **user-facing**: error rate, latency percentiles, saturation, and business signals (checkout success). Compare canary against baseline over the same window, not against last week.
+
+### A/B testing vs canary
+
+They look similar (split traffic) but answer different questions:
+
+| | Canary | A/B test |
+| --- | --- | --- |
+| Question | Is the new version safe? | Which variant performs better for the business? |
+| Split by | Random share of traffic, increasing over time | Stable user cohorts, held fixed |
+| Duration | Minutes to hours | Days to weeks for statistical significance |
+| Metrics | Errors, latency, saturation | Conversion, engagement, revenue |
+| Owner | Engineering / SRE | Product / data science |
+
+### Feature flags and dark launches
+
+A **feature flag** is a runtime switch that decides whether code paths are active, without redeploying. It **decouples deploy from release**: code ships dark, then is turned on for internal users, then 1% of customers, then everyone.
+
+- **Release flags**: short-lived, removed after rollout.
+- **Ops flags / kill switches**: turn off an expensive feature under load.
+- **Permission and experiment flags**: plans, cohorts, A/B variants.
+- **Dark launch**: run the new code path in production (often for real traffic) but hide its results from users, to test performance.
+
+Flags carry **debt**: stale flags multiply code paths and test combinations. Give each one an owner and an expiry.
+
+### Shadow traffic (mirroring)
+
+Copy live requests to the new version and **discard its responses**. You see how v2 behaves under real load and data with zero user impact. Careful with side effects: shadowed writes must go to a sandbox or be disabled. Envoy, Istio and NGINX support request mirroring.
+
+## Rollback strategies
+
+- **Revert the router** (blue-green) or shift canary weight back to 0: seconds.
+- **Redeploy the previous artifact** (rolling undo, Argo CD sync to a previous Git commit): minutes.
+- **Turn the feature flag off**: seconds, no deploy.
+- **Roll forward**: ship a fix quickly when rollback is impossible (e.g. after a one-way data migration).
+- Rollbacks are only safe if the **database and message formats** remain compatible with the old version, which is why schema changes need special handling.
+
+## Zero-downtime database migrations: expand and contract
+
+The code can roll back in seconds; the database cannot. So schema changes are split into backward-compatible steps, each deployed separately.
+
+```mermaid
+%% Expand-contract: rename column full_name to display_name without downtime
+stateDiagram-v2
+  [*] --> Expand
+  Expand: 1 Expand · add display_name, nullable
+  DualWrite: 2 Deploy code that writes both columns
+  Backfill: 3 Backfill old rows in batches
+  SwitchReads: 4 Deploy code that reads display_name
+  Contract: 5 Contract · stop writing and drop full_name
+  Expand --> DualWrite
+  DualWrite --> Backfill
+  Backfill --> SwitchReads
+  SwitchReads --> Contract
+  Contract --> [*]
+```
+
+Rules of thumb:
+
+- Never rename or drop a column in the same release that stops using it.
+- Add columns as nullable or with a default; add indexes concurrently (`CREATE INDEX CONCURRENTLY` in PostgreSQL).
+- Backfill in small batches to avoid long locks and replication lag.
+- At every step, both the current and previous application version must work.
+- Tools: Flyway, Liquibase, gh-ost and pt-online-schema-change (MySQL), pgroll and Reshape-style tools (PostgreSQL).
+
+## GitOps
+
+**GitOps** makes Git the single source of truth for what should run in each environment. A controller inside the cluster (**Argo CD** or **Flux**) continuously compares the live state with the manifests in Git and reconciles any difference.
+
+- Deploy = merge a PR that changes the image tag. Rollback = revert the commit.
+- **Pull-based**: the cluster pulls changes, so CI does not need cluster credentials.
+- **Drift detection**: manual `kubectl edit` changes are flagged or reverted.
+- Full audit trail through Git history and PR reviews.
+
+## Comparison of strategies
+
+| Strategy | Downtime | Extra cost | Rollback speed | Risk to users | Complexity |
+| --- | --- | --- | --- | --- | --- |
+| Recreate | Yes | None | Slow (redeploy) | High, all at once | Very low |
+| Rolling | None | Small surge | Medium (another rollout) | Medium, grows over time | Low |
+| Blue-green | None | Double during release | Instant (switch back) | High at switch, but short | Medium |
+| Canary | None | Small | Fast (shift weight) | Low, small blast radius | High (needs metrics, routing) |
+| Shadow | None | Extra capacity for copy | Not needed | None (responses discarded) | High (side effects) |
+| Feature flag | None | None | Instant (toggle) | Very low, per cohort | Medium (flag debt) |
+
+## Tools
+
+| Tool | Role |
+| --- | --- |
+| Jenkins | Long-standing self-hosted CI server with a large plugin ecosystem |
+| GitHub Actions, GitLab CI | CI/CD defined as YAML in the repository |
+| Argo CD, Flux | GitOps continuous delivery controllers for Kubernetes |
+| Argo Rollouts, Flagger | Progressive delivery: canary and blue-green with automated metric analysis |
+| Spinnaker | Multi-cloud CD platform from Netflix with automated canary analysis (Kayenta) |
+| LaunchDarkly, Unleash, Flagsmith, flagd | Feature flag management |
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Small, frequent releases are easier to debug and roll back',
+    'Progressive strategies limit the blast radius of bad changes',
+    'Automation removes manual, error-prone release steps',
+    'Feature flags separate shipping code from exposing features',
+  ]}
+  cons={[
+    'Canary and blue-green need good observability and traffic control',
+    'Running two versions at once forces backward compatibility everywhere',
+    'Blue-green doubles infrastructure cost during releases',
+    'Flags and pipelines add their own complexity and debt',
+  ]}
+/>
+
+## Best practices
+
+- Ship **small changes** often; large batches make failures hard to isolate.
+- Use **immutable, signed artifacts** referenced by digest, not mutable tags like `latest`.
+- Gate traffic with **readiness probes** and drain connections on shutdown.
+- Automate **canary analysis** with clear SLO-based thresholds and automatic rollback.
+- Keep **every schema change backward compatible** using expand-contract.
+- Use **feature flags** for risky features, and delete them once rolled out.
+- Deploy outside peak hours only if you must; better to make deploys safe enough to do any time.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix** built Spinnaker and Kayenta for automated canary analysis that compares canary and baseline clusters statistically before promotion.
+- **Google** rolls out changes progressively across regions, a few cells at a time, a practice described in the SRE books.
+- **Facebook / Meta** uses Gatekeeper feature flags to expose features to employees first, then small percentages of users.
+- **Intuit** created Argo CD and Argo Rollouts, now graduated CNCF projects used widely for GitOps.
+- **GitHub** uses gh-ost (which it open-sourced) to run online MySQL schema migrations without locking tables.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Progressive delivery as default**: Argo Rollouts and Flagger integrate with the Kubernetes Gateway API for traffic splitting, so canaries no longer require a full service mesh.
+- **OpenFeature**, a CNCF project, provides a vendor-neutral API and SDKs for feature flags, with providers for LaunchDarkly, Flagsmith, Unleash and its own `flagd`, so flag code is not locked to one vendor.
+- **Supply-chain security** is now part of the pipeline: **SLSA** levels for build provenance, **Sigstore** (cosign, keyless signing and the Rekor transparency log) for signing images, and **SBOMs** in SPDX or CycloneDX format. Regulations such as the EU Cyber Resilience Act and US federal software requirements push SBOM adoption.
+- **Platform engineering**: internal developer platforms (often built on Backstage) give teams golden-path templates where CI/CD, scanning and progressive delivery come preconfigured.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+Opening a new **restaurant menu**. **Recreate** closes the restaurant for a day to change everything. **Rolling** swaps the menu table by table. **Blue-green** prepares a second fully staffed dining room and moves everyone over at once, keeping the old room ready. **Canary** gives the new dish to a few tables first and watches their faces. A **feature flag** is the chef keeping the dish ready in the kitchen and deciding per table whether to serve it. **Shadow traffic** is cooking each order twice and binning the test plate.
+</Callout>
+
+## Interview questions
+
+<QA q="Blue-green vs canary: when would you choose each?">
+**Blue-green** runs two full environments and switches all traffic at once. Choose it when you want a fully tested environment before cutover, instant rollback, and when doubling capacity briefly is affordable. Its weakness is that all users move at once, so a bug that only appears under real traffic hits everyone.
+
+**Canary** sends a small percentage of traffic to the new version and increases it as metrics stay healthy. Choose it for high-traffic services where you want a small blast radius and real-user validation. It needs fine-grained traffic routing and solid metrics. Many teams combine both: a blue-green style environment with canary-weighted traffic shifting.
+</QA>
+
+<QA q="How do you do a zero-downtime database migration?">
+Use **expand and contract**, so both the old and new application versions work at every step:
+
+1. **Expand**: add the new column or table (nullable, no locks; build indexes concurrently).
+2. Deploy code that **writes to both** old and new structures.
+3. **Backfill** existing rows in small batches.
+4. Deploy code that **reads from the new** structure.
+5. **Contract**: stop writing the old structure, then drop it in a later release.
+
+Use online schema tools (gh-ost, pt-online-schema-change) for large MySQL tables. Because each step is backward compatible, application rollback stays safe throughout.
+</QA>
+
+<QA q="A deployment caused errors in production. How do you roll back?">
+First reduce impact, then investigate:
+
+- **Feature flag** off if the change is behind one: seconds.
+- **Shift traffic back**: canary weight to 0, or switch the blue-green router to the old environment.
+- **Redeploy the previous artifact**: `kubectl rollout undo`, or revert the Git commit so Argo CD or Flux syncs the previous version.
+- If the change included a one-way data migration, **roll forward** with a fix instead.
+
+Prevention: automated canary analysis with auto-rollback, backward-compatible schemas, and keeping the previous version's artifact and config readily deployable.
+</QA>
+
+<QA q="Feature flags vs canary releases: what is the difference?">
+A **canary** is a deployment-level technique: a new **binary version** gets a share of traffic, and infrastructure (LB, mesh) does the routing. It protects against bad builds: crashes, memory leaks, latency regressions.
+
+A **feature flag** is an application-level switch: the same binary contains both paths and code decides per user or cohort which to run. It controls **feature exposure**, can target specific users, and toggles instantly without a deploy.
+
+They complement each other: canary the binary to make sure it is healthy, then use flags to gradually release the features inside it.
+</QA>
+
+<QA q="What is GitOps and what problems does it solve?">
+GitOps treats Git as the source of truth for the desired state of the system. An agent in the cluster (Argo CD, Flux) continuously reconciles the live state to match the manifests in Git.
+
+It solves: **auditability** (every change is a reviewed commit), **easy rollback** (git revert), **drift** (manual changes are detected and reverted), and **security** (pull-based, so CI does not need production credentials). Deployments become PR merges, and the same process applies to every environment.
+</QA>
+
+<QA q="In a Kubernetes rolling update, what do maxSurge and maxUnavailable do?">
+`maxSurge` is how many pods above the desired replica count can exist during the update; `maxUnavailable` is how many below the desired count can be not ready. With 10 replicas, `maxSurge: 25%` and `maxUnavailable: 0`, Kubernetes creates up to 3 new pods, waits for them to pass readiness, then terminates old ones, never dropping below 10 ready pods. Higher values speed up the rollout at the cost of more temporary capacity or reduced availability. Readiness probes are what make this safe.
+</QA>
+
+<QA q="How does shadow traffic differ from a canary?">
+With **shadow traffic** the new version receives a copy of real requests, but its responses are discarded, so users are never affected. It is good for testing performance and correctness against real data before any exposure. The catch is side effects: writes, emails or payments from the shadow must be disabled or sandboxed. A **canary** serves real responses to real users, so it validates the full user experience but carries some risk.
+</QA>
+
+<Callout type="key">
+Deploys should be **small, automated, observable and reversible**. In interviews, describe the pipeline stages, pick a strategy (rolling, blue-green, canary) with its trade-offs, explain how you verify and roll back, and always mention backward-compatible database changes with expand-contract.
+</Callout>

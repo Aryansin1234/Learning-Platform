@@ -1,0 +1,480 @@
+export const meta = {
+  title: 'Tokens, Context Windows & Sampling',
+  summary: 'The practical mechanics of calling an LLM: how text becomes tokens, what tokens cost, how big the context really is, how temperature and top-p pick words, and where latency comes from.',
+  level: 'Core',
+  tags: ['tokens', 'BPE', 'tokenizer', 'context window', 'temperature', 'top-p', 'streaming', 'TTFT', 'prompt caching', 'cost'],
+  order: 2,
+};
+
+<Callout type="tldr">
+LLMs read and write **tokens**, subword chunks produced by a tokenizer such as **BPE**. Tokens are the unit of **cost** (you pay per input and output token), **capacity** (the **context window** caps prompt plus output) and **latency** (each output token is one forward pass). **Sampling** settings such as **temperature**, **top-p** and **top-k** decide how the next token is chosen from the model's probabilities. **Streaming** hides latency by showing tokens as they arrive, and **prompt caching** makes repeated prompt prefixes cheaper and faster.
+</Callout>
+
+## Definition
+
+- **Token**: the atomic unit an LLM processes, typically a common word, part of a word, a punctuation mark or a few bytes. "unbelievable" might become `un`, `believ`, `able`.
+- **Tokenizer**: the deterministic program that converts text to token IDs and back. Each model family has its own.
+- **Vocabulary**: the fixed set of tokens a model knows, usually tens of thousands to a few hundred thousand entries.
+- **Context window**: the maximum number of tokens the model can consider in one request, counting system prompt, conversation history, documents, tool definitions and the generated output.
+- **Sampling**: the procedure that turns the model's probability distribution into one chosen token.
+
+## Why it matters
+
+- **Your bill is measured in tokens.** A design that sends 20,000 tokens of context per request costs very differently from one that sends 2,000.
+- **Your latency is measured in tokens.** Time to first token grows with input length; total time grows with output length.
+- **Your capacity is measured in tokens.** If history plus documents exceed the context window, the request fails or something must be dropped.
+- **Your quality depends on sampling.** The same prompt with temperature 0 and temperature 1.2 behaves like two different products.
+- Interview designs for chat assistants and RAG systems commonly expect token budget estimates and a plan for context management.
+
+<KeyNumbers items={[
+  { value: '~4 chars', label: 'Per token for typical English text (rule of thumb)' },
+  { value: '~0.75 words', label: 'Per token in English, so 1,000 tokens is about 750 words' },
+  { value: 'Often more', label: 'Tokens for non-English text than for English with the same meaning; varies by language and tokenizer' },
+  { value: 'Output > input', label: 'Output tokens are usually priced several times higher than input tokens' },
+  { value: 'TTFT + n x TPOT', label: 'Total latency: time to first token plus output tokens times time per token' },
+  { value: 'Prefix only', label: 'Prompt caching matches the identical start of a prompt, not arbitrary pieces' },
+]} />
+
+## Tokenization
+
+### Why not characters or words?
+
+- **Characters**: tiny vocabulary, but sequences become very long, and attention cost grows with the square of length.
+- **Words**: short sequences, but the vocabulary explodes (every name, typo, URL and inflection), and unseen words cannot be represented.
+- **Subwords**: the compromise. Frequent words get a single token; rare words split into reusable pieces. Any string can be represented.
+
+### Byte Pair Encoding (BPE)
+
+BPE, used by GPT models and many others, builds a vocabulary by repeatedly merging the most frequent adjacent pair.
+
+1. Start with individual bytes (or characters) as the vocabulary.
+2. Count every adjacent pair across the training corpus.
+3. Merge the most frequent pair into a new token and record the merge rule.
+4. Repeat until the vocabulary reaches the target size.
+
+Tiny example with the corpus `low low low lower lowest`:
+
+| Step | Most frequent pair | New token | Corpus afterwards |
+| --- | --- | --- | --- |
+| 0 | (start) | | `l o w`, `l o w e r`, `l o w e s t` |
+| 1 | `l` + `o` | `lo` | `lo w`, `lo w e r`, `lo w e s t` |
+| 2 | `lo` + `w` | `low` | `low`, `low e r`, `low e s t` |
+| 3 | `low` + `e` | `lowe` | `low`, `lowe r`, `lowe s t` |
+
+At inference the tokenizer applies the learned merges in order to split new text. **Byte-level BPE** starts from the 256 byte values, so any input, including emoji and binary-looking strings, can be encoded with no unknown token. Other schemes include **WordPiece** (BERT) and **SentencePiece** with BPE or unigram models (LLaMA, T5), which treat spaces as ordinary symbols.
+
+### Tokenization quirks that bite
+
+- **Leading spaces matter**: `" Hello"` and `"Hello"` are usually different tokens.
+- **Numbers split unpredictably**: `12345` may be `123` + `45`, one reason arithmetic is unreliable without tools.
+- **Non-English text** often uses more tokens for the same meaning, so it costs more and fills context faster.
+- **Code and JSON** whitespace, indentation and long identifiers consume tokens. Minified JSON is cheaper than pretty-printed.
+- **Special tokens** mark structure, such as end of text or the start of a chat role. They are inserted by the chat template, not typed by users, and APIs strip attempts to inject them as text.
+- **Different models, different counts.** The same text gives different token counts across providers, so always count with the target model's tokenizer.
+
+### Counting tokens
+
+```python
+import tiktoken
+
+enc = tiktoken.get_encoding("cl100k_base")   # pick the encoding for your model
+text = "Tokenization is surprisingly important for cost."
+ids = enc.encode(text)
+
+print(len(ids))                        # token count
+print([enc.decode([i]) for i in ids])  # see the actual pieces
+```
+
+For providers without a public tokenizer, use their token counting endpoint or read the `usage` field returned with every response, which reports input and output tokens actually billed.
+
+## Counting cost
+
+Most APIs charge separately for **input** (prompt) tokens and **output** (completion) tokens, quoted per million tokens. Cached input tokens are often discounted, and reasoning or thinking tokens are typically billed as output.
+
+```python
+def request_cost(input_tokens, output_tokens, cached_tokens=0,
+                 in_price=3.00, out_price=15.00, cached_price=0.30):
+    """Prices are per million tokens. These numbers are placeholders, not a real price list."""
+    uncached = input_tokens - cached_tokens
+    return (uncached * in_price + cached_tokens * cached_price + output_tokens * out_price) / 1_000_000
+
+# RAG chat turn: 6,000 prompt tokens (4,000 cacheable system + docs), 400 output tokens
+print(round(request_cost(6_000, 400, cached_tokens=4_000), 5))
+```
+
+Back-of-the-envelope for a design interview: 1 million requests per day x 3,000 input tokens x 300 output tokens is 3 billion input and 300 million output tokens per day. Multiply by the per-million prices of your chosen model, then look for the big levers: shorter prompts, caching, smaller models and routing. See [LLM Cost & Latency](#/ai-llm/llm-cost-latency).
+
+## Context windows
+
+The context window is a hard limit on **prompt tokens plus generated tokens**. Everything the model knows about this request has to fit inside it.
+
+```mermaid
+%% What competes for space inside one context window
+flowchart LR
+  subgraph CW ["Context window"]
+    SYS["System prompt"] --> TOOLS["Tool definitions"]
+    TOOLS --> DOCS["Retrieved documents"]
+    DOCS --> HIST["Conversation history"]
+    HIST --> USER["Latest user message"]
+    USER --> OUT["Reserved for output"]
+  end
+```
+
+Sizes vary widely: older and smaller models offer 4K to 32K tokens, many current models 128K to 200K, and some advertise a million or more. Bigger windows are useful, but they are not free.
+
+- **Cost and latency** scale with what you send. A 200K-token prompt is slow to prefill and expensive on every call.
+- **Quality degrades with length.** Models are often worse at using information buried in long inputs.
+- **Output limits are separate.** A model with a huge context may still cap output at a much smaller number of tokens.
+
+### Lost in the middle
+
+Research by Liu et al. (2023), "Lost in the Middle", found that models answer questions best when the relevant information sits near the **beginning or end** of a long context, and worse when it is in the **middle**, a U-shaped curve. Newer models have improved, and synthetic "needle in a haystack" tests are often near perfect, but harder tasks that need reasoning over many scattered facts still degrade with length.
+
+Practical consequences:
+
+- Put the **instructions** and the **most relevant documents** near the start or the end, and restate the key question after long documents.
+- **Retrieve less, but better**: a few highly relevant chunks beat stuffing in everything. See [RAG](#/ai-llm/rag).
+- Test with your own long-context evals rather than trusting the advertised window size.
+
+### Managing long conversations
+
+| Strategy | How | Trade-off |
+| --- | --- | --- |
+| Sliding window | Keep the last N turns | Simple; forgets early facts |
+| Summarisation | Replace old turns with a running summary | Keeps gist; loses detail, costs an extra call |
+| Retrieval memory | Store turns as embeddings, fetch relevant ones | Scales to long histories; retrieval can miss |
+| Structured state | Extract facts (name, order ID) into a state object | Precise; needs schema design |
+| Truncate documents | Trim or chunk large tool outputs | Cheap; may drop the needed part |
+
+See [Agent Memory](#/agentic-ai/agent-memory) for the agent version of this problem.
+
+## Sampling
+
+At each step the model outputs **logits**, one raw score per vocabulary token. Softmax converts them to probabilities. Sampling picks one.
+
+### Temperature
+
+Temperature divides the logits before softmax: `p_i = exp(z_i / T) / sum_j exp(z_j / T)`.
+
+Worked example with three candidate tokens and logits 2.0, 1.0 and 0.1:
+
+| Temperature | Token A | Token B | Token C | Effect |
+| --- | --- | --- | --- | --- |
+| 0.5 | 0.864 | 0.117 | 0.019 | Sharper: the top choice dominates |
+| 1.0 | 0.659 | 0.242 | 0.099 | The model's raw distribution |
+| 2.0 | 0.502 | 0.304 | 0.194 | Flatter: unlikely tokens get real chances |
+
+- **T = 0** (or very near it) means **greedy decoding**: always take the top token. Best for extraction, classification and code where you want consistency.
+- **T around 0.7 to 1.0** is a common default for chat and creative writing.
+- **High T** increases diversity and also errors and incoherence.
+
+### Top-k, top-p and friends
+
+- **Top-k**: keep only the k most likely tokens, renormalise, sample. Simple, but a fixed k is too many when the model is confident and too few when it is not.
+- **Top-p (nucleus sampling)**: keep the smallest set of tokens whose probabilities add up to at least p (for example 0.9), then sample. Adapts to the model's confidence.
+- **Min-p**: keep tokens whose probability is at least a fraction of the top token's probability. Popular in open-source inference engines.
+- **Frequency and presence penalties**: lower the score of tokens that already appeared, to reduce repetition.
+- **Seed**: some APIs accept a seed for best-effort reproducibility. Exact determinism is still not guaranteed, because batched GPU computation and floating-point ordering can differ between runs.
+- **Logit bias**: add or subtract from specific token scores, for example to ban a word.
+
+A common guideline from providers is to tune **either** temperature **or** top-p, not both at once.
+
+```python
+import numpy as np
+
+def sample(logits, temperature=1.0, top_k=None, top_p=None, rng=np.random.default_rng()):
+    if temperature == 0:
+        return int(np.argmax(logits))                 # greedy
+    z = np.asarray(logits, float) / temperature
+    probs = np.exp(z - z.max())
+    probs /= probs.sum()
+
+    order = np.argsort(probs)[::-1]                   # most likely first
+    keep = np.ones_like(probs, dtype=bool)
+    if top_k is not None:
+        keep[order[top_k:]] = False
+    if top_p is not None:
+        cum = np.cumsum(probs[order])
+        cutoff = np.searchsorted(cum, top_p) + 1      # smallest set reaching top_p
+        keep[order[cutoff:]] = False
+
+    probs = np.where(keep, probs, 0)
+    probs /= probs.sum()
+    return int(rng.choice(len(probs), p=probs))
+
+print(sample([2.0, 1.0, 0.1], temperature=0.7, top_p=0.9))
+```
+
+### Which settings for which task
+
+| Task | Temperature | Top-p | Notes |
+| --- | --- | --- | --- |
+| Extraction, classification, JSON | 0 to 0.2 | 1.0 | Pair with structured output |
+| Code generation | 0 to 0.4 | 0.95 | Higher for brainstorming alternatives |
+| RAG question answering | 0 to 0.3 | 1.0 | Reduce made-up content |
+| General chat | 0.6 to 0.9 | 0.9 to 1.0 | Provider defaults are usually fine |
+| Creative writing, ideation | 0.9 to 1.2 | 0.95 | Expect more variance and errors |
+| Self-consistency voting | 0.7 to 1.0 | 1.0 | Diversity is the point |
+
+Reasoning models often fix or restrict sampling parameters; check the provider documentation.
+
+## Max tokens, stop sequences and finish reasons
+
+- **Max tokens** (often `max_tokens` or `max_output_tokens`) caps generated length. It protects cost and latency but cuts answers off mid-sentence, or mid-JSON, if set too low. For reasoning models the budget may need to cover thinking tokens too.
+- **Stop sequences** end generation when a given string appears, for example `"\n\nUser:"` or a closing tag. The stop string itself is usually not returned.
+- **Finish reason** tells you why generation ended. Always check it.
+
+```mermaid
+%% Finish reasons your code should handle after each response
+stateDiagram-v2
+  [*] --> Generating
+  Generating --> Stop: end token or stop sequence
+  Generating --> Length: hit max tokens
+  Generating --> ToolCall: model requested a tool
+  Generating --> Filtered: safety filter
+  Stop --> [*]
+  Length --> Retry: raise limit or continue
+  ToolCall --> Generating: send tool result
+  Filtered --> [*]
+  Retry --> Generating
+```
+
+A truncated response (`length`) that you then parse as JSON is a classic production bug. Treat it as a failure, not as a valid answer.
+
+## Streaming
+
+Without streaming the user stares at a spinner until the last token is generated. With streaming the server sends tokens as they are produced, usually via **Server-Sent Events (SSE)** over HTTP, so the first words appear within the time to first token.
+
+```mermaid
+%% Streaming a completion over server-sent events through your backend
+sequenceDiagram
+  participant B as Browser
+  participant S as Your backend
+  participant L as LLM API
+  B->>S: POST /chat (message)
+  S->>L: create completion, stream true
+  L-->>S: event: delta "The"
+  S-->>B: data: "The"
+  L-->>S: event: delta " answer"
+  S-->>B: data: " answer"
+  L-->>S: event: done, usage, finish_reason
+  S-->>B: data: [DONE]
+  Note over S: Log usage, persist the full message
+```
+
+```typescript
+// Read an SSE-style token stream from your own backend in the browser.
+const res = await fetch("/api/chat", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ message: "Explain BPE in two sentences" }),
+});
+
+const reader = res.body!.getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+  const events = buffer.split("\n\n");
+  buffer = events.pop() ?? "";            // keep the incomplete tail
+  for (const evt of events) {
+    const data = evt.replace(/^data: /, "");
+    if (data === "[DONE]") continue;
+    appendToUI(JSON.parse(data).delta);
+  }
+}
+```
+
+Streaming design notes:
+
+- **Proxies and load balancers** must not buffer the response; disable buffering and set long idle timeouts.
+- **Structured output** is harder to stream: either stream text and validate at the end, or use a partial JSON parser.
+- **Moderation** on streamed output must run incrementally or accept that some tokens reach the user before a check fails.
+- **Cancellation**: when the user closes the tab, abort the upstream request to stop paying for tokens nobody reads.
+- **Reconnection**: for long generations, store progress server-side so a dropped connection can resume, a theme in [Design ChatGPT](#/agentic-ai/design-chatgpt).
+
+## Latency anatomy
+
+A single LLM call has distinct phases with different bottlenecks.
+
+| Phase | What happens | Scales with | Bottleneck |
+| --- | --- | --- | --- |
+| Network and queueing | Request travels, waits for a GPU slot | Load, region | Capacity, rate limits |
+| Prefill | All prompt tokens processed in parallel, KV cache built | Input tokens | GPU compute |
+| First token | First sample emitted | Prefill time | Ends the TTFT period |
+| Decode | One token per step, reading all weights and the KV cache | Output tokens | GPU memory bandwidth |
+| Post-processing | Parsing, validation, guardrails | Your code | CPU, extra calls |
+
+Key metrics:
+
+- **TTFT (time to first token)**: queueing plus prefill. Dominates perceived latency in chat. Long prompts raise it; prompt caching lowers it.
+- **TPOT (time per output token)** or **ITL (inter-token latency)**: the gap between streamed tokens. Its inverse is **tokens per second**.
+- **End-to-end latency**: roughly TTFT + output tokens x TPOT. A 500-token answer at 50 tokens per second takes about 10 seconds after the first token, which is why concise outputs are the biggest single latency win.
+- **Throughput**: total tokens per second across all users on a server. Batching raises throughput but can raise per-user latency; see [LLM Inference & Serving](#/ai-llm/llm-inference-serving).
+
+<Walkthrough
+  title="Anatomy of one streamed LLM request"
+  height={300}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'chat UI', x: 8, y: 50, kind: 'user' },
+    { id: 'api', label: 'Backend', sub: 'your service', x: 30, y: 50, kind: 'service' },
+    { id: 'gw', label: 'LLM API', sub: 'gateway + queue', x: 54, y: 20, kind: 'lb' },
+    { id: 'cache', label: 'Prefix cache', sub: 'KV blocks', x: 54, y: 82, kind: 'cache' },
+    { id: 'gpu', label: 'GPU worker', sub: 'model replica', x: 85, y: 50, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'user', to: 'api', label: 'send message', detail: 'The clock starts. Everything until the first visible word counts toward perceived latency.' },
+    { from: 'api', to: 'gw', label: 'system + history + docs, stream', detail: 'The backend assembles the prompt: stable system prompt first, then retrieved documents, history and the new message. Here it totals 8,000 tokens.' },
+    { from: 'gw', to: 'gpu', label: 'queued, then scheduled', tone: 'warn', detail: 'Under load, requests wait for a slot in a batch. Rate limits and capacity show up here as extra TTFT.' },
+    { from: 'gpu', to: 'cache', label: 'lookup prefix hash', detail: 'The server checks whether the first part of the prompt was processed recently.' },
+    { from: 'cache', to: 'gpu', label: 'hit: 6,000 tokens reused', tone: 'ok', detail: 'Cached KV blocks for the shared prefix are reused, so only the remaining 2,000 tokens need prefill. TTFT and cost both drop.' },
+    { from: 'gpu', to: 'gpu', label: 'prefill 2,000 tokens', detail: 'Remaining prompt tokens are processed in one parallel pass. This is compute-bound and is the main part of TTFT for long prompts.' },
+    { from: 'gpu', to: 'api', label: 'first token (TTFT)', tone: 'ok', detail: 'The first sampled token streams back. The user sees the answer begin.' },
+    { from: 'gpu', to: 'api', label: 'decode 300 tokens', detail: 'Each further token is a separate step, bounded by memory bandwidth. At 60 tokens per second, 300 tokens take about 5 seconds.' },
+    { from: 'api', to: 'user', label: 'stream deltas, then usage', detail: 'The backend relays deltas over SSE, then logs usage (input, cached, output tokens) and the finish reason.' },
+  ]}
+/>
+
+## Prompt caching
+
+Many requests share the same beginning: a long system prompt, tool definitions, a policy document, a codebase summary. **Prompt caching** stores the computed KV cache for that prefix so later requests skip recomputing it.
+
+- **Prefix match only.** The cache key is the exact sequence of tokens from the start. Change one character early in the prompt and everything after it misses.
+- **Order your prompt from most stable to most variable**: system prompt, tools, static documents, then conversation history, then the new user message. Never put a timestamp or request ID at the top.
+- **Provider behaviour differs.** Some providers cache automatically above a minimum prompt length; others require you to mark cache breakpoints explicitly. Cached tokens are typically billed at a steep discount, and entries expire after minutes of inactivity unless refreshed. Check current documentation for exact rules and prices.
+- **Self-hosted engines** such as vLLM (automatic prefix caching) and SGLang (RadixAttention) implement the same idea across requests on one server.
+- **Not the same as response caching.** Prompt caching still runs the model and generates a fresh answer. Caching whole responses, exact or semantic, skips the model entirely; see [Caching](#/data-storage/caching).
+
+## Advantages and disadvantages
+
+<ProsCons
+  prosTitle="What token-level control gives you"
+  pros={[
+    'Predictable cost model: tokens in, tokens out',
+    'Sampling knobs trade creativity against consistency per task',
+    'Streaming makes multi-second generations feel responsive',
+    'Prompt caching cuts cost and TTFT for repeated prefixes',
+    'Stop sequences and max tokens bound runaway outputs',
+  ]}
+  consTitle="What it costs you"
+  cons={[
+    'Token counts differ per model, so estimates must be per tokenizer',
+    'Long contexts are expensive and often less accurate in the middle',
+    'Sampling makes outputs non-deterministic, complicating tests',
+    'Streaming complicates validation, moderation and proxies',
+    'Cache hits depend on careful prompt ordering and can silently break',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use large contexts** when the task genuinely needs a whole document (contract review, codebase questions) and the cost is acceptable. **Prefer retrieval** when only a small slice is relevant per question.
+- **Use temperature 0** for anything parsed by code. **Avoid** it for brainstorming or for generating diverse samples to vote on.
+- **Stream** any user-facing generation longer than a sentence. **Do not stream** background batch jobs; use batch APIs instead, which are often cheaper.
+- **Use prompt caching** whenever a large prefix repeats within minutes. It does little for one-off prompts.
+
+## Best practices
+
+- **Log usage per request**: input, cached, output and reasoning tokens, plus TTFT and total latency. You cannot optimise what you do not measure.
+- **Set max tokens deliberately** per endpoint and handle the `length` finish reason.
+- **Count tokens before sending** and trim history or documents to a budget that leaves room for output.
+- **Ask for concise output** in the prompt; output tokens are both the slowest and the most expensive.
+- **Keep prompts cache-friendly**: stable prefix, variable suffix, no dynamic content at the top.
+- **Pin sampling settings** in versioned config with the prompt, not scattered in code.
+- **Cancel upstream calls** when the client disconnects.
+
+## Common pitfalls
+
+- Estimating tokens as words, then blowing the context window with non-English or code-heavy input.
+- Forgetting that tool definitions and JSON schemas consume input tokens on every call.
+- Parsing a truncated response because `finish_reason` was ignored.
+- Putting the current date or user ID at the top of the system prompt and destroying prompt cache hits.
+- Assuming temperature 0 and a seed produce byte-identical outputs forever.
+- Nginx or a CDN buffering SSE responses, so users see the whole answer arrive at once.
+- Stuffing 100 retrieved chunks into context and getting worse answers than with 5.
+
+## Real-world examples
+
+<Callout type="example">
+- **OpenAI tiktoken** is an open-source BPE tokenizer library used to count tokens for OpenAI models.
+- **Hugging Face tokenizers** provides fast BPE, WordPiece and unigram implementations used across open models.
+- **Anthropic, OpenAI and Google Gemini** all offer prompt caching in their APIs, with discounted pricing for cached input tokens.
+- **vLLM and SGLang** implement automatic prefix caching for self-hosted models, reusing KV cache blocks across requests.
+- **Chat products** universally stream responses over SSE or WebSockets so the answer starts within about a second.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Million-token contexts** are offered by some providers, shifting the question from "does it fit" to "is it worth the cost and does quality hold up".
+- **Reasoning token budgets**: reasoning models bill hidden thinking tokens as output and expose controls for effort or budget, a new dimension in cost estimates.
+- **Cheaper cached input**: prompt caching discounts have made long, stable system prompts and tool catalogs economical.
+- **Context engineering** has become a recognised discipline: deciding exactly what goes into the window for each step of an agent.
+- **Speculative decoding** and similar techniques, now common in serving stacks, raise tokens per second without changing outputs.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Prompt caching', tagline: 'Reuse computation for a shared prefix', points: ['Model still runs and generates fresh output', 'Exact prefix match on tokens', 'Cuts TTFT and input cost', 'Provider or inference-engine feature'] },
+  { title: 'Response caching', tagline: 'Reuse a whole previous answer', points: ['Model is skipped entirely', 'Exact key or semantic similarity match', 'Cuts all cost and latency on hit', 'Risk of stale or wrong answers for similar but different questions'] },
+  { title: 'KV cache', tagline: 'Reuse within one generation', points: ['Stores keys and values of earlier tokens', 'Lives for the duration of a request', 'Makes each decode step cheap', 'Main consumer of GPU memory in serving'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Think of the model as a **typist paid by the keystroke** working at a **desk of fixed size**. Tokens are keystrokes: reading your brief (input) is cheap and fast because the typist skims it all at once, but every word typed back (output) takes its own moment. The desk is the context window: pile on too many papers and the ones in the middle get overlooked. Temperature is how adventurous the typist is with word choice. Prompt caching is leaving the standard instruction binder open on the desk so it does not need to be reread for every job.
+</Callout>
+
+## Interview questions
+
+<QA q="What is a token and why do LLMs use subword tokenization?">
+A token is the unit the model reads and writes, typically a frequent word, a word fragment or a few bytes. Subword schemes such as BPE balance two extremes: characters give a tiny vocabulary but very long sequences (expensive attention), while whole words give an enormous vocabulary and cannot handle unseen words. BPE starts from bytes and repeatedly merges the most frequent adjacent pair, so common words become single tokens and rare words decompose into known pieces. Byte-level BPE can encode any input with no unknown token. Rule of thumb for English: about 4 characters or 0.75 words per token.
+</QA>
+
+<QA q="How would you estimate the monthly cost of an LLM feature?">
+Estimate per request: input tokens (system prompt, tools, retrieved documents, history, user message) and output tokens (including reasoning tokens if applicable). Multiply by requests per month and by per-million prices for input, cached input and output. Example: 30 million requests per month, 4,000 input tokens of which 3,000 are cacheable, and 300 output tokens. Then identify levers: prompt caching for the stable prefix, shorter outputs, trimming history, routing easy requests to a smaller model, batch APIs for offline work, and response caching for repeated questions. Validate with real `usage` logs after launch.
+</QA>
+
+<QA q="Explain temperature, top-k and top-p.">
+- **Temperature** divides logits before softmax. Below 1 it sharpens the distribution (more deterministic), above 1 it flattens it (more diverse). At 0 it becomes greedy argmax.
+- **Top-k** keeps only the k most likely tokens and renormalises.
+- **Top-p** (nucleus) keeps the smallest set of tokens whose cumulative probability reaches p, so the candidate set shrinks when the model is confident and grows when it is unsure.
+
+Use low temperature for extraction, classification and code; moderate for chat; higher for creative work and self-consistency sampling. Usually tune one of temperature or top-p, not both.
+</QA>
+
+<QA q="Why is temperature 0 not fully deterministic?">
+Greedy decoding picks the argmax, but the logits themselves can differ slightly between runs. GPU kernels use floating-point arithmetic where the order of additions changes results in the last bits, and that order can depend on batch size and which other requests share the batch. When two tokens are nearly tied, a tiny difference flips the choice, and the rest of the output diverges. Providers may also update model versions or infrastructure. Seeds give best-effort reproducibility only. Tests should therefore assert on properties (schema valid, contains the right entity) rather than exact strings.
+</QA>
+
+<QA q="What is the lost-in-the-middle effect and how do you design around it?">
+Studies (Liu et al., 2023) found that models use information at the start and end of a long context better than information in the middle, producing a U-shaped accuracy curve. Design responses: retrieve and include fewer, more relevant chunks; rerank so the best evidence is placed first or last; restate the question and key instructions after long documents; split very long tasks into map-reduce steps over chunks; and build long-context evals on your own data rather than trusting advertised window size or needle-in-a-haystack scores.
+</QA>
+
+<QA q="Break down the latency of an LLM call. Which part would you optimise first?">
+Network and queueing, then **prefill** (process all input tokens in parallel, compute-bound), giving **time to first token**; then **decode**, one token per step, bound by memory bandwidth, measured as time per output token; then post-processing. End-to-end is roughly TTFT + output tokens x TPOT.
+
+For chat UX, stream so perceived latency is TTFT, and shrink TTFT with prompt caching and shorter prompts. For total latency, reduce output length first, because output tokens are sequential; then use a smaller or faster model, speculative decoding, or parallelise independent calls. Reasoning models add thinking tokens before the first visible token, so budget them explicitly.
+</QA>
+
+<QA q="How does streaming work and what complications does it add?">
+The API returns tokens incrementally, usually over Server-Sent Events: a long-lived HTTP response with `data:` lines containing deltas, ending with a final event carrying usage and the finish reason. Your backend relays these to the client.
+
+Complications: proxies must not buffer and need long timeouts; JSON outputs cannot be validated until complete (use partial parsers or validate at the end); moderation and guardrails must run incrementally; error handling mid-stream is awkward because HTTP 200 has already been sent; cancellation must propagate upstream to stop billing; and you need to persist the assembled message and usage when the stream ends.
+</QA>
+
+<QA q="What is prompt caching and how do you maximise cache hits?">
+Prompt caching stores the KV cache computed for a prompt prefix, so a later request starting with exactly the same tokens skips that prefill. It lowers TTFT and is billed at a discount. It is prefix-based, so maximise hits by putting stable content first (system prompt, tool definitions, static documents), variable content last (history, user message), keeping that prefix byte-identical (no timestamps, IDs or reordered tools), and sending requests close enough together that the entry has not expired. Monitor cached token counts in the usage data; a sudden drop usually means someone changed the start of the prompt.
+</QA>
+
+<QA q="What happens when the conversation exceeds the context window?">
+The API rejects the request or the oldest content must be dropped, so the application must manage it. Options: keep a sliding window of recent turns; summarise older turns into a running summary; store history in a vector index and retrieve relevant turns; extract durable facts into structured state; and truncate or summarise large tool outputs. Always reserve room for the output and count tokens with the target model's tokenizer before sending. For agents, compaction steps that rewrite the context are a common pattern.
+</QA>
+
+<Callout type="key">
+Tokens are the **unit of cost, capacity and latency**. Count them with the right tokenizer, keep prompts **cache-friendly** and outputs **short**, pick **sampling settings per task** (low temperature for anything parsed by code), always check the **finish reason**, **stream** user-facing responses, and remember that a bigger context window is not a substitute for putting the right information in it.
+</Callout>

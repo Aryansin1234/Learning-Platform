@@ -1,0 +1,291 @@
+export const meta = {
+  title: 'Consistent Hashing',
+  summary: 'Spread keys across nodes so that adding or removing a node moves only a small share of keys, not almost all of them.',
+  level: 'Intermediate',
+  tags: ['hash ring', 'virtual nodes', 'ketama', 'Cassandra', 'Dynamo', 'Maglev', 'rendezvous hashing', 'sharding'],
+  order: 6,
+};
+
+<Callout type="tldr">
+Consistent hashing places nodes and keys on the same circular hash space; each key belongs to the first node clockwise from it. When a node joins or leaves, only the keys next to it move, about `1/N` of the total, instead of nearly all keys as with `hash(key) % N`. **Virtual nodes** smooth out the load, and **replicating to the next R nodes** gives fault tolerance.
+</Callout>
+
+## Definition
+
+**Consistent hashing** is a technique for distributing keys (cache entries, rows, sessions, requests) across a set of nodes so that when nodes are **added or removed, only a minimal number of keys move**. It was introduced by Karger et al. in 1997 for distributed web caching and is now a building block of distributed caches, databases, load balancers and CDNs.
+
+## Why it matters: the problem with modulo hashing
+
+The naive way to pick a node is `node = hash(key) % N`. It spreads keys evenly, but it breaks badly when `N` changes.
+
+| Key hash | `% 4` (4 nodes) | `% 5` (5 nodes) | Moved? |
+| --- | --- | --- | --- |
+| 10 | 2 | 0 | Yes |
+| 11 | 3 | 1 | Yes |
+| 12 | 0 | 2 | Yes |
+| 20 | 0 | 0 | No |
+| 21 | 1 | 1 | No |
+| 22 | 2 | 2 | No |
+| 23 | 3 | 3 | No |
+| 25 | 1 | 0 | Yes |
+
+Across all keys, going from 4 to 5 nodes remaps about **80%** of them. For a cache, that means a sudden wave of misses that hammers the database; for a database, it means moving most of the data over the network. Consistent hashing moves only about **20%** in the same case (the share the new node takes over).
+
+```mermaid
+%% Adding a fifth node: modulo reshuffles almost everything, a ring moves only one slice
+flowchart LR
+  subgraph MOD ["hash(key) % N, N from 4 to 5"]
+    M1["~80% of keys change node"] --> M2["Mass cache misses / data migration"]
+  end
+  subgraph RING ["Consistent hashing, 4 to 5 nodes"]
+    R1["~20% of keys move, all to the new node"] --> R2["Other nodes untouched"]
+  end
+```
+
+## How it works
+
+1. Pick a hash space, for example **0 to 2^32 - 1**, and treat it as a **ring** where the largest value wraps to 0.
+2. **Hash each node** (by its ID or IP) to a position on the ring.
+3. **Hash each key** to a position on the same ring.
+4. A key belongs to the **first node clockwise** from its position (its successor).
+
+```mermaid
+%% Keys walk clockwise to the next node on the ring
+flowchart LR
+  A(("Node A · pos 100")) --> k1["key x · pos 150"]
+  k1 --> B(("Node B · pos 300"))
+  B --> k2["key y · pos 420"]
+  k2 --> C(("Node C · pos 600"))
+  C --> k3["key z · pos 900"]
+  k3 -->|wraps around| A
+```
+
+Here `key x` belongs to Node B, `key y` to Node C, and `key z` wraps around to Node A.
+
+### Adding and removing nodes
+
+- **Add node D** between A and B: only keys between A and D (D's predecessor and D) move from B to D. Everything else stays put.
+- **Remove node B**: only B's keys move, to its successor C. A and C's existing keys are untouched.
+
+On average a change moves about **K / N keys** (K keys, N nodes).
+
+Walk through one lookup with a ketama-style client, then watch what happens to that key when Node D joins at position 220.
+
+<Walkthrough
+  title="Key lookup on the ring, then a node joins"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'App', sub: 'ketama client', x: 10, y: 50, kind: 'service' },
+    { id: 'a', label: 'Node A', sub: 'pos 100', x: 38, y: 16, kind: 'cache' },
+    { id: 'd', label: 'Node D (new)', sub: 'pos 220', x: 64, y: 16, kind: 'cache' },
+    { id: 'b', label: 'Node B', sub: 'pos 300', x: 88, y: 50, kind: 'cache' },
+    { id: 'c', label: 'Node C', sub: 'pos 600', x: 52, y: 84, kind: 'cache' },
+  ]}
+  steps={[
+    { from: 'client', to: 'client', label: 'hash(user:77) = 150', detail: 'The client hashes the key onto the same ring as the nodes.' },
+    { from: 'client', to: 'client', label: 'successor(150) → Node B @300', detail: 'A binary search over the sorted node positions finds the first node clockwise from 150. Node D is not on the ring yet, so that is B.' },
+    { from: 'client', to: 'b', label: 'GET user:77', detail: 'The request goes straight to Node B. No central lookup service is needed.' },
+    { from: 'b', to: 'client', label: 'VALUE user:77', tone: 'ok', detail: 'B owns every key between A (100) and B (300).' },
+    { from: 'd', to: 'd', label: 'join ring at pos 220', tone: 'warn', detail: 'Node D is added. Its position falls between A and B, so it takes over the range from 100 to 220.' },
+    { from: 'b', to: 'd', label: 'move keys in range (100, 220]', detail: 'Only keys in that slice move, and only from D’s successor B. user:77 at 150 is one of them. A and C keep all their keys.' },
+    { from: 'client', to: 'client', label: 'ring updated: successor(150) → D', detail: 'The client gets the new membership and recomputes. Keys between 220 and 300 still map to B.' },
+    { from: 'client', to: 'd', label: 'GET user:77', detail: 'The same key now goes to Node D. With modulo hashing, most keys would have changed node instead of one slice.' },
+    { from: 'd', to: 'client', label: 'VALUE user:77', tone: 'ok', detail: 'Roughly K / N keys moved. In a pure cache the moved keys are simply misses that refill; in a database the data is streamed before ownership switches.' },
+  ]}
+/>
+
+Try it. Add and remove nodes, change the number of virtual nodes, and compare how many keys move on the ring versus with modulo hashing.
+
+<HashRing />
+
+## Key features
+
+- **Minimal disruption**: a membership change only affects neighbouring ranges.
+- **Scalability**: nodes can be added one at a time without a global reshuffle.
+- **Load balancing with virtual nodes**: each physical node appears many times on the ring, so its share of keys evens out.
+- **Fault tolerance through replication**: store each key on its owner **and the next R - 1 distinct nodes clockwise**. If the owner dies, the next replica already has the data (Dynamo, Cassandra).
+
+### Virtual nodes
+
+With only a few nodes, random positions leave **uneven gaps**: one node might own 50% of the ring. Virtual nodes (vnodes) fix this by hashing each physical node to **many positions** (for example `A#0`, `A#1`, ... `A#149`).
+
+```mermaid
+%% Typical ring share with 3 physical nodes and no virtual nodes
+pie showData
+  title "Ring share without virtual nodes"
+  "Node A" : 52
+  "Node B" : 31
+  "Node C" : 17
+```
+
+With 100-200 vnodes per node, each node's share usually lands within a few percent of the fair `1/N`. Vnodes also help when a node fails: its many small ranges are spread over **all** remaining nodes instead of dumping everything on one neighbour. You can give **bigger machines more vnodes** to weight them.
+
+### Hotspot keys
+
+Virtual nodes balance the **number of keys**, not their **popularity**. A single very hot key still lands on one node. Fixes: **replicate the hot key** to several nodes and read from any of them, add a local cache in front, or split the key (`item:42#1` ... `item:42#8`).
+
+## Implementation
+
+A ring is just a **sorted array of positions**; a lookup is a **binary search** for the first position at or after the key's hash.
+
+```js
+import crypto from 'node:crypto';
+
+const hash = (s) => crypto.createHash('md5').update(s).digest().readUInt32BE(0);
+
+class HashRing {
+  constructor(vnodes = 150) {
+    this.vnodes = vnodes;
+    this.ring = [];            // sorted [{ pos, node }]
+  }
+
+  addNode(node) {
+    for (let i = 0; i < this.vnodes; i++) {
+      this.ring.push({ pos: hash(`${node}#${i}`), node });
+    }
+    this.ring.sort((a, b) => a.pos - b.pos);
+  }
+
+  removeNode(node) {
+    this.ring = this.ring.filter((v) => v.node !== node);
+  }
+
+  getNode(key) {
+    if (!this.ring.length) return null;
+    const h = hash(key);
+    let lo = 0, hi = this.ring.length;
+    while (lo < hi) {                     // bisect: first pos >= h
+      const mid = (lo + hi) >> 1;
+      if (this.ring[mid].pos < h) lo = mid + 1; else hi = mid;
+    }
+    return this.ring[lo % this.ring.length].node;   // wrap around
+  }
+}
+
+const ring = new HashRing();
+['cache-a', 'cache-b', 'cache-c'].forEach((n) => ring.addNode(n));
+ring.getNode('user:123');   // e.g. 'cache-b'
+```
+
+Lookup is **O(log(N · V))** for N nodes and V vnodes each. Adding a node costs O(V log(N · V)) to insert and re-sort.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Only about 1/N of keys move when a node joins or leaves',
+    'Nodes can be added or removed incrementally',
+    'Virtual nodes give even load and support weighted nodes',
+    'Natural replication: the next R nodes on the ring hold copies',
+  ]}
+  cons={[
+    'Uneven distribution without enough virtual nodes',
+    'Does not fix hot keys: popularity is not balanced',
+    'More complex than modulo; clients must share the same ring view',
+    'Lookups are O(log N), and many vnodes use more memory',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Memcached clients**: the **ketama** algorithm (from Last.fm) is a client-side consistent hashing scheme used by many Memcached libraries.
+- **Amazon Dynamo and Apache Cassandra**: the 2007 Dynamo paper popularised a ring with virtual nodes and replication to the next N nodes; Cassandra, Riak and ScyllaDB follow the same token-ring model.
+- **Load balancers**: Nginx (`hash ... consistent`), HAProxy and Envoy (`RING_HASH` and `MAGLEV` policies) use consistent hashing for sticky routing to caches and stateful backends.
+- **CDNs**: route a URL to the same cache server within a point of presence so each object is stored once, not on every server.
+- **Related, not a ring**: **Redis Cluster** uses a fixed set of **16384 hash slots** (`CRC16(key) mod 16384`). Slots are assigned to nodes, and rebalancing moves whole slots. It gets the same "move only a little" benefit with a simpler, explicit mapping.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Bounded-load consistent hashing** is now a standard proxy feature: HAProxy (`hash-balance-factor`) and Envoy (`hash_balance_factor`) cap how far above average any backend can go, spilling extra keys to the next node.
+- **Maglev hashing** is a first-class load-balancing policy in Envoy and is used in eBPF-based L4 balancers such as Cilium, giving fast table lookups and near-perfect balance.
+- **Hash slot models** keep gaining ground for operability: Redis Cluster and Valkey use 16384 slots, and recent Valkey releases (9.0, 2025) improved slot migration so resharding is safer.
+- **Cache-aware routing for LLM inference**: inference gateways route requests with the same prompt prefix to the same model server so its KV cache is reused, using consistent-hash or prefix-aware routing.
+</Callout>
+
+## Comparison with related concepts
+
+### Modulo vs consistent hashing
+
+<Compare items={[
+  { title: 'Modulo hashing', tagline: '`hash(key) % N`', points: ['O(1) lookup, trivial to implement', 'Perfectly even with a good hash', 'Changing N remaps almost every key', 'Fine when N never changes'] },
+  { title: 'Consistent hashing', tagline: 'Hash ring with successors', points: ['O(log N) lookup with binary search', 'Even only with virtual nodes', 'Changing N moves about 1/N of keys', 'Built for clusters that grow, shrink and fail'] },
+]} />
+
+### Sharding vs consistent hashing
+
+**Sharding** is the goal: split data across machines. **Consistent hashing** is one **strategy** for deciding which shard a key goes to. Other strategies are range sharding (by ID or date range), directory or lookup-table sharding, and fixed hash slots (Redis Cluster). Consistent hashing is chosen when the shard count changes often and you want minimal data movement.
+
+### Alternatives
+
+| Algorithm | Idea | Strengths | Trade-offs | Used by |
+| --- | --- | --- | --- | --- |
+| Rendezvous (HRW) hashing | For each key, score every node with `hash(key, node)`; highest score wins | Even, minimal movement, no ring, easy weighting | O(N) per lookup | Some CDNs, distributed caches, Apache Ignite |
+| Jump consistent hash (Google, 2014) | Short arithmetic loop maps a key to bucket 0..N-1 | No memory, very even, fast | Buckets must be numbered; can only add or remove at the end | Sharded storage with numbered shards |
+| Maglev hashing (Google, 2016) | Builds a fixed-size lookup table from node preferences | O(1) lookup, near-perfect balance | Slightly more disruption than a ring on changes | Google Maglev, Envoy, Cilium |
+| Bounded loads (Google, 2017) | Ring hashing, but a node above a load cap passes the key on | Caps hotspots while staying mostly consistent | Some keys move when load shifts | Vimeo (via HAProxy), HAProxy, Envoy |
+
+## Analogy
+
+<Callout type="analogy">
+**Books on shelves around a circular room**. Each book goes on the first shelf clockwise from where its title lands. When you add a new shelf, you only move the books between it and the shelf before it; every other shelf is untouched. With modulo hashing, adding one shelf would mean renumbering and moving almost every book in the room. Virtual nodes are like giving each librarian several small shelf sections spread around the room, so nobody ends up with all the popular aisles.
+</Callout>
+
+## Interview questions
+
+<QA q="What is consistent hashing and why is it better than modulo hashing?">
+Consistent hashing maps both nodes and keys onto a ring; each key goes to the first node clockwise. With modulo hashing, `hash(key) % N` changes for almost every key when N changes, causing mass cache misses or data migration. With consistent hashing, only the keys in the affected range move, about `1/N` of them, so the system can scale and recover from failures with minimal disruption.
+</QA>
+
+<QA q="How does consistent hashing handle node failures?">
+When a node fails, its range is taken over by the **next node clockwise**, and only that node's keys are affected. To avoid losing data, each key is **replicated to the next R - 1 distinct nodes** on the ring, so a replica already holds it. With **virtual nodes**, the failed node's many small ranges are spread across all remaining nodes, so no single neighbour is overloaded.
+</QA>
+
+<QA q="What are virtual nodes and why are they used?">
+Virtual nodes are multiple ring positions for one physical node (for example 150 per server). They:
+
+- **Even out load**, since many small random ranges average out.
+- **Spread recovery**: a failed node's keys go to many nodes, not one.
+- **Support weighting**: a bigger machine gets more vnodes.
+
+The cost is more memory for the ring and slightly slower lookups.
+</QA>
+
+<QA q="Which real-world systems use consistent hashing?">
+- **Amazon Dynamo**, **Cassandra**, **Riak**, **ScyllaDB**: token rings with vnodes and replication.
+- **Memcached clients** using ketama.
+- **Load balancers and proxies**: Nginx, HAProxy, Envoy (ring hash, Maglev).
+- **CDNs** for mapping URLs to cache servers.
+
+**Redis Cluster** is a related approach: 16384 fixed hash slots assigned to nodes rather than a ring.
+</QA>
+
+<QA q="What is the time complexity of a consistent hashing lookup?">
+The ring is stored as a **sorted array (or balanced tree)** of node positions. A lookup hashes the key and **binary searches** for the first position at or after it, so it is **O(log N)**, or O(log(N · V)) with V virtual nodes per node. Adding or removing a node is O(V log(N · V)) to update the sorted structure.
+</QA>
+
+<QA q="What happens when a new node is added to the ring?">
+The new node is hashed to a position. Only the keys **between its predecessor and itself** move to it, all taken from its successor. On average that is about **K / N** keys (K total keys, N nodes after the change). Every other node keeps its keys. With vnodes, the new node takes small slices from many nodes, so the load it pulls is spread evenly.
+</QA>
+
+<QA q="How do you deal with hotspot keys in a consistent hashing setup?">
+Virtual nodes balance key counts, not traffic. For a key that is extremely popular:
+
+- **Replicate** it to several nodes and read from any replica.
+- **Split** it into sub-keys (`key#1` ... `key#N`) and pick one at random on read.
+- Add a **local in-process cache** in front of the cluster.
+- Use **consistent hashing with bounded loads**, which sends overflow to the next node when one exceeds a load cap.
+</QA>
+
+<QA q="Consistent hashing vs rendezvous hashing vs jump hash: when would you pick each?">
+- **Ring consistent hashing**: general purpose, nodes join and leave arbitrarily, supports replication along the ring.
+- **Rendezvous (HRW)**: small node sets where O(N) per lookup is fine; very even and simple, no vnodes needed.
+- **Jump consistent hash**: numbered shards that only grow or shrink at the end; zero memory and very fast.
+- **Maglev**: high-throughput load balancers needing O(1) lookups and tight balance.
+</QA>
+
+<Callout type="key">
+Consistent hashing = **a ring where keys go to the next node clockwise**, so membership changes move only about `1/N` of keys. In interviews, explain the modulo problem, the ring, virtual nodes for balance, replication to the next R nodes, O(log N) lookups, and mention alternatives like hash slots, rendezvous and Maglev.
+</Callout>

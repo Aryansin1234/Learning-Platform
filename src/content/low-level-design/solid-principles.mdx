@@ -1,0 +1,383 @@
+export const meta = {
+  title: 'SOLID & OOP Principles',
+  summary: 'The object-oriented basics and the five SOLID principles that interviewers expect you to apply when designing classes.',
+  level: 'Core',
+  tags: ['OOP', 'SOLID', 'SRP', 'OCP', 'LSP', 'ISP', 'DIP', 'composition', 'LLD interview'],
+  order: 1,
+};
+
+<Callout type="tldr">
+Good low-level design means classes that are **easy to change without breaking**. The four OOP pillars give you the tools (encapsulation, abstraction, inheritance, polymorphism); **SOLID** tells you how to use them: one reason to change per class, extend without modifying, honour contracts in subtypes, keep interfaces small, and depend on abstractions.
+</Callout>
+
+## Definition
+
+- **Object-oriented programming (OOP)** models a system as objects that bundle state and behaviour and interact through well-defined interfaces.
+- **SOLID** is a set of five design principles, collected by Robert C. Martin, for keeping object-oriented code maintainable: **S**ingle responsibility, **O**pen/closed, **L**iskov substitution, **I**nterface segregation, **D**ependency inversion.
+
+## The four OOP pillars
+
+| Pillar | Idea | Java mechanism | Example |
+| --- | --- | --- | --- |
+| Encapsulation | Hide internal state; expose behaviour | `private` fields, methods that enforce invariants | `account.withdraw(50)` checks balance; no public `balance` field |
+| Abstraction | Show what, hide how | Interfaces, abstract classes | `PaymentGateway.charge()` hides Stripe vs PayPal details |
+| Inheritance | Reuse and specialise a base type | `extends`, `implements` | `Car extends Vehicle` |
+| Polymorphism | One interface, many implementations, chosen at runtime | Overriding, interface dispatch | `List<Shape>` where each `shape.area()` runs its own code |
+
+```java
+public class BankAccount {
+    private long balanceCents;                 // encapsulated: no direct access
+
+    public void withdraw(long cents) {
+        if (cents <= 0 || cents > balanceCents) throw new IllegalArgumentException("invalid amount");
+        balanceCents -= cents;                 // invariant: balance never negative
+    }
+}
+```
+
+## The SOLID principles
+
+### S: Single Responsibility Principle
+
+> A class should have **one reason to change**.
+
+A "reason to change" is an actor or concern: business rules, persistence, formatting. Mixing them means a change to the report format can break the tax calculation.
+
+```java
+// Bad: three reasons to change in one class
+class Invoice {
+    double total() { /* pricing rules */ return 0; }
+    void saveToDb() { /* SQL */ }
+    String toPdf() { /* layout */ return ""; }
+}
+
+// Good: each class has one job
+class Invoice { double total() { return 0; } }
+class InvoiceRepository { void save(Invoice i) { } }
+class InvoicePdfRenderer { byte[] render(Invoice i) { return new byte[0]; } }
+```
+
+### O: Open/Closed Principle
+
+> Software entities should be **open for extension, closed for modification**.
+
+Add new behaviour by adding new code (a new class), not by editing existing, tested code. The usual tool is polymorphism instead of `if`/`switch` on type.
+
+```java
+// Bad: every new shipping method means editing this method
+double cost(Order o, String method) {
+    if (method.equals("STANDARD")) return 5;
+    else if (method.equals("EXPRESS")) return 15;
+    throw new IllegalArgumentException();
+}
+
+// Good: new methods are new classes; ShippingService never changes
+interface ShippingPolicy { double cost(Order o); }
+class StandardShipping implements ShippingPolicy { public double cost(Order o) { return 5; } }
+class ExpressShipping  implements ShippingPolicy { public double cost(Order o) { return 15; } }
+
+class ShippingService {
+    double quote(Order o, ShippingPolicy policy) { return policy.cost(o); }
+}
+```
+
+```mermaid
+%% OCP: ShippingService depends on the interface; new policies plug in without edits
+classDiagram
+  class ShippingService {
+    +quote(Order, ShippingPolicy) double
+  }
+  class ShippingPolicy {
+    <<interface>>
+    +cost(Order) double
+  }
+  class StandardShipping
+  class ExpressShipping
+  class DroneShipping
+  ShippingService ..> ShippingPolicy : uses
+  ShippingPolicy <|.. StandardShipping
+  ShippingPolicy <|.. ExpressShipping
+  ShippingPolicy <|.. DroneShipping
+```
+
+### L: Liskov Substitution Principle
+
+> Objects of a subtype must be usable wherever the base type is expected, **without breaking correctness**.
+
+A subtype may not strengthen preconditions, weaken postconditions or break invariants of the parent. The classic violation is `Square extends Rectangle`:
+
+```java
+class Rectangle {
+    protected int w, h;
+    void setWidth(int w)  { this.w = w; }
+    void setHeight(int h) { this.h = h; }
+    int area() { return w * h; }
+}
+class Square extends Rectangle {
+    @Override void setWidth(int w)  { this.w = w; this.h = w; }  // silently changes height
+    @Override void setHeight(int h) { this.w = h; this.h = h; }
+}
+
+void resize(Rectangle r) {
+    r.setWidth(5);
+    r.setHeight(4);
+    assert r.area() == 20;   // fails for Square: area is 16
+}
+```
+
+Fix: do not model "is-a" from geometry; model by behaviour. Make both implement a `Shape` interface with `area()`, and make them immutable if needed.
+
+Other common LSP smells: a subclass that throws `UnsupportedOperationException` for an inherited method (e.g. a read-only list's `add`), or an override that silently does nothing.
+
+### I: Interface Segregation Principle
+
+> Clients should not be forced to depend on methods they do not use.
+
+Prefer several small, role-based interfaces over one fat one.
+
+```java
+// Bad: a basic printer must implement fax and scan
+interface Machine { void print(Doc d); void scan(Doc d); void fax(Doc d); }
+
+// Good: role interfaces, combine as needed
+interface Printer { void print(Doc d); }
+interface Scanner { void scan(Doc d); }
+interface Fax     { void fax(Doc d); }
+
+class BasicPrinter implements Printer { public void print(Doc d) { } }
+class OfficeMachine implements Printer, Scanner, Fax {
+    public void print(Doc d) { } public void scan(Doc d) { } public void fax(Doc d) { }
+}
+```
+
+### D: Dependency Inversion Principle
+
+> High-level modules should not depend on low-level modules; **both should depend on abstractions**.
+
+The business logic owns the interface; infrastructure implements it. Then you can swap MySQL for DynamoDB, or use an in-memory fake in tests, without touching the business code.
+
+```java
+// Bad: business logic hard-wired to a concrete class
+class OrderService {
+    private final MySqlOrderRepository repo = new MySqlOrderRepository();
+}
+
+// Good: depend on an abstraction, receive the implementation (constructor injection)
+interface OrderRepository { void save(Order o); }
+
+class OrderService {
+    private final OrderRepository repo;
+    OrderService(OrderRepository repo) { this.repo = repo; }
+    void place(Order o) { repo.save(o); }
+}
+class MySqlOrderRepository implements OrderRepository { public void save(Order o) { } }
+```
+
+```mermaid
+%% DIP: the arrow of source-code dependency points from infrastructure to the abstraction
+classDiagram
+  direction LR
+  class OrderService {
+    -OrderRepository repo
+    +place(Order)
+  }
+  class OrderRepository {
+    <<interface>>
+    +save(Order)
+  }
+  class MySqlOrderRepository
+  class InMemoryOrderRepository
+  OrderService --> OrderRepository
+  OrderRepository <|.. MySqlOrderRepository
+  OrderRepository <|.. InMemoryOrderRepository
+```
+
+Here is the same idea at runtime with a payment dependency. `OrderService` only knows the `PaymentGateway` interface; the composition root decides that the real object behind it is a `StripeGateway`.
+
+<Walkthrough
+  title="DIP at runtime: OrderService calls an interface, not Stripe"
+  height={320}
+  nodes={[
+    { id: 'main', label: 'AppConfig', sub: 'composition root', x: 12, y: 18, kind: 'client' },
+    { id: 'svc', label: 'OrderService', sub: 'business logic', x: 12, y: 74, kind: 'service' },
+    { id: 'port', label: 'PaymentGateway', sub: 'interface', x: 48, y: 74, kind: 'lb' },
+    { id: 'impl', label: 'StripeGateway', sub: 'implements it', x: 84, y: 74, kind: 'worker' },
+    { id: 'stripe', label: 'Stripe API', sub: 'external', x: 84, y: 18, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'main', to: 'impl', label: 'new StripeGateway(apiKey)', detail: 'At startup the composition root (or Spring) builds the concrete low-level object.' },
+    { from: 'main', to: 'svc', label: 'new OrderService(gateway)', detail: 'The gateway is injected through the constructor typed as PaymentGateway. OrderService never says new StripeGateway.' },
+    { from: 'svc', to: 'port', label: 'gateway.charge(orderId, 4999)', detail: 'Business code calls the abstraction it owns. It compiles against the interface only.' },
+    { from: 'port', to: 'impl', label: 'dynamic dispatch: charge(...)', detail: 'The JVM routes the call to whatever implementation was injected, here StripeGateway.' },
+    { from: 'impl', to: 'stripe', label: 'POST /v1/payment_intents', detail: 'Only the low-level class knows HTTP, API keys and Stripe-specific fields.' },
+    { from: 'stripe', to: 'impl', label: '200 pi_3Nx... succeeded', tone: 'ok', detail: 'Stripe confirms the charge.' },
+    { from: 'impl', to: 'svc', label: 'PaymentResult.success(txnId)', tone: 'ok', detail: 'The result comes back as a domain type, not a Stripe DTO, so nothing Stripe-specific leaks upward.' },
+    { from: 'svc', to: 'svc', label: 'order.markPaid(); repo.save()', detail: 'In tests you inject a FakePaymentGateway instead and this flow runs with no network at all.' },
+  ]}
+/>
+
+### SOLID at a glance
+
+| Principle | One-line rule | Smell when violated | Typical fix |
+| --- | --- | --- | --- |
+| SRP | One reason to change | God class, huge files, unrelated methods | Split by responsibility |
+| OCP | Extend, do not modify | Growing `switch` on type | Polymorphism, Strategy |
+| LSP | Subtypes keep the contract | `instanceof` checks, `UnsupportedOperationException` | Rethink hierarchy, composition |
+| ISP | Small, focused interfaces | Empty or throwing method stubs | Split into role interfaces |
+| DIP | Depend on abstractions | `new ConcreteThing()` inside business logic | Interfaces plus injection |
+
+## Other principles worth naming
+
+- **DRY (Don't Repeat Yourself)**: every piece of knowledge has one authoritative place. Duplicate code is fine if it represents different knowledge that may diverge; do not merge things that only look alike.
+- **KISS (Keep It Simple)**: the simplest design that meets the requirements wins. Complexity must earn its place.
+- **YAGNI (You Aren't Gonna Need It)**: do not build for hypothetical future requirements. Leave extension points, not extensions.
+- **Composition over inheritance**: build behaviour by holding references to other objects (has-a) rather than extending classes (is-a). It avoids fragile base classes and deep hierarchies and lets you swap behaviour at runtime.
+- **Law of Demeter ("talk to friends, not strangers")**: a method should call methods on itself, its fields, its parameters and objects it creates, not on objects returned by them. `order.getCustomer().getAddress().getCity()` couples you to three classes; prefer `order.shippingCity()`.
+- **High cohesion, low coupling**: cohesion is how strongly a class's members belong together (want high); coupling is how much classes depend on each other's internals (want low). Most of SOLID is a recipe for this.
+
+```java
+// Composition: behaviour is plugged in, not inherited
+interface FlyBehavior { void fly(); }
+class Duck {
+    private FlyBehavior flyBehavior;
+    Duck(FlyBehavior fb) { this.flyBehavior = fb; }
+    void setFlyBehavior(FlyBehavior fb) { this.flyBehavior = fb; }  // change at runtime
+    void performFly() { flyBehavior.fly(); }
+}
+```
+
+## How to approach an LLD interview
+
+```mermaid
+%% A repeatable order for any machine-coding or LLD round
+flowchart TD
+  A["1 Clarify requirements · scope, actors, must-haves"] --> B["2 Identify entities · nouns become classes"]
+  B --> C["3 Define relationships · class diagram"]
+  C --> D["4 Define APIs and interfaces · verbs become methods"]
+  D --> E["5 Apply patterns · Strategy, Factory, Observer, State"]
+  E --> F["6 Handle concurrency · locks, atomic ops, thread-safe collections"]
+  F --> G["7 Discuss extensibility · new types, new rules, scale"]
+```
+
+1. **Clarify requirements**: list functional requirements, agree what is out of scope, ask about scale and concurrency.
+2. **Identify entities**: underline the nouns (Parking lot, Spot, Vehicle, Ticket). Separate entities (have identity) from value objects (Money, Address).
+3. **Relationships**: association, aggregation, composition, inheritance. Sketch a class diagram with multiplicities.
+4. **Interfaces and APIs**: the verbs become methods. Define interfaces for anything likely to vary.
+5. **Patterns**: apply only where they solve a stated problem (pricing varies → Strategy; object lifecycle → State).
+6. **Concurrency**: identify shared mutable state and how you protect it.
+7. **Extensibility**: show how a new requirement is a new class, not an edit (OCP).
+
+Write compilable, clean code for the core flow; leave getters and boilerplate out.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Changes stay local: new features become new classes',
+    'Testable: dependencies on interfaces can be faked',
+    'Readable: small classes with clear names and one job',
+    'Common vocabulary for design discussions and reviews',
+  ]}
+  cons={[
+    'Over-application creates many tiny classes and indirection',
+    'Abstractions introduced too early often guess the wrong axis of change',
+    'Interfaces with a single implementation can be noise',
+    'Principles conflict at times (DRY vs decoupling); judgement still required',
+  ]}
+/>
+
+## Best practices
+
+- Apply principles **when the change arrives or is clearly expected**, not speculatively (YAGNI).
+- Make fields `private final` by default; prefer **immutable** value objects (Java `record`).
+- Inject dependencies through **constructors**; avoid static singletons in business logic.
+- Prefer **interfaces for roles** and composition for reuse; use inheritance for true, stable is-a relationships.
+- Name classes after responsibilities (`InvoicePdfRenderer`), not vague roles (`InvoiceManager`).
+
+## Real-world examples
+
+<Callout type="example">
+- **Spring Framework** is built on DIP: your services depend on interfaces, and the container injects implementations.
+- **JDBC** is DIP plus OCP: code depends on `java.sql.Connection`; each database vendor ships a driver implementation.
+- **Java Collections** show ISP and LSP: `List`, `Set` and `Queue` are separate role interfaces, while `Collections.unmodifiableList` throwing on `add` is a well-known LSP compromise.
+- **Servlet filters and Spring interceptors** extend request handling by adding new classes, not editing the dispatcher (OCP).
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Records** (Java 16) make immutable value objects one line, encouraging encapsulated, side-effect-free data.
+- **Sealed interfaces** (Java 17) plus **pattern matching for switch** (Java 21) let you model closed hierarchies explicitly. For a fixed set of types, an exhaustive `switch` is now a valid alternative to OCP-style polymorphism; for open sets, interfaces still win.
+- **Data-oriented programming** in Java (records, sealed types, pattern matching) is pushing some designs away from deep class hierarchies toward plain data plus functions.
+- Interviewers increasingly accept **functional interfaces and lambdas** as lightweight strategies instead of a full class per behaviour.
+</Callout>
+
+## Comparison with related concepts
+
+| | Interface | Abstract class |
+| --- | --- | --- |
+| State | Constants only (no instance fields) | Can hold instance fields |
+| Methods | Abstract, `default`, `static`, `private` | Abstract and concrete |
+| Constructors | No | Yes |
+| Multiple inheritance | A class can implement many | A class can extend only one |
+| Use for | A role or capability (`Comparable`, `Payable`) | A shared base with common state and code (template) |
+
+## Analogy
+
+<Callout type="analogy">
+A **kitchen**. SRP: the chef cooks, the dishwasher washes, the cashier takes money. OCP: adding a pizza oven does not require rebuilding the stove. LSP: any "oven" you buy must actually heat food, not just look like one. ISP: the toaster does not come with a fax button. DIP: appliances plug into a **standard wall socket** (the abstraction), not wired straight into the power plant.
+</Callout>
+
+## Interview questions
+
+<QA q="Explain each SOLID principle with a one-line example.">
+- **SRP**: `Invoice` calculates totals; `InvoiceRepository` saves; `InvoicePdfRenderer` formats. Each has one reason to change.
+- **OCP**: adding drone delivery means adding `DroneShipping implements ShippingPolicy`, not editing a `switch`.
+- **LSP**: any `PaymentMethod` subtype must complete `pay()` with the same contract; a `GiftCard` that silently ignores amounts over its balance breaks callers.
+- **ISP**: split `Machine` into `Printer`, `Scanner`, `Fax` so a basic printer does not stub out fax.
+- **DIP**: `OrderService` depends on an `OrderRepository` interface; MySQL and in-memory implementations are injected.
+</QA>
+
+<QA q="Give an example of a Liskov Substitution violation and how to fix it.">
+`Square extends Rectangle`. Rectangle's contract is that width and height are independent. Square overrides `setWidth` to also set height, so code like `r.setWidth(5); r.setHeight(4); assert r.area() == 20` fails for a Square (area 16). Square cannot substitute for Rectangle.
+
+Fixes: do not inherit; have both implement a `Shape` interface with `area()`; or make shapes immutable so there are no setters whose contract can be broken. The lesson: inheritance must follow **behavioural** compatibility, not real-world taxonomy.
+</QA>
+
+<QA q="Composition vs inheritance: when do you prefer each?">
+**Inheritance** (is-a) gives code reuse and polymorphism but couples the subclass tightly to the parent's implementation. Changes in the base class can break subclasses (fragile base class), hierarchies get deep, and behaviour is fixed at compile time.
+
+**Composition** (has-a) assembles behaviour from smaller objects behind interfaces. It is looser, testable, and behaviour can be swapped at runtime (the Strategy pattern).
+
+Prefer composition by default. Use inheritance when there is a true, stable is-a relationship and the subclass honours the full contract (LSP), or for framework template classes designed for extension.
+</QA>
+
+<QA q="Interface vs abstract class in Java: how do you choose?">
+Use an **interface** to define a capability or role that unrelated classes can share, especially when a class may need several (`Comparable`, `Runnable`, `PaymentGateway`). Since Java 8 interfaces can have `default` methods, but they cannot hold instance state.
+
+Use an **abstract class** when subclasses share **state and implementation**, for example a template method with common fields and a constructor. A class can extend only one.
+
+A common combination: an interface for the contract plus an optional abstract base class that implements the boilerplate (`List` and `AbstractList`).
+</QA>
+
+<QA q="What is the difference between the Dependency Inversion Principle and dependency injection?">
+**DIP** is a design principle about the **direction of dependencies**: high-level policy and low-level details both depend on an abstraction, and the abstraction belongs to the high-level module.
+
+**Dependency injection** is a technique for **supplying** dependencies from outside (constructor, setter, or a container like Spring or Guice) instead of the class creating them with `new`.
+
+DI is the usual way to achieve DIP, but they are independent: you can inject a concrete class (DI without DIP), or use a factory or service locator to get an interface implementation (DIP without DI).
+</QA>
+
+<QA q="What are coupling and cohesion, and how does SOLID relate to them?">
+**Cohesion** measures how closely the responsibilities within one module belong together; **coupling** measures how much one module depends on others. Good designs have **high cohesion and low coupling**, so changes stay local.
+
+SRP and ISP raise cohesion (each class or interface has one focused purpose). DIP, OCP and the Law of Demeter lower coupling (depend on abstractions and immediate collaborators only). LSP keeps polymorphism safe so low coupling via interfaces actually works.
+</QA>
+
+<QA q="How do you structure your answer in an LLD interview?">
+Clarify requirements and scope first, then identify entities from the nouns, draw a class diagram with relationships and multiplicities, define interfaces and method signatures from the verbs, apply design patterns where a requirement varies, address concurrency on shared state, and finish by showing how a new requirement (a new vehicle type, a new pricing rule) is added with a new class rather than edits. Code the core flow cleanly and explain trade-offs as you go.
+</QA>
+
+<Callout type="key">
+SOLID is about **managing change**: keep responsibilities separate, extend through abstractions, keep subtypes honest, keep interfaces small and point dependencies at interfaces. In interviews, name the principle, show a small bad-vs-good example, and justify each abstraction with a real requirement.
+</Callout>

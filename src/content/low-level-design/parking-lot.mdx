@@ -1,0 +1,436 @@
+export const meta = {
+  title: 'LLD: Design a Parking Lot',
+  summary: 'A complete low-level design walkthrough: requirements, classes, allocation and pricing strategies, concurrency and extensions.',
+  level: 'Intermediate',
+  tags: ['LLD', 'parking lot', 'class diagram', 'Strategy', 'Factory', 'concurrency', 'machine coding'],
+  order: 3,
+};
+
+<Callout type="tldr">
+The parking lot is the classic LLD warm-up. A strong answer clarifies scope, models **ParkingLot → Floor → Spot**, **Vehicle**, **Ticket** and **Payment**, plugs in **Strategy** for spot allocation and pricing, uses **atomic spot claiming** so two cars never get the same spot, and shows that new vehicle types or pricing rules are new classes, not edits.
+</Callout>
+
+## Definition
+
+Design the object model and core code for a multi-floor parking lot that issues tickets at entry gates, assigns a suitable spot, and charges a fee at exit. The interviewer is testing **object modelling, SOLID, patterns and concurrency**, not distributed systems.
+
+## Step 1: Requirements
+
+### Functional
+
+- The lot has multiple **floors**; each floor has spots of different **types**: compact, regular, large, motorcycle, EV.
+- Vehicles: **motorcycle, car, truck** (extensible). Each vehicle type can park in certain spot types.
+- **Entry gate**: identify vehicle, find a free compatible spot, issue a **ticket**.
+- **Exit gate**: scan ticket, compute **fee** by duration and vehicle type, accept **payment** (cash, card, UPI), free the spot.
+- **Display boards** show free spots per type on each floor.
+- Several entry and exit gates operate **concurrently**.
+
+### Non-functional
+
+- No double allocation of a spot, even with simultaneous entries.
+- Allocation in constant or near-constant time.
+- Easy to add spot types, vehicle types, pricing rules and payment methods.
+
+### Out of scope (say so)
+
+Reservations, online booking and multi-lot management (discuss as extensions), and hardware integration such as camera number-plate recognition.
+
+## Step 2: Entities
+
+| Entity | Responsibility |
+| --- | --- |
+| `ParkingLot` | Root aggregate; holds floors and gates; entry point for park and unpark (one instance per lot) |
+| `ParkingFloor` | Holds spots grouped by type; tracks availability for its display board |
+| `ParkingSpot` | One spot with an id, type and occupancy; claimed atomically |
+| `SpotType` | Enum: MOTORCYCLE, COMPACT, REGULAR, LARGE, EV |
+| `Vehicle` | Plate number and `VehicleType`; knows which spot types fit |
+| `Ticket` | Ticket id, vehicle, spot, entry time, status |
+| `EntryGate` / `ExitGate` | Issue tickets / close tickets and take payment |
+| `SpotAllocationStrategy` | Picks a spot (nearest, by floor, by type) |
+| `PricingStrategy` | Computes the fee from ticket and exit time |
+| `Payment` / `PaymentProcessor` | Payment record and pluggable payment methods |
+| `DisplayBoard` | Observer that shows free counts |
+
+## Step 3: Class diagram
+
+```mermaid
+%% Core model: composition from lot down to spot, strategies plugged into the lot
+classDiagram
+  direction TB
+  class ParkingLot {
+    -List~ParkingFloor~ floors
+    -SpotAllocationStrategy allocation
+    -PricingStrategy pricing
+    -Map activeTickets
+    +park(Vehicle) Ticket
+    +unpark(String ticketId, PaymentMethod) Payment
+  }
+  class ParkingFloor {
+    -int number
+    -Map spotsByType
+    +spotsOf(SpotType) List~ParkingSpot~
+    +freeCount(SpotType) int
+  }
+  class ParkingSpot {
+    -String id
+    -SpotType type
+    -AtomicReference~Vehicle~ occupant
+    +tryOccupy(Vehicle) boolean
+    +release()
+  }
+  class Vehicle {
+    <<abstract>>
+    -String plate
+    +allowedSpots() Set~SpotType~
+  }
+  class Car
+  class Motorcycle
+  class Truck
+  class Ticket {
+    -String id
+    -Vehicle vehicle
+    -ParkingSpot spot
+    -Instant entryTime
+    -TicketStatus status
+  }
+  class SpotAllocationStrategy {
+    <<interface>>
+    +allocate(List~ParkingFloor~, Vehicle) Optional~ParkingSpot~
+  }
+  class PricingStrategy {
+    <<interface>>
+    +fee(Ticket, Instant) Money
+  }
+  class EntryGate
+  class ExitGate
+  class DisplayBoard
+  ParkingLot "1" *-- "many" ParkingFloor
+  ParkingFloor "1" *-- "many" ParkingSpot
+  ParkingLot o-- SpotAllocationStrategy
+  ParkingLot o-- PricingStrategy
+  ParkingLot "1" *-- "many" EntryGate
+  ParkingLot "1" *-- "many" ExitGate
+  ParkingFloor --> DisplayBoard : notifies
+  Vehicle <|-- Car
+  Vehicle <|-- Motorcycle
+  Vehicle <|-- Truck
+  Ticket --> Vehicle
+  Ticket --> ParkingSpot
+```
+
+## Step 4: Core flow
+
+```mermaid
+%% Entry, park, exit and pay
+sequenceDiagram
+  autonumber
+  actor D as Driver
+  participant EG as EntryGate
+  participant L as ParkingLot
+  participant S as AllocationStrategy
+  participant P as ParkingSpot
+  participant XG as ExitGate
+  participant PR as PricingStrategy
+  D->>EG: arrive with vehicle
+  EG->>L: park(vehicle)
+  L->>S: allocate(floors, vehicle)
+  S->>P: tryOccupy(vehicle) via CAS
+  P-->>S: true
+  S-->>L: spot F2-R17
+  L-->>EG: Ticket T123
+  EG-->>D: print ticket
+  Note over D,P: some hours later
+  D->>XG: scan T123
+  XG->>L: unpark(T123, CARD)
+  L->>PR: fee(ticket, now)
+  PR-->>L: amount
+  L->>L: charge payment
+  L->>P: release()
+  L-->>XG: Payment receipt
+  XG-->>D: gate opens
+```
+
+The same flow as an animation, from the car arriving at the entry gate to the exit gate opening after payment.
+
+<Walkthrough
+  title="Park and unpark: entry, spot claim, ticket, fee, payment"
+  height={360}
+  nodes={[
+    { id: 'entry', label: 'EntryGate', sub: 'gate E1', x: 10, y: 20, kind: 'client' },
+    { id: 'lot', label: 'ParkingLot', sub: 'aggregate root', x: 40, y: 50, kind: 'service' },
+    { id: 'alloc', label: 'NearestSpotStrategy', sub: 'allocation', x: 72, y: 15, kind: 'worker' },
+    { id: 'spot', label: 'ParkingSpot F2-R17', sub: 'AtomicReference', x: 90, y: 50, kind: 'db' },
+    { id: 'exit', label: 'ExitGate', sub: 'gate X1', x: 10, y: 80, kind: 'client' },
+    { id: 'price', label: 'HourlyPricing', sub: 'pricing', x: 72, y: 85, kind: 'worker' },
+  ]}
+  steps={[
+    { from: 'entry', to: 'lot', label: 'park(Vehicle KA01, CAR)', detail: 'The entry gate reads the plate and asks the lot for a spot.' },
+    { from: 'lot', to: 'alloc', label: 'allocate(floors, vehicle)', detail: 'The lot delegates the choice to the injected strategy.' },
+    { from: 'alloc', to: 'spot', label: 'tryOccupy(v): CAS null to v', tone: 'ok', detail: 'The strategy scans compatible spots and claims one atomically. If the CAS fails, another gate won and it tries the next spot.' },
+    { from: 'lot', to: 'entry', label: 'Ticket T123 (F2-R17, 09:05)', tone: 'ok', detail: 'The lot stores the ticket in a ConcurrentHashMap and the gate prints it.' },
+    { from: 'exit', to: 'lot', label: 'unpark(T123, CARD)', detail: 'Hours later the driver scans the ticket. activeTickets.remove(T123) makes sure it can exit only once.' },
+    { from: 'lot', to: 'price', label: 'feeCents(ticket, 12:40)', detail: '3 h 35 min rounds up to 4 hours at the car rate.' },
+    { from: 'price', to: 'lot', label: '8000 cents', detail: 'Money stays as integer cents.' },
+    { from: 'lot', to: 'lot', label: 'method.pay(8000)', tone: 'ok', detail: 'The PaymentMethod strategy charges the card and returns a Payment record.' },
+    { from: 'lot', to: 'spot', label: 'release()', detail: 'The spot goes back to free and the floor display board is notified.' },
+    { from: 'lot', to: 'exit', label: 'Payment receipt, open gate', tone: 'ok', detail: 'The exit gate opens.' },
+  ]}
+/>
+
+## Step 5: Patterns used
+
+| Pattern | Where | Why |
+| --- | --- | --- |
+| Strategy | `SpotAllocationStrategy`, `PricingStrategy`, `PaymentMethod` | Rules vary by lot and change over time; swap without editing `ParkingLot` |
+| Factory | `VehicleFactory.create(type, plate)`, `SpotFactory` | Gates should not depend on concrete vehicle classes |
+| Singleton (or DI-managed single instance) | `ParkingLot` per physical lot | One shared source of truth for all gates |
+| Observer | `DisplayBoard` listens to spot changes | Boards update without the floor knowing their details |
+| State | `Ticket` status, `ParkingSpot` status | Explicit lifecycle and legal transitions |
+
+## Step 6: Key Java code
+
+```java
+public enum SpotType { MOTORCYCLE, COMPACT, REGULAR, LARGE, EV }
+
+public enum VehicleType {
+    MOTORCYCLE(EnumSet.of(SpotType.MOTORCYCLE, SpotType.COMPACT)),
+    CAR(EnumSet.of(SpotType.COMPACT, SpotType.REGULAR)),
+    TRUCK(EnumSet.of(SpotType.LARGE));
+
+    private final Set<SpotType> allowed;
+    VehicleType(Set<SpotType> allowed) { this.allowed = allowed; }
+    public Set<SpotType> allowedSpots() { return allowed; }
+}
+
+public record Vehicle(String plate, VehicleType type) { }
+
+public record Ticket(String id, Vehicle vehicle, ParkingSpot spot, Instant entryTime) { }
+
+public final class ParkingFloor {
+    private final int number;
+    private final Map<SpotType, List<ParkingSpot>> spotsByType;
+
+    public ParkingFloor(int number, Map<SpotType, List<ParkingSpot>> spotsByType) {
+        this.number = number; this.spotsByType = Map.copyOf(spotsByType);
+    }
+    public List<ParkingSpot> spotsOf(SpotType t) { return spotsByType.getOrDefault(t, List.of()); }
+}
+
+public final class ParkingSpot {
+    private final String id;
+    private final SpotType type;
+    private final AtomicReference<Vehicle> occupant = new AtomicReference<>();
+
+    public ParkingSpot(String id, SpotType type) { this.id = id; this.type = type; }
+
+    /** Atomic claim: only one thread can move this spot from free to occupied. */
+    public boolean tryOccupy(Vehicle v) { return occupant.compareAndSet(null, v); }
+    public void release()               { occupant.set(null); }
+    public boolean isFree()             { return occupant.get() == null; }
+    public SpotType type()              { return type; }
+    public String id()                  { return id; }
+}
+```
+
+```java
+public interface SpotAllocationStrategy {
+    Optional<ParkingSpot> allocate(List<ParkingFloor> floors, Vehicle v);
+}
+
+/** Lowest floor first, then the first spot type in the vehicle's preference order. */
+public final class NearestSpotStrategy implements SpotAllocationStrategy {
+    public Optional<ParkingSpot> allocate(List<ParkingFloor> floors, Vehicle v) {
+        for (ParkingFloor floor : floors) {
+            for (SpotType type : v.type().allowedSpots()) {
+                for (ParkingSpot spot : floor.spotsOf(type)) {
+                    if (spot.isFree() && spot.tryOccupy(v)) return Optional.of(spot);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+}
+
+public interface PricingStrategy { long feeCents(Ticket t, Instant exit); }
+
+/** First hour flat, then a per-hour rate by vehicle type, rounded up. */
+public final class HourlyPricing implements PricingStrategy {
+    private final Map<VehicleType, Long> hourlyCents;
+    public HourlyPricing(Map<VehicleType, Long> hourlyCents) { this.hourlyCents = hourlyCents; }
+
+    public long feeCents(Ticket t, Instant exit) {
+        long minutes = Duration.between(t.entryTime(), exit).toMinutes();
+        long hours = Math.max(1, (minutes + 59) / 60);
+        return hours * hourlyCents.get(t.vehicle().type());
+    }
+}
+```
+
+```java
+public final class ParkingLot {
+    private final List<ParkingFloor> floors;
+    private final SpotAllocationStrategy allocation;
+    private final PricingStrategy pricing;
+    private final Map<String, Ticket> activeTickets = new ConcurrentHashMap<>();
+
+    public ParkingLot(List<ParkingFloor> floors, SpotAllocationStrategy a, PricingStrategy p) {
+        this.floors = List.copyOf(floors); this.allocation = a; this.pricing = p;
+    }
+
+    public Ticket park(Vehicle v) {
+        ParkingSpot spot = allocation.allocate(floors, v)
+            .orElseThrow(() -> new LotFullException(v.type()));
+        Ticket t = new Ticket(UUID.randomUUID().toString(), v, spot, Instant.now());
+        activeTickets.put(t.id(), t);
+        return t;
+    }
+
+    public Payment unpark(String ticketId, PaymentMethod method) {
+        Ticket t = activeTickets.remove(ticketId);          // atomic: a ticket can exit only once
+        if (t == null) throw new InvalidTicketException(ticketId);
+        long fee = pricing.feeCents(t, Instant.now());
+        Payment p = method.pay(fee);
+        t.spot().release();
+        return p;
+    }
+}
+```
+
+## Step 7: Concurrency
+
+The critical race: two entry gates find the same free spot at the same moment.
+
+```mermaid
+%% Compare-and-set lets exactly one gate win the spot
+sequenceDiagram
+  participant G1 as Entry gate 1
+  participant S as Spot R17
+  participant G2 as Entry gate 2
+  G1->>S: isFree? yes
+  G2->>S: isFree? yes
+  G1->>S: compareAndSet(null, car A)
+  S-->>G1: true, spot is A's
+  G2->>S: compareAndSet(null, car B)
+  S-->>G2: false
+  Note over G2: move on to next candidate spot
+```
+
+Options, from simplest to most scalable:
+
+| Approach | How | Trade-off |
+| --- | --- | --- |
+| `synchronized park()` on the lot | One lock around allocation | Correct and simple, but serialises all gates |
+| Lock per floor or per spot type | `ReentrantLock` per floor | Less contention; must avoid lock ordering bugs |
+| **CAS per spot** | `AtomicReference.compareAndSet(null, v)` | Lock-free; losers just try the next spot. Preferred |
+| Free-spot queues | `ConcurrentLinkedQueue<ParkingSpot>` per type per floor; `poll()` is atomic | O(1) allocation, no scanning; push back on release |
+| Database | `UPDATE spot SET vehicle=? WHERE id=? AND vehicle IS NULL`, check rows affected | Needed when gates run on separate machines |
+
+Also: `ConcurrentHashMap` for active tickets, `remove(ticketId)` so the same ticket cannot be paid twice, and `AtomicInteger` counters per floor for display boards.
+
+## Step 8: Lifecycles
+
+```mermaid
+%% Ticket lifecycle; spots move between Free, Occupied and OutOfService
+stateDiagram-v2
+  [*] --> Active: vehicle enters
+  Active --> PaymentPending: ticket scanned at exit
+  PaymentPending --> Paid: payment succeeds
+  PaymentPending --> Active: payment fails, retry
+  Paid --> Closed: gate opens and spot released
+  Active --> Lost: ticket lost
+  Lost --> Paid: lost-ticket fee charged
+  Closed --> [*]
+```
+
+A spot has a simpler lifecycle: `FREE → OCCUPIED → FREE`, plus `OUT_OF_SERVICE` for maintenance (allocation skips it) and `RESERVED` if reservations are added.
+
+## Extensions
+
+- **New vehicle type** (e.g. bus): add an enum constant with its allowed spot types, or a new `Vehicle` subclass, and a rate in the pricing config. Allocation and lot code do not change (OCP).
+- **EV charging**: `EV` spot type plus a `ChargingSession` attached to the ticket; pricing becomes a **composite** strategy: parking fee plus energy fee per kWh.
+- **Reservations**: a `Reservation` with time window; spots get a `RESERVED` state; allocation strategy skips reserved spots unless the ticket matches.
+- **Dynamic pricing**: `SurgePricing` decorates another `PricingStrategy` and multiplies by occupancy level (Decorator).
+- **Multiple lots**: a `ParkingLotService` keyed by lot id; each lot keeps its own state. Across machines, move spot state to a database or Redis and claim with a conditional update.
+- **Monthly passes, discounts**: another pricing strategy or decorator checked before the hourly one.
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Strategies make allocation, pricing and payment swappable without editing core classes',
+    'Lock-free spot claiming scales with many gates',
+    'Enum-based compatibility keeps vehicle-to-spot rules in one place',
+    'Clear aggregate root (ParkingLot) simplifies reasoning about state',
+  ]}
+  cons={[
+    'Scanning floors for a free spot is linear; free-spot queues are faster at the cost of more bookkeeping',
+    'In-memory state is lost on restart; a real system needs persistence',
+    'A single ParkingLot object is a contention point if it holds coarse locks',
+  ]}
+/>
+
+## Best practices for the interview
+
+- Spend the first 5 minutes on **requirements and scope**; write them down.
+- Draw the **class diagram before code**, with multiplicities.
+- Use **enums** for closed sets (spot types) and **interfaces** for rules that vary.
+- Store money as **integer cents** or `BigDecimal`, never `double`.
+- Call out concurrency **explicitly** and pick one approach with justification.
+- End with **extensions** to show the design is open for change.
+
+## Real-world examples
+
+<Callout type="example">
+- **Airport and mall garages** use per-level sensors feeding display boards, exactly the Observer flow above.
+- **Apps such as SpotHero and ParkMobile** add reservations and dynamic pricing on top of this core model.
+- **Number-plate recognition (ANPR)** systems replace paper tickets: the plate becomes the ticket key.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Ticketless parking** with ANPR cameras and app or tap-to-pay at exit is now common, so the "ticket" becomes a session keyed by plate number.
+- **EV charging bays** with per-kWh billing and idle fees mean pricing is often a composite of time and energy.
+- **Modern Java** keeps this design short: `record` for `Vehicle` and `Ticket`, `sealed` interfaces for vehicle hierarchies, and virtual threads (Java 21) for handling many gate connections with simple blocking code.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **hotel front desk**. The lot is the hotel, floors are floors, spots are rooms with types (single, double, suite) and vehicles are guests whose party size decides which rooms fit. The ticket is the key card. Two receptionists must never hand out the same room, so the booking system marks a room taken atomically. Room pricing changes by season without rebuilding the hotel: that is the pricing strategy.
+</Callout>
+
+## Interview questions
+
+<QA q="How do you handle two cars trying to take the same spot at the same time?">
+Make the claim **atomic**. Each `ParkingSpot` holds an `AtomicReference` to its occupant, and allocation calls `compareAndSet(null, vehicle)`. Only one thread succeeds; the loser moves to the next candidate. Alternatives: a `ConcurrentLinkedQueue` of free spots per type where `poll()` atomically removes one, a lock per floor, or a single synchronised method (simplest, but serialises all gates). If gates run on different machines, the spot state must move to a database and be claimed with a conditional update (`WHERE vehicle IS NULL`) and a check of rows affected.
+</QA>
+
+<QA q="Which design patterns did you use and why?">
+- **Strategy** for spot allocation, pricing and payment methods, because these rules differ by lot and change over time.
+- **Factory** to create vehicles and spots from input, so gates do not depend on concrete classes.
+- **Singleton** (or a single DI-managed instance) for the `ParkingLot`, the shared source of truth for all gates.
+- **Observer** so display boards update when spot availability changes.
+- **State** for the ticket and spot lifecycles.
+- Optionally **Decorator** for surge pricing or discounts layered on a base price.
+</QA>
+
+<QA q="How would you add a new vehicle type, for example an electric bus?">
+Add `BUS` to `VehicleType` with its allowed spot types (say `LARGE` and a new `BUS` spot type if needed), and add its hourly rate to the pricing configuration. The `ParkingLot`, gates and allocation strategy are unchanged because they work with `allowedSpots()` and the `PricingStrategy` interface. That is the Open/Closed Principle in action. If buses need special behaviour (such as charging), add a dedicated subclass or a capability interface rather than `if` checks scattered through the code.
+</QA>
+
+<QA q="How would you make fee calculation flexible?">
+Put it behind a `PricingStrategy` interface: `feeCents(ticket, exitTime)`. Implement `HourlyPricing`, `FlatDailyPricing`, `WeekendPricing` and so on, and inject the right one per lot. Layer modifiers as **decorators** (`SurgePricing` wraps a base strategy and multiplies by occupancy; `DiscountPricing` applies a pass). Combine time and energy for EV spots with a composite strategy that sums parts. Keep money in integer cents and make the clock injectable (`java.time.Clock`) so pricing can be unit-tested.
+</QA>
+
+<QA q="How would you find a free spot in constant time instead of scanning?">
+Maintain a **free-spot pool per (floor, spot type)**, for example a `ConcurrentLinkedQueue` or a `ConcurrentSkipListSet` ordered by distance from the entrance. Allocation polls from the pools in preference order; release offers the spot back. `poll()` is atomic, so it also solves the double-allocation race. The cost is keeping the pools consistent with spot status (out-of-service spots must be removed).
+</QA>
+
+<QA q="What changes if the system has many lots and gates on different servers?">
+State can no longer live in one JVM. Store spots and tickets in a database (or Redis), and claim spots with an atomic conditional update or a Redis `SET NX` style operation. Partition data by lot id so each lot's traffic stays on its own shard. A `ParkingLotService` exposes APIs to gates. Add idempotency to exit payments (ticket id as the idempotency key) so retries do not double charge, and publish spot change events to a message broker for display boards and analytics.
+</QA>
+
+<Callout type="key">
+Parking lot = **clean object model plus pluggable rules plus safe concurrency**. Clarify scope, draw ParkingLot → Floor → Spot with Vehicle and Ticket, use Strategy for allocation and pricing, claim spots atomically with CAS, and show that a new vehicle type or pricing rule is a new class or enum value, not a rewrite.
+</Callout>

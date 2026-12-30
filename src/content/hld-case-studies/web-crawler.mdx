@@ -1,0 +1,665 @@
+export const meta = {
+  title: 'HLD: Design a Web Crawler',
+  summary: 'A full system design walkthrough for crawling billions of web pages: URL frontier with priority and politeness queues, robots.txt, DNS caching, async fetchers, parsing, URL normalisation, Bloom filters, SimHash near-duplicate detection, recrawl scheduling, crawler traps and host-based partitioning.',
+  level: 'Advanced',
+  tags: ['HLD', 'web crawler', 'URL frontier', 'politeness', 'robots.txt', 'DNS', 'Bloom filter', 'SimHash', 'dedup', 'recrawl', 'partitioning'],
+  order: 13,
+};
+
+<Callout type="tldr">
+A web crawler starts from **seed URLs**, downloads pages, extracts links and adds new ones to a **URL frontier**, forever. The frontier is the heart of the design: **front queues** decide *what* to crawl next (priority), **back queues** decide *when* each host may be hit again (politeness). Around it sit a **robots.txt cache**, a **DNS cache**, **async fetchers**, **parsers**, and two dedup layers: **URL normalisation plus a Bloom filter** for "have I seen this URL", and **content hashes plus SimHash** for "have I seen this page". Work is **partitioned by host** across machines, and a **recrawl scheduler** revisits pages based on how often they change, while **trap detection** stops the crawler from wandering into infinite URL spaces.
+</Callout>
+
+## Definition
+
+A **web crawler** (spider, bot) is a system that discovers and downloads web pages by following links, so that something else can use them: a [search engine](#/data-storage/search-engines) index, an archive, a training data set, a price monitor or an SEO tool.
+
+The algorithm fits in five lines: take a URL, fetch it, store it, extract links, add new links to the to-do list. The design problem is doing that **billions of times a day** while staying **polite** to every website, **not wasting effort** on duplicates and junk, **prioritising** the pages that matter, and **keeping fresh** what was already crawled.
+
+## Step 1: Requirements
+
+### Functional
+
+- Accept **seed URLs** and crawl outward by following links (`a href`, sitemaps, redirects, canonical hints).
+- **Fetch** HTML pages over HTTP and HTTPS, follow redirects, handle compression, respect content-type and size limits.
+- **Respect robots.txt** and per-host rate limits; identify with a clear user agent.
+- **Parse** pages, extract links and metadata, and store raw content plus extracted text for downstream consumers.
+- **Deduplicate** URLs (same page, different spelling) and content (mirrors, near-copies).
+- **Prioritise**: important and fresh pages first.
+- **Recrawl** pages on a schedule that matches how often they change.
+- **Avoid traps**: infinite calendars, session ids in URLs, auto-generated link farms.
+
+### Non-functional
+
+- **Scale**: about 2B fetches per day, an index of tens of billions of URLs.
+- **Politeness**: never overload a site. By default at most one connection and roughly one request every few seconds per host, adapted to how fast the host responds.
+- **Robustness**: the web is hostile and broken. Malformed HTML, huge files, slow servers, redirect loops and spider traps must not crash or stall the crawler.
+- **Extensibility**: new content types (PDF, images), new extractors, new consumers.
+- **Freshness**: important pages recrawled within hours, the long tail within weeks.
+- **Efficiency**: bandwidth and compute are the main costs; do not fetch what has not changed.
+
+### Out of scope
+
+- Building the search index and ranking itself (we produce crawled documents and link graphs).
+- Crawling content behind logins or paywalls.
+- Deep JavaScript application crawling for every page (we render selectively).
+- Legal review of what may be crawled, beyond robots.txt and standard opt-outs.
+
+## Step 2: Back-of-the-envelope estimates
+
+Assumptions: 2B pages fetched per day, average page 100 KB uncompressed HTML (about 25 KB on the wire with compression), 50 outgoing links per page, 50B known URLs in the URL database, 200M distinct hosts.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Fetch rate | 2B / 86,400 s | about 23K pages per second, plan for 50K peak |
+| Inbound bandwidth | 23K x 25 KB | about 575 MB/s, about 5 Gbps |
+| Raw HTML per day | 2B x 100 KB | about 200 TB, about 40 TB compressed |
+| Links extracted per second | 23K x 50 | about 1.2M per second before dedup |
+| URL database | 50B x 200 B | about 10 TB |
+| Seen-URL Bloom filter | 50B x 10 bits (1% false positives) | about 60 GB, split across nodes |
+| SimHash fingerprints | 20B pages x 8 B | about 160 GB |
+| DNS lookups | 23K fetches per second, about 90% cache hit | about 2K to 3K resolver queries per second |
+| Concurrent connections | 23K per second x 1 s average fetch time | about 25K open connections, spread over many hosts |
+
+<KeyNumbers items={[
+  { value: '~23K/s', label: 'pages fetched on average' },
+  { value: '~5 Gbps', label: 'inbound bandwidth, compressed' },
+  { value: '~1.2M/s', label: 'links extracted before dedup' },
+  { value: '~10 bits', label: 'per URL for a 1% Bloom filter' },
+  { value: '64-bit', label: 'SimHash, near-duplicate if 3 bits or fewer differ' },
+  { value: '24 h', label: 'max robots.txt cache age (RFC 9309)' },
+]} />
+
+The striking number is **1.2M links per second**: most are already known. Dedup has to be cheap and in-memory, or it becomes the bottleneck long before fetching does.
+
+## Step 3: API design
+
+The crawler is mostly internal and pipeline-driven. It exposes a control API for operators and consumers, and internal message formats between stages.
+
+```http
+# Add seeds or push known-changed URLs
+POST /v1/seeds
+{ "urls": ["https://example.com/", "https://news.example.org/"],
+  "priority": 0.9,
+  "source": "manual" }
+
+# Per-host policy overrides (rate, budget, block)
+PUT /v1/hosts/example.com/policy
+{ "maxQps": 0.5, "maxConcurrent": 1, "dailyBudget": 50000, "renderJs": false, "blocked": false }
+
+# Inspect a URL
+GET /v1/urls?url=https%3A%2F%2Fexample.com%2Fa
+200 OK
+{ "urlId": "u_9c1e", "status": "FETCHED", "lastFetch": "2026-12-30T10:11:00Z",
+  "httpStatus": 200, "contentHash": "sha256:4be1...", "simhash": "0x8f3a6c...",
+  "nextFetch": "2027-01-02T00:00:00Z", "priority": 0.62 }
+
+# Crawl stats per host
+GET /v1/hosts/example.com/stats
+```
+
+```json
+// Internal: fetch task, frontier -> fetcher
+{ "url": "https://example.com/a", "urlId": "u_9c1e", "host": "example.com",
+  "etag": "\"33a64df5\"", "lastModified": "Tue, 29 Dec 2026 08:00:00 GMT",
+  "depth": 4, "priority": 0.62, "attempt": 1 }
+
+// Internal: fetch result, fetcher -> Kafka topic "fetched"
+{ "urlId": "u_9c1e", "finalUrl": "https://example.com/a", "status": 200,
+  "contentType": "text/html", "bytes": 98213, "fetchMs": 412,
+  "blobRef": "s3://crawl/2026/12/30/part-00412.warc.gz#offset=1883421",
+  "notModified": false }
+```
+
+- Consumers do not call the crawler for pages. They read the **fetched** and **parsed** streams from Kafka or the stored WARC files.
+- `etag` and `lastModified` travel with the task so fetchers can send **conditional requests** and get a cheap `304 Not Modified`.
+
+## Step 4: Data model
+
+```mermaid
+erDiagram
+  HOST ||--o{ URL : has
+  URL ||--o{ FETCH : "fetched as"
+  FETCH ||--o| CONTENT : stores
+  URL ||--o{ LINK : "links out"
+  HOST {
+    string host
+    string ip
+    long dns_expires_at
+    string robots_rules
+    long robots_fetched_at
+    float crawl_delay_s
+    long next_allowed_at
+    int daily_budget
+  }
+  URL {
+    string url_id
+    string normalized_url
+    string host
+    float priority
+    string status
+    long next_fetch_at
+    float change_rate
+    string etag
+  }
+  FETCH {
+    string url_id
+    long fetched_at
+    int http_status
+    int bytes
+    string content_hash
+  }
+  CONTENT {
+    string content_hash
+    long simhash
+    string blob_ref
+    string canonical_url
+  }
+  LINK {
+    string from_url_id
+    string to_url_id
+    string anchor_text
+  }
+```
+
+| Data | Store | Key | Notes |
+| --- | --- | --- | --- |
+| URL database | Bigtable, HBase or Cassandra | reversed host plus path (`com.example/a`) | Status, priority, next fetch time, change history; reversed host keeps a site contiguous |
+| Host table | Same store plus in-memory cache on the owning node | `host` | robots rules, DNS, rate, budget, error counts |
+| Frontier queues | Local disk-backed queues on each crawler node | host | Only URLs ready to be scheduled soon live here |
+| Seen-URL filter | Bloom filter in memory, sharded by host | hash of normalised URL | Fast "probably seen" check |
+| Raw pages | Object storage in WARC files | `blob_ref` (file plus offset) | Append-only, compressed, see [object storage](#/data-storage/object-storage) |
+| Content fingerprints | Key-value store plus SimHash tables | `content_hash`, permuted SimHash prefixes | Exact and near-duplicate lookup |
+| Link graph | Columnar files or a graph store | `from_url_id` | Feeds PageRank-style priority |
+| Event streams | Kafka | `fetched`, `parsed`, `discovered` | Decouple stages, see [Kafka](#/communication/kafka-deep-dive) |
+
+## Step 5: High-level architecture
+
+```mermaid
+flowchart LR
+  subgraph Input
+    SEED["Seeds and sitemaps"]
+    RECRAWL["Recrawl scheduler"]
+  end
+  subgraph Frontier ["URL frontier · per node"]
+    PRI["Prioritiser"]
+    FQ[["Front queues · by priority"]]
+    BQ[["Back queues · one per host"]]
+    HEAP["Ready heap · next allowed time"]
+  end
+  subgraph Fetch ["Fetch layer"]
+    ROB[("robots.txt cache")]
+    DNS[("DNS cache and resolver")]
+    FET["Async fetchers"]
+    REND["Headless render pool"]
+  end
+  subgraph Process ["Processing"]
+    STORE[("WARC in object storage")]
+    PARSE["Parser and link extractor"]
+    CDUP["Content dedup · hash and SimHash"]
+    UDUP["URL normaliser and seen filter"]
+  end
+  UDB[("URL database")]
+  SEED --> PRI
+  RECRAWL --> PRI
+  PRI --> FQ --> BQ --> HEAP --> FET
+  FET --> ROB
+  FET --> DNS
+  FET --> REND
+  FET --> STORE
+  FET -- "fetched event" --> PARSE
+  PARSE --> CDUP
+  PARSE -- "outlinks" --> UDUP
+  UDUP -- "new URLs, own hosts" --> PRI
+  UDUP -- "new URLs, other hosts" --> X["Other crawler nodes"]
+  CDUP --> UDB
+  UDUP --> UDB
+  UDB --> RECRAWL
+```
+
+- The **frontier** is split into front queues (what matters most) and back queues (what is allowed now).
+- **Fetchers** are asynchronous: one process holds thousands of concurrent connections with event-driven I/O, because the work is almost all waiting on the network.
+- **Parsing** runs as a separate stage after the fetched event, so a slow parser does not hold connections open.
+- **URL dedup** filters outlinks before they reach the frontier; links for hosts owned by another node are sent to that node.
+- The **URL database** is the long-term memory: every known URL, its history and its next fetch time. The **recrawl scheduler** reads it and feeds due URLs back in.
+
+## Step 6: Deep dive: the URL frontier
+
+The frontier must answer one question many thousands of times per second: **which URL should a free fetcher take next?** Two goals conflict: crawl important pages first, and never hit one host too often. The classic answer is the **Mercator** design with two layers of queues.
+
+```mermaid
+flowchart LR
+  IN["Incoming URLs"] --> P["Prioritiser · score 0 to 1"]
+  P --> F1[["Front queue 1 · high"]]
+  P --> F2[["Front queue 2 · medium"]]
+  P --> F3[["Front queue 3 · low"]]
+  F1 --> SEL["Biased selector"]
+  F2 --> SEL
+  F3 --> SEL
+  SEL --> R["Router · host to back queue"]
+  R --> B1[["Back queue · example.com"]]
+  R --> B2[["Back queue · news.org"]]
+  R --> B3[["Back queue · blog.io"]]
+  B1 --> H["Min-heap · host, next allowed time"]
+  B2 --> H
+  B3 --> H
+  H --> FT["Fetcher thread"]
+```
+
+**Front queues (priority).** The prioritiser gives each URL a score from signals such as link-based importance (PageRank-like), site quality, depth from seeds, how long since last fetch, and predicted change rate. URLs go into one of K front queues by score band. A **biased selector** pulls more often from high queues but never completely ignores low ones.
+
+**Back queues (politeness).** There is **one back queue per host** (or per IP, since many small sites share a server), and each back queue contains URLs of only one host. A **min-heap** holds one entry per back queue: the earliest time that host may be contacted again.
+
+**Fetching loop:**
+
+1. A fetcher pops the heap's top entry. If its time is in the future, it waits.
+2. It takes the head URL from that host's back queue and fetches it.
+3. It computes the host's next allowed time, typically `now + max(crawl_delay, k x last_response_time)` with k around 10. A slow server automatically gets fewer requests.
+4. It pushes the host back onto the heap with that time.
+5. If a back queue empties, the router refills it from the front queues with URLs of a new host.
+
+```java
+public final class PolitenessScheduler {
+    private record Ready(String host, long nextAllowedMs) {}
+
+    private final PriorityQueue<Ready> heap =
+        new PriorityQueue<>(Comparator.comparingLong(Ready::nextAllowedMs));
+    private final Map<String, Deque<String>> backQueues = new HashMap<>();
+    private final FrontQueues front;   // biased selection over priority bands
+
+    public PolitenessScheduler(FrontQueues front) { this.front = front; }
+
+    /** Returns the next URL that is allowed to be fetched now, or null if none is ready. */
+    public synchronized String next(long nowMs) {
+        Ready top = heap.peek();
+        if (top == null || top.nextAllowedMs() > nowMs) return null;
+        heap.poll();
+        Deque<String> q = backQueues.get(top.host());
+        String url = q.pollFirst();
+        if (q.isEmpty()) refill(top.host());
+        return url;
+    }
+
+    /** Called after a fetch finishes, so the delay adapts to how fast the host answered. */
+    public synchronized void done(String host, long nowMs, long responseMs, long crawlDelayMs) {
+        long gap = Math.max(crawlDelayMs, 10 * responseMs);
+        if (backQueues.containsKey(host)) heap.add(new Ready(host, nowMs + gap));
+    }
+
+    private void refill(String emptiedHost) {
+        backQueues.remove(emptiedHost);
+        String url;
+        while ((url = front.take()) != null) {
+            String host = Urls.host(url);
+            Deque<String> q = backQueues.get(host);
+            if (q != null) { q.addLast(url); continue; }      // host already active, append
+            Deque<String> fresh = new ArrayDeque<>();
+            fresh.add(url);
+            backQueues.put(host, fresh);
+            heap.add(new Ready(host, 0));
+            return;
+        }
+    }
+}
+```
+
+The number of back queues is about **3 times the number of fetcher threads**, so there is always some host ready. Only the "next few hours" of URLs live in the frontier; the rest wait in the URL database. Frontier queues are disk-backed with an in-memory head and tail, because tens of millions of URLs per node will not fit in RAM.
+
+## Step 7: Deep dive: robots.txt and DNS
+
+### robots.txt
+
+- Before the first fetch to a host, fetch `/robots.txt` and cache the parsed rules in the host table. The Robots Exclusion Protocol is standardised as **RFC 9309** (2022).
+- Matching rules: find the group for our user agent (or `*`), then apply the **longest matching** `Allow` or `Disallow` path rule; wildcards `*` and `$` are supported.
+- **Caching**: RFC 9309 says crawlers should not use a cached copy for more than 24 hours, unless the file is unreachable.
+- **Errors**: if robots.txt returns a 4xx (for example 404), the crawler may crawl everything. If it is **unreachable or returns a 5xx**, treat the whole site as **disallowed** until it can be fetched. Parsers should handle at least 500 KiB.
+- `Crawl-delay` is not part of the RFC but is widely used; honour it as a minimum gap between requests. `Sitemap:` lines are a useful source of URLs.
+- Also respect page-level opt-outs: the `robots` meta tag and the `X-Robots-Tag` header (`noindex`, `nofollow`).
+
+### DNS
+
+DNS is easy to forget and a classic bottleneck: a system resolver is often synchronous and slow, and 23K fetches per second would mean thousands of lookups per second.
+
+- Run a **local caching resolver** (for example Unbound) on every crawler node, plus an **in-process cache** keyed by host that respects TTLs (see [DNS](#/traffic-edge/dns) and [caching](#/data-storage/caching)).
+- Use an **asynchronous resolver** so a slow lookup does not block a fetcher thread.
+- **Prefetch**: when a host enters a back queue, resolve it before its turn comes.
+- Since many hosts share an IP, also apply politeness **per IP**, not only per hostname.
+
+## Step 8: Fetch, parse and store a page
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant F as Frontier
+  participant T as Fetcher
+  participant R as robots cache
+  participant D as DNS cache
+  participant S as Web server
+  participant O as Object storage
+  participant K as Kafka
+  participant P as Parser
+  F->>T: next URL example.com/a
+  T->>R: allowed for example.com/a?
+  R-->>T: allow, crawl-delay 2s
+  T->>D: resolve example.com
+  D-->>T: 93.184.215.14 (cached)
+  T->>S: GET /a with If-None-Match
+  alt changed
+    S-->>T: 200 OK, gzip HTML
+    T->>O: append to WARC file
+    T->>K: fetched event with blob ref
+  else unchanged
+    S-->>T: 304 Not Modified
+    T->>K: fetched event, notModified
+  end
+  T->>F: done, response 410 ms
+  K->>P: consume fetched event
+  P->>P: parse HTML, extract links
+  P->>K: parsed doc and outlinks
+```
+
+<Walkthrough
+  title="One URL through the crawler, from frontier to new links"
+  height={420}
+  nodes={[
+    { id: 'fr', label: 'Frontier', sub: 'back queue + heap', x: 9, y: 50, kind: 'queue' },
+    { id: 'fe', label: 'Fetcher', sub: 'async I/O', x: 32, y: 50, kind: 'worker' },
+    { id: 'rob', label: 'robots + DNS', sub: 'host cache', x: 32, y: 12, kind: 'cache' },
+    { id: 'web', label: 'example.com', sub: 'web server', x: 58, y: 12, kind: 'external' },
+    { id: 'obj', label: 'WARC store', sub: 'object storage', x: 58, y: 88, kind: 'db' },
+    { id: 'pa', label: 'Parser', sub: 'link extractor', x: 62, y: 50, kind: 'service' },
+    { id: 'dd', label: 'Dedup', sub: 'normalise + Bloom', x: 88, y: 50, kind: 'cache' },
+    { id: 'udb', label: 'URL database', sub: 'Bigtable', x: 88, y: 88, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'fr', to: 'fe', label: 'pop example.com, next allowed now', detail: 'The heap top is example.com, whose next allowed time has passed. The fetcher takes the head of its back queue: https://example.com/a.' },
+    { from: 'fe', to: 'rob', label: 'check robots, resolve host', detail: 'Rules are cached for under 24 hours and /a is allowed. The IP comes from the in-process DNS cache, so no network lookup is needed.' },
+    { from: 'fe', to: 'web', label: 'GET /a If-None-Match: "33a64df5"', detail: 'A conditional request with the stored ETag. Accept-Encoding gzip, a 10 s timeout and a 10 MB size cap protect the fetcher.' },
+    { from: 'web', to: 'fe', label: '200 OK text/html 98 KB', tone: 'ok', detail: 'The page changed since last time. Response time was 410 ms, so the next request to this host is scheduled about 4 s later.' },
+    { from: 'fe', to: 'obj', label: 'append WARC record', detail: 'Raw bytes plus headers are appended to a large compressed WARC file. Only a pointer (file and offset) travels further.' },
+    { from: 'fe', to: 'pa', label: 'fetched event via Kafka', detail: 'Parsing is decoupled. The fetcher returns to the frontier immediately and the parser picks up the event.' },
+    { from: 'pa', to: 'pa', label: 'SHA-256 + SimHash, extract 61 links', detail: 'The content hash is new and the SimHash is more than 3 bits from every known page, so this is not a duplicate. Links are resolved to absolute URLs.' },
+    { from: 'pa', to: 'dd', label: 'normalise 61 links, Bloom check', detail: '52 links were already seen. 9 are new: 7 belong to hosts this node owns, 2 are sent to the nodes that own those hosts.' },
+    { from: 'dd', to: 'udb', label: 'insert 9 new URLs, update /a', tone: 'ok', detail: 'The URL database records new URLs with an initial priority and updates /a with its new hash, ETag and next fetch time. New URLs then flow to the prioritiser.' },
+  ]}
+/>
+
+### Fetchers
+
+- **Async I/O** (Netty, asyncio, Go goroutines): each node keeps thousands of connections in flight.
+- **Hard limits**: connect timeout, total timeout, max body size, max redirects (about 5), allowed content types. Stream to disk and abort early on limits.
+- **Conditional GET** with `If-None-Match` and `If-Modified-Since`; a 304 costs almost nothing.
+- **Compression** (gzip, brotli) and **HTTP/2** where supported to reuse one connection for many requests to the same host.
+- **Honest user agent** with a URL explaining the bot, and verifiable source IPs (reverse DNS), so site owners can identify and contact you.
+- **Status handling**: 429 and 503 mean slow down (back off the host and honour `Retry-After`); repeated 5xx lowers the host's rate; 404 and 410 mark the URL gone after confirmation.
+
+### Parsing and rendering
+
+- Parse HTML with a tolerant parser; extract links from `a`, `link`, `area`, frames, redirects and sitemaps.
+- Resolve relative URLs against the base URL; respect the canonical link tag as a hint for dedup.
+- Extract text, title, language and metadata for downstream consumers.
+- **JavaScript rendering** with headless Chromium is 10 to 100 times more expensive than a plain fetch. Render only when a cheap check shows the HTML is an empty application shell and the host is important. Keep a separate render pool with its own queue.
+
+## Step 9: Deep dive: URL normalisation and the seen-URL filter
+
+The same page has many spellings. Without normalisation, the crawler would fetch it many times.
+
+```python
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, quote, unquote
+
+TRACKING = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "gclid", "fbclid"}
+
+def normalise(url: str) -> str:
+    s = urlsplit(url.strip())
+    scheme = s.scheme.lower()
+    host = (s.hostname or "").lower().rstrip(".")
+    host = host.encode("idna").decode("ascii")          # internationalised names to punycode
+    port = s.port
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    netloc = host if port is None else f"{host}:{port}"
+    path = quote(unquote(s.path or "/"), safe="/:@!$&'()*+,;=-._~")
+    path = _remove_dot_segments(path)
+    query = [(k, v) for k, v in parse_qsl(s.query, keep_blank_values=True)
+             if k.lower() not in TRACKING and not k.lower().startswith("sessionid")]
+    query.sort()
+    return urlunsplit((scheme, netloc, path, urlencode(query), ""))   # fragment dropped
+```
+
+Rules applied: lowercase scheme and host, remove default ports, decode and re-encode percent escapes consistently, resolve `.` and `..`, drop the `#fragment`, sort query parameters, strip known tracking and session parameters. Site-specific rules (learned from duplicate content later) can be added per host.
+
+### Bloom filter for "seen before"
+
+- 1.2M link checks per second against 50B known URLs cannot hit a database each time. A **Bloom filter** answers "definitely new" or "probably seen" from memory.
+- With about 10 bits per URL and 7 hash functions, the false-positive rate is about 1%. A false positive means we skip a genuinely new URL, which is acceptable for a crawler; a false negative never happens.
+- Each node keeps the filter for **its own hosts only**, so it shrinks to 60 GB divided by the node count.
+- Bloom filters cannot delete. Rebuild periodically from the URL database, or use a **counting** or **cuckoo filter** if removal is needed.
+- A "probably seen" answer can optionally be confirmed against the URL database for high-priority links, to recover the 1% that matter.
+
+## Step 10: Deep dive: content dedup with hashes and SimHash
+
+A large share of the web is duplicate or near-duplicate content: mirrors, printer versions, the same article with different ads and dates.
+
+- **Exact duplicates**: hash the normalised body (SHA-256 or a fast 128-bit hash) and look it up. If seen, record the URL as an alias of the existing document and do not reparse.
+- **Near duplicates**: use **SimHash** (Charikar). Pages that differ only in ads or timestamps produce fingerprints that differ in very few bits.
+
+```python
+import hashlib
+
+def simhash(tokens: list[str], bits: int = 64) -> int:
+    v = [0] * bits
+    for shingle, weight in weighted_shingles(tokens):    # e.g. 3-word shingles, tf weights
+        h = int.from_bytes(hashlib.blake2b(shingle.encode(), digest_size=8).digest(), "big")
+        for i in range(bits):
+            v[i] += weight if (h >> i) & 1 else -weight
+    fp = 0
+    for i in range(bits):
+        if v[i] > 0:
+            fp |= 1 << i
+    return fp
+
+def near_duplicate(a: int, b: int, k: int = 3) -> bool:
+    return bin(a ^ b).count("1") <= k
+```
+
+- **Finding** a fingerprint within 3 bits among billions: split the 64 bits into blocks and keep several tables, each sorted by a different permutation of the blocks. Any match within 3 bits must agree exactly on at least one block combination, so each table lookup is an exact prefix match on a small range. This is the method from Google's 2007 paper by Manku, Jain and Das Sarma, which used 64-bit fingerprints and k equal to 3 for billions of pages.
+- **MinHash with LSH** is the main alternative; it estimates Jaccard similarity of shingle sets and is common in data-set dedup pipelines.
+- Duplicates are still useful signals: the cluster of URLs for one document helps choose a canonical URL and lowers the crawl priority of the copies.
+
+## Step 11: URL lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Discovered
+  Discovered --> Filtered: robots disallow or trap rule
+  Discovered --> Queued: passes dedup, priority assigned
+  Queued --> Fetching: host allowed now
+  Fetching --> Fetched: 200 OK
+  Fetching --> NotModified: 304
+  Fetching --> Redirected: 301 or 302
+  Fetching --> Failed: timeout or 5xx
+  Failed --> Queued: retry with host backoff
+  Failed --> Dead: too many failures
+  Fetched --> Duplicate: same hash or SimHash
+  Fetched --> Indexed: parsed and stored
+  NotModified --> Scheduled
+  Indexed --> Scheduled: next fetch from change rate
+  Duplicate --> Scheduled: low priority recrawl
+  Redirected --> Discovered: target URL
+  Scheduled --> Queued: next fetch time reached
+  Filtered --> [*]
+  Dead --> [*]
+```
+
+## Step 12: Deep dive: recrawl scheduling
+
+A crawl is never finished. Pages change, appear and disappear, and the crawler has a fixed budget of fetches.
+
+- **Estimate change rate per URL** from history: each fetch records whether the content hash changed. Model changes as a Poisson process and estimate the rate from the observed changes over time (Cho and Garcia-Molina studied this).
+- **Adaptive interval**: if the page changed since last fetch, shorten the interval (for example halve it); if not, lengthen it (for example by 1.5x), within bounds such as 1 hour to 60 days.
+- **Weight by importance**: freshness of the home page of a major news site matters far more than of a 2009 forum thread. Priority combines change rate and importance.
+- **Do not chase pages that change too fast**: a page whose content changes every minute (a ticker) cannot be kept fresh; crawling it constantly wastes budget. Optimal policies spend more on pages that change at a rate you can actually keep up with.
+- **External change signals**: sitemaps with `lastmod`, RSS and Atom feeds, and push protocols such as IndexNow let sites announce changes instead of waiting to be polled.
+- The recrawl scheduler is effectively a [job scheduler](#/hld-case-studies/job-scheduler): `next_fetch_at` is a time index scanned in buckets, feeding due URLs into the frontier.
+
+## Step 13: Deep dive: crawler traps and quality controls
+
+Some URL spaces are infinite. A naive crawler will spend its whole budget on one site.
+
+| Trap | Example | Defence |
+| --- | --- | --- |
+| Calendars | `/calendar?month=2087-04` forever | Max pages per host per day, detect monotonically changing parameters |
+| Session ids in URLs | `/page;jsessionid=A1B2...` | Strip known session parameters during normalisation |
+| Repeating path segments | `/a/b/a/b/a/b/...` from relative-link bugs | Limit path depth and repeated segments, max URL length (about 2 KB) |
+| Faceted navigation | Every combination of filters and sort orders | Cap distinct query-parameter combinations per path, learn ignorable params from duplicates |
+| Soft 404s | Every unknown URL returns 200 with "not found" | Probe a random URL per host; compare SimHash to known 404 page |
+| Link farms and spam | Millions of generated hosts | Host quality score, cap new hosts per domain, lower priority for low-quality link sources |
+| Huge or endless responses | Streams, multi-GB files | Size cap, total timeout, content-type filter |
+
+The general principle is a **per-host budget** tied to the host's importance. Even an undetected trap can only consume a bounded share of crawl capacity.
+
+## Storage and partitioning by host
+
+```mermaid
+flowchart LR
+  L["Extracted link · news.org/x"] --> H["hash of host · news.org"]
+  H --> RING["Consistent hash ring"]
+  RING --> N1["Crawler node 1 · hosts A to F"]
+  RING --> N2["Crawler node 2 · hosts G to P"]
+  RING --> N3["Crawler node 3 · hosts Q to Z"]
+  N2 -- "batched URL exchange" --> N1
+  N3 -- "batched URL exchange" --> N2
+```
+
+- **Partition by host, not by URL.** Each crawler node owns a set of hosts via [consistent hashing](#/data-storage/consistent-hashing) of the host name (or registered domain). Everything about a host lives on one node: its back queue, politeness timer, robots rules, DNS entry, Bloom filter slice and budget. Politeness becomes a local decision with no distributed locking.
+- **URL exchange**: when a parser finds a link to a host owned by another node, it batches it and sends it to that node (directly or through a Kafka topic keyed by host). Most links are same-host, so cross-node traffic is a fraction of the total.
+- **Hot hosts**: a huge site (a big wiki or a platform with millions of subdomains) can overload one node. Partition by registered domain for politeness but allow subdomains or path ranges of very large sites to spread, with a shared rate limit coordinated through the owner. See [hotspot keys](#/data-storage/hotspot-keys).
+- **URL database** keyed by reversed host (`org.news/x`) keeps a site's URLs contiguous, so per-host scans and recrawl lookups are range reads (see [partitioning](#/data-storage/partitioning)).
+- **Raw content** goes to object storage in WARC files of about 1 GB, written sequentially and never updated. Downstream batch jobs read them in bulk.
+
+## Scaling
+
+- **Fetchers are network-bound**: scale by adding nodes and raising concurrency per node. Spread nodes across regions so hosts are fetched from nearby, which also reduces latency and therefore improves politeness-limited throughput.
+- **Throughput is politeness-limited per host**, so total throughput comes from **breadth**: millions of hosts in parallel, each slowly. Enough back queues per fetcher thread keeps every thread busy.
+- **Parsing and rendering** scale independently behind Kafka; rendering gets its own expensive pool with strict admission.
+- **Dedup** is memory-bound: shard the Bloom filter and SimHash tables by host or fingerprint prefix.
+- **Backpressure**: if parsers or storage fall behind, the frontier slows fetch dispatch instead of buffering unboundedly (see [backpressure](#/communication/backpressure)).
+- **Checkpointing**: frontier queues are disk-backed and periodically checkpointed; a node restart loses at most a few minutes of in-flight URLs, which are recovered from the URL database.
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| Crawler node dies | Its hosts stop being crawled | Hosts reassigned on the hash ring, frontier rebuilt from URL database and checkpoints |
+| Host overloaded or angry | 429s, 503s, abuse reports, IP blocks | Adaptive delay from response time, honour `Retry-After`, per-host error backoff, contact URL in user agent |
+| robots.txt unreachable | Risk of crawling a site that forbids it | Treat as disallow until fetched, keep last good copy only for short outages |
+| DNS resolver slow or down | Fetchers stall | Local caching resolver, async lookups, prefetch, serve stale on resolver failure |
+| Crawler trap | Budget wasted on one site | Per-host budget, depth and URL length limits, parameter learning |
+| Parser crash on malformed HTML | Lost pages, crash loops | Sandboxed parsers, per-document time and memory limits, poison-message DLQ |
+| Duplicate content flood | Storage and index waste | Exact hash plus SimHash, canonical clustering, lower priority for copies |
+| Bloom filter false positives | Some new URLs never crawled | Keep rate about 1%, confirm high-priority links in URL database, periodic rebuild |
+| Object storage slowdown | Fetch results back up | Local disk buffer, backpressure to frontier |
+
+## Trade-offs summary
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Frontier | Front queues for priority, back queues per host for politeness | One global priority queue cannot enforce per-host delays without stalling |
+| Partitioning | By host or registered domain | By URL hash scatters a host across nodes and makes politeness a distributed lock |
+| URL dedup | Normalisation plus in-memory Bloom filter | DB lookup per link cannot sustain about 1M checks per second |
+| Content dedup | Exact hash plus SimHash | Only exact hashes miss pages that differ by an ad or a date |
+| Rendering | Selective headless rendering | Rendering everything multiplies cost 10 to 100 times |
+| Recrawl | Adaptive per-URL interval weighted by importance | Fixed interval wastes budget on static pages and misses fast-changing ones |
+| Storage | WARC files in object storage | Storing each page as a DB row is costly at hundreds of TB per day |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Politeness is enforced locally per host, with delays that adapt to server speed',
+    'Priority and freshness are explicit, so the crawl budget goes to pages that matter',
+    'Cheap in-memory dedup keeps the frontier free of known URLs and duplicate content',
+    'Host-based partitioning scales horizontally with little coordination',
+    'Stages are decoupled by queues, so fetching, parsing and rendering scale independently',
+  ]}
+  cons={[
+    'Bloom filter false positives silently skip a small share of new URLs',
+    'Very large hosts strain the one-node-per-host model and need special handling',
+    'Change-rate estimates are noisy, so freshness is always approximate',
+    'JavaScript-heavy sites need expensive rendering or are crawled incompletely',
+    'Traps and spam require constant tuning of heuristics and budgets',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **Mercator** (Heydon and Najork, Compaq, 1999) introduced the front-queue and back-queue frontier design that most textbook crawlers follow.
+- **Googlebot** crawls with an evergreen Chromium-based renderer for JavaScript pages, adapts its crawl rate to server responses, and supports HTTP/2 crawling. Google published the SimHash near-duplicate method for web crawling in 2007.
+- **Common Crawl** publishes regular open crawls of billions of pages as WARC, WAT and WET files on public cloud storage, using a crawler based on Apache Nutch.
+- **Internet Archive** uses **Heritrix** for archival crawling and the WARC format, which is an ISO standard.
+- **Apache Nutch** and **StormCrawler** are open-source crawlers; Nutch was the project from which Hadoop originally grew.
+- **IRLbot** (Texas A&M) described crawling over 6 billion pages from a single server, with disk-based URL dedup and budget controls for spam hosts.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **RFC 9309** (2022) finally standardised the Robots Exclusion Protocol, after almost 30 years as an informal convention, including caching rules and error handling.
+- **AI crawlers and opt-outs**: many sites now block AI training crawlers such as GPTBot and CCBot in robots.txt, and Google introduced the `Google-Extended` token to opt out of AI training use separately from search.
+- **Network-level controls**: CDNs such as Cloudflare now offer one-click blocking of AI crawlers, and in 2025 Cloudflare began blocking AI crawlers by default for new domains and piloted pay-per-crawl.
+- **IndexNow** (Microsoft Bing and Yandex, 2021) lets sites push changed URLs to search engines instead of waiting for recrawl, which reduces wasted fetches.
+- **Data-set crawling** for language models has made large-scale dedup (MinHash LSH, exact substring dedup) and quality filtering a standard part of crawl pipelines.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **librarian collecting every pamphlet in a huge city**. The librarian keeps a to-do list of addresses, sorted by how important each place seems (front queues). But each shop only tolerates one visit every few minutes, so there is also a card per shop saying when it can next be visited (back queues and heap). At the door of each shop is a sign saying which rooms are private (robots.txt). The librarian keeps a phone book handy instead of calling directory enquiries every time (DNS cache), crosses out addresses already visited even if spelled differently (normalisation and Bloom filter), and throws away pamphlets identical to ones already filed, even if the date is different (SimHash). Important shops that change their pamphlets often get revisited more (recrawl scheduling), and a shop with an endless corridor of identical rooms is left after a fixed number of rooms (trap budget). With many librarians, each one gets their own streets (partitioning by host).
+</Callout>
+
+## Interview questions
+
+<QA q="How do you design the URL frontier to balance priority and politeness?">
+Use two layers. **Front queues** hold URLs by priority band, filled by a prioritiser that scores importance, freshness need and depth. A biased selector drains high-priority queues more often without starving low ones. **Back queues** are one per host and contain only that host's URLs. A **min-heap** keyed by each host's next allowed fetch time decides which host a fetcher serves next. After each fetch, the host's next time is set to the maximum of its crawl delay and about 10 times the last response time, then pushed back on the heap. When a back queue empties, it is refilled from the front queues with a new host. Keep about three back queues per fetcher thread so fetchers never idle.
+</QA>
+
+<QA q="How does the crawler stay polite to websites?">
+Honour **robots.txt** (RFC 9309): cache rules for up to 24 hours, treat a 5xx or unreachable robots.txt as disallow-all, apply longest-match allow and disallow rules, and respect `Crawl-delay` if present. Limit each host (and each IP, since many hosts share servers) to one connection and an adaptive gap between requests based on response time. Back off on 429 and 503 and honour `Retry-After`. Use conditional GETs so unchanged pages cost little. Identify with a clear user agent and contact URL, and offer per-host overrides so site owners can ask for less traffic.
+</QA>
+
+<QA q="Why partition the crawl by host rather than by URL?">
+Politeness, robots rules, DNS entries and per-host budgets are all per host. If one host's URLs were spread across many nodes, they would need a distributed rate limiter and shared caches to avoid hammering the site. Partitioning by host (consistent hashing of the host or registered domain) makes all of that local to one node, with no coordination. The cost is cross-node URL exchange for links to other hosts, which is batched, and special handling for a few very large hosts that one node cannot serve alone.
+</QA>
+
+<QA q="How do you avoid crawling the same URL twice?">
+First **normalise** every URL: lowercase scheme and host, remove default ports, consistent percent-encoding, resolve dot segments, drop fragments, sort query parameters and strip tracking and session parameters. Then check a **Bloom filter** of seen URLs held in memory on the node that owns the host. With about 10 bits per URL the false-positive rate is about 1%, which only means a few new URLs are skipped; there are no false negatives. The URL database is the source of truth and the filter is rebuilt from it periodically. Canonical link hints and duplicate-content clustering catch remaining aliases.
+</QA>
+
+<QA q="How do you detect near-duplicate pages?">
+Exact duplicates are caught by hashing the normalised content. For near duplicates, compute a 64-bit **SimHash** from weighted shingles of the text: each shingle's hash votes on each bit, and the sign of the sum gives the bit. Similar documents produce fingerprints that differ in few bits; a Hamming distance of 3 or less is a common threshold. To search billions of fingerprints quickly, keep several tables sorted by permuted blocks of the fingerprint so that any near match agrees exactly on one prefix. MinHash with LSH, estimating Jaccard similarity, is a common alternative.
+</QA>
+
+<QA q="How do you decide when to recrawl a page?">
+Track per URL whether the content changed at each fetch and estimate a change rate, often with a Poisson model. Adapt the interval: shorten after a change, lengthen after no change, within bounds. Weight by importance so major pages are refreshed in hours and the long tail in weeks. Do not over-invest in pages that change faster than you can follow. Use cheap conditional GETs, and take external signals such as sitemap `lastmod`, feeds and IndexNow pings. The recrawl scheduler stores `next_fetch_at` in a time-bucketed index and feeds due URLs to the frontier, like a job scheduler.
+</QA>
+
+<QA q="What are crawler traps and how do you defend against them?">
+Traps are URL spaces that never end: calendars with infinite next-month links, session ids appended to every URL, relative-link bugs that repeat path segments, faceted search with endless parameter combinations, and soft 404 pages that return 200 for any path. Defences are a **per-host page budget** tied to host importance, limits on URL length, path depth and repeated segments, stripping session and tracking parameters, learning which query parameters do not change content (by observing duplicates), and soft-404 detection by fetching a random URL per host and comparing fingerprints.
+</QA>
+
+<QA q="Why is DNS a bottleneck and how do you fix it?">
+Every fetch needs an IP. At over 20K fetches per second, a standard synchronous resolver adds tens to hundreds of milliseconds per lookup and blocks threads, and upstream resolvers may rate limit you. Run a local caching resolver on each node, add an in-process cache keyed by host with TTL, use asynchronous lookups, and prefetch DNS when a host enters its back queue. Since hosts are partitioned per node, each node's cache only covers its own hosts, which keeps hit rates high.
+</QA>
+
+<QA q="How would you handle JavaScript-heavy sites?">
+Rendering with headless Chromium is 10 to 100 times more expensive than a plain fetch, so do it selectively. Fetch the HTML first and detect pages that are application shells with little text and few links. For important hosts, send those to a separate **render queue** and pool with its own budget. Cache and block heavy subresources (images, video, ads) during rendering, apply timeouts, and reuse browser instances. Extract links and text from the rendered DOM and feed them into the normal pipeline. Many sites also offer server-side rendering or sitemaps, which avoids rendering entirely.
+</QA>
+
+<QA q="How do you store the crawled content?">
+Append raw responses with headers to large compressed **WARC** files (about 1 GB each) in object storage, written sequentially by fetchers. The URL database stores only a pointer (file and offset), status, hashes and scheduling data, keyed by reversed host so a site is contiguous. Parsed text and link graphs are written as columnar files for batch jobs such as indexing and ranking. This separates cheap, immutable bulk storage from the small, mutable metadata that the crawler updates constantly.
+</QA>
+
+<Callout type="key">
+Web crawler = **a prioritised, polite frontier fed by aggressive dedup**. In interviews: split the frontier into priority front queues and per-host back queues with a next-allowed-time heap, honour robots.txt and adapt delays to server speed, cache DNS locally and asynchronously, fetch with async I/O and conditional GETs, normalise URLs and check a Bloom filter before queueing, catch duplicate content with hashes and SimHash, recrawl adaptively by change rate and importance, bound every host with a budget to defeat traps, and partition everything by host so politeness stays local.
+</Callout>

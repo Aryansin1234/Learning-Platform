@@ -1,0 +1,277 @@
+export const meta = {
+  title: 'Partitioning',
+  summary: 'Split one big table into smaller pieces that still behave like one table, so queries touch less data and old data is easy to drop.',
+  level: 'Core',
+  tags: ['horizontal', 'vertical', 'range', 'list', 'hash', 'partition pruning', 'PostgreSQL', 'Iceberg'],
+  order: 3,
+};
+
+<Callout type="tldr">
+Partitioning splits a large table into smaller **partitions** while it stays **logically one table**. Queries that filter on the partition key only read the partitions they need (**partition pruning**), indexes stay small, and old data can be dropped a whole partition at a time. When the partitions live on different machines, it is called **sharding**.
+</Callout>
+
+## Definition
+
+**Partitioning** is dividing a large table (or dataset) into smaller, more manageable pieces called **partitions**. To the application it is still one table: you `SELECT` from `orders`, and the database figures out which partitions hold the rows.
+
+Partitions can live:
+
+- **On the same machine**: one database server, many physical sub-tables. This is what "partitioning" usually means in PostgreSQL, MySQL or Oracle.
+- **Across machines**: each partition on a different server. This is **sharding** (see Database Sharding).
+
+```mermaid
+%% One logical table, many physical partitions
+flowchart TB
+  APP([Application]) -->|"SELECT * FROM orders"| T{{"orders (logical table)"}}
+  T --> P1["orders_2024"]
+  T --> P2["orders_2025"]
+  T --> P3["orders_2026"]
+  subgraph DB ["One database server"]
+    P1
+    P2
+    P3
+  end
+```
+
+## Why partitioning matters
+
+- **Large datasets**: a single table with billions of rows is slow to scan, vacuum, back up and index.
+- **Query performance**: a query for March 2026 only reads the March 2026 partition, not ten years of history.
+- **Parallelism**: the database can scan several partitions at once on different CPU cores (or machines).
+- **Archiving and retention**: dropping an old partition is an instant metadata operation; `DELETE FROM ... WHERE year = 2019` on a huge table is slow and bloats it.
+- **Smaller indexes**: each partition has its own, smaller index, which fits in memory more easily.
+
+## Types of partitioning
+
+### By direction: horizontal vs vertical
+
+<Compare items={[
+  { title: 'Horizontal partitioning', tagline: 'Split by rows', points: ['Every partition has the same columns', 'Each partition holds a subset of rows', 'Example: users with id 1 to 1M in one partition, 1M to 2M in the next', 'The basis for range, list, hash and sharding'] },
+  { title: 'Vertical partitioning', tagline: 'Split by columns', points: ['Each partition holds a subset of columns, linked by the primary key', 'Example: `(id, name, email)` in one table, `(id, address, preferences)` in another', 'Keeps hot, small columns separate from wide, rarely read ones', 'Joins needed when you want the full row'] },
+]} />
+
+```mermaid
+%% Horizontal cuts rows, vertical cuts columns
+flowchart LR
+  subgraph ORIG ["users (original)"]
+    O["id, name, email, address, preferences"]
+  end
+  ORIG -->|horizontal| H1["users_p1: rows id 1 to 1M"]
+  ORIG -->|horizontal| H2["users_p2: rows id 1M to 2M"]
+  ORIG -->|vertical| V1["users_core: id, name, email"]
+  ORIG -->|vertical| V2["users_profile: id, address, preferences"]
+```
+
+### By strategy: how rows are assigned
+
+| Strategy | Rule | Example | Best for | Watch out |
+| --- | --- | --- | --- | --- |
+| Range | Rows fall into value ranges | Sales partitioned by year: 2024, 2025, 2026 | Time-series, logs, anything queried by date | Latest range gets all the writes (hot partition) |
+| List | Rows match an explicit list of values | `country` in USA, India, UK | Regions, categories, tenants with known values | Uneven sizes if one value dominates |
+| Hash | `hash(key) % N` picks the partition | `hash(user_id) % 4` | Even spread of writes, point lookups by key | Range queries hit every partition; changing N moves most rows |
+| Composite | Two levels, e.g. range then hash | Orders by month, then by `hash(customer_id)` inside each month | Big time-series tables with heavy writes | More partitions to manage |
+
+## How it works: partition pruning
+
+When a query filters on the partition key, the planner skips partitions that cannot contain matching rows. This is **partition pruning**, and it is where most of the speed-up comes from.
+
+```mermaid
+%% Only the March 2026 partition is read; the rest are pruned
+flowchart LR
+  Q["WHERE order_date between 2026-03-01 and 2026-03-31"] --> PL{{Query planner}}
+  PL -->|scan| M3["orders_2026_03"]
+  PL -.->|pruned| M1["orders_2026_01"]
+  PL -.->|pruned| M2["orders_2026_02"]
+  PL -.->|pruned| M4["orders_2026_04"]
+  classDef skip stroke-dasharray: 4 4,opacity:0.5
+  class M1,M2,M4 skip
+```
+
+If the query does **not** filter on the partition key (say, `WHERE customer_email = '...'` on a date-partitioned table), the database must check every partition. Pick the key that matches your most common filter.
+
+Follow a date-range query through the planner, then a second query that cannot be pruned.
+
+<Walkthrough
+  title="Partition pruning for a March 2026 report"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Reporting job', sub: 'SQL client', x: 9, y: 50, kind: 'client' },
+    { id: 'pg', label: 'PostgreSQL', sub: 'planner + executor', x: 36, y: 50, kind: 'service' },
+    { id: 'p02', label: 'orders_2026_02', sub: 'Feb partition', x: 80, y: 16, kind: 'db' },
+    { id: 'p03', label: 'orders_2026_03', sub: 'Mar partition', x: 80, y: 50, kind: 'db' },
+    { id: 'p04', label: 'orders_2026_04', sub: 'Apr partition', x: 80, y: 84, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'pg', label: "WHERE order_date >= '2026-03-01' ...", detail: 'The query filters on order_date, the partition key, with a range from 1 March up to (but not including) 1 April.' },
+    { from: 'pg', to: 'pg', label: 'compare with partition bounds', detail: 'The planner reads each partition bound from the catalog, for example FROM 2026-03-01 TO 2026-04-01, and tests which ones can overlap the filter.' },
+    { from: 'pg', to: 'pg', label: 'prune Feb, Apr, default', tone: 'warn', detail: 'Partitions whose range cannot match are removed from the plan. EXPLAIN shows only one child table under the Append node.' },
+    { from: 'pg', to: 'p03', label: 'Seq Scan on orders_2026_03', detail: 'Only the March partition is read. Scanning one month is fast even without an index, because the other months never get touched.' },
+    { from: 'p03', to: 'pg', label: '41,280 rows', detail: 'Rows from the single surviving partition flow back to the executor.' },
+    { from: 'pg', to: 'pg', label: 'Aggregate sum(amount)', detail: 'The sum is computed over March only.' },
+    { from: 'pg', to: 'app', label: '1 row in 38 ms', tone: 'ok', detail: 'The same query on an unpartitioned table would read years of orders.' },
+    { from: 'app', to: 'pg', label: 'WHERE customer_id = 7 (no date)', detail: 'A second query filters only on customer_id. Nothing in it tells the planner which months can match.' },
+    { from: 'pg', to: 'p02', label: 'scan every partition', tone: 'bad', detail: 'No pruning is possible, so the plan visits all partitions (using the per-partition customer_id index if it exists). This is why the partition key should match the most common filter.' },
+  ]}
+/>
+
+### PostgreSQL declarative partitioning
+
+```sql
+-- Parent table: holds no rows itself
+CREATE TABLE orders (
+  order_id    bigint      NOT NULL,
+  customer_id bigint      NOT NULL,
+  order_date  date        NOT NULL,
+  amount      numeric(12,2),
+  PRIMARY KEY (order_id, order_date)   -- partition key must be in the PK
+) PARTITION BY RANGE (order_date);
+
+-- One partition per month
+CREATE TABLE orders_2026_03 PARTITION OF orders
+  FOR VALUES FROM ('2026-03-01') TO ('2026-04-01');
+CREATE TABLE orders_2026_04 PARTITION OF orders
+  FOR VALUES FROM ('2026-04-01') TO ('2026-05-01');
+
+-- Catch-all for unexpected dates
+CREATE TABLE orders_default PARTITION OF orders DEFAULT;
+
+-- Index on the parent is created on every partition
+CREATE INDEX ON orders (customer_id);
+
+-- Retention: drop a whole month instantly
+ALTER TABLE orders DETACH PARTITION orders_2026_03;
+DROP TABLE orders_2026_03;
+
+-- Check pruning
+EXPLAIN SELECT * FROM orders
+WHERE order_date >= '2026-04-01' AND order_date < '2026-05-01';
+```
+
+List and hash work the same way: `PARTITION BY LIST (country)` with `FOR VALUES IN ('USA')`, or `PARTITION BY HASH (user_id)` with `FOR VALUES WITH (MODULUS 4, REMAINDER 0)`. Tools like `pg_partman` create future partitions and drop old ones on a schedule.
+
+### Hash vs range in action
+
+The simulator below shows the same keys placed by range and by hash. Skew the keys (for example, mostly recent timestamps) and watch range partitioning pile everything into one partition while hash keeps them even.
+
+<ShardingSim />
+
+## Partitioning vs sharding
+
+| | Partitioning | Sharding |
+| --- | --- | --- |
+| Where data lives | Usually one database server | Many servers, each a separate database |
+| Who routes queries | The database planner | A router, proxy or the application |
+| Main goal | Manageability, pruning, retention | Scale writes and storage beyond one machine |
+| Cross-piece queries | Handled by the database, still one transaction | Expensive scatter-gather, distributed transactions |
+| Relationship | The general idea | Horizontal partitioning across machines |
+
+Every shard is a partition, but not every partition is a shard.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Faster queries through partition pruning',
+    'Smaller indexes per partition, more likely to fit in memory',
+    'Instant archiving: detach or drop a whole partition',
+    'Parallel scans and maintenance (vacuum, reindex) per partition',
+    'Natural path to sharding later',
+  ]}
+  cons={[
+    'Queries without the partition key scan every partition',
+    'Cross-partition joins and aggregates are slower',
+    'Rebalancing when data grows unevenly or N changes',
+    'Hot partitions: e.g. the current month takes all inserts',
+    'Uniqueness constraints usually must include the partition key',
+    'Too many partitions slows planning and adds overhead',
+  ]}
+/>
+
+## Best practices
+
+- Choose a **high-cardinality partition key** that matches your most common `WHERE` clause.
+- **Avoid skew**: if one value (one country, one tenant) dominates, list partitioning gives you one giant partition. Hash or composite fixes it.
+- **Monitor hotspots**: track rows and I/O per partition, not just per table.
+- Use **composite partitioning** (range + hash) for large time-series tables with heavy writes.
+- Make sure queries can use **partition pruning**: check with `EXPLAIN`, and avoid wrapping the key in functions.
+- Keep the partition count reasonable (hundreds to low thousands, not hundreds of thousands).
+- Automate creation of future partitions and retention of old ones.
+
+## Real-world examples
+
+<Callout type="example">
+- **Banking**: accounts partitioned by account number range.
+- **E-commerce**: orders partitioned by region (list), so each region's queries and compliance rules stay local. Amazon-style order systems do this.
+- **Monitoring and search**: Prometheus stores data in 2-hour time blocks, InfluxDB uses time-based shard groups, and Elasticsearch uses daily or rollover indices. All partition by timestamp so old data is dropped by deleting whole chunks.
+- **Video platforms**: YouTube and Netflix spread video metadata by `hash(video_id)` for even load.
+- **Social**: Twitter-style systems hash by `user_id`.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Lakehouse tables manage partitions for you.** Apache Iceberg's **hidden partitioning** stores a transform (for example `day(event_ts)` or `bucket(16, user_id)`) in table metadata, so users filter on the raw column and still get pruning. **Partition evolution** lets you change the scheme (daily to hourly) without rewriting old data. Iceberg support became standard across Snowflake, Databricks (which bought Tabular in 2024), BigQuery and AWS S3 Tables (launched late 2024).
+- **Clustering instead of fixed partitions**: Delta Lake liquid clustering (GA 2024) and similar features let the engine reorganise data by key without you picking static partition boundaries.
+- **Automatic split for heat**: DynamoDB's adaptive capacity moves throughput to busy partitions instantly and splits partitions that stay hot, so a moderately skewed key no longer throttles a table. It does not fix a single extremely hot item.
+- **PostgreSQL keeps improving declarative partitioning**: each release since 11 has made pruning and planning with many partitions cheaper. PostgreSQL 17 (2024) added identity columns and exclusion constraints on partitioned tables. `SPLIT PARTITION` and `MERGE PARTITIONS` were committed for 17 but reverted before release and are still being reworked.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **library** does not keep every book in one giant pile. It splits them into sections: fiction, science, history. It is still one library with one catalogue, but to find a physics book you only walk to the science section. That is partition pruning. Opening a second library building across town for some sections is sharding.
+</Callout>
+
+## Interview questions
+
+<QA q="What is partitioning?">
+Splitting a large table into smaller pieces (partitions) that together still act as one logical table. The database routes each row to a partition by a **partition key** and, at query time, reads only the partitions that can match. Benefits: faster queries through pruning, smaller indexes, parallel work and cheap archiving. Partitions can be on one server or spread across servers (sharding).
+</QA>
+
+<QA q="What is the difference between horizontal and vertical partitioning?">
+- **Horizontal**: split by **rows**. Every partition has the same columns but different rows, e.g. users 1 to 1M and 1M to 2M. Used for scale and retention.
+- **Vertical**: split by **columns**. E.g. `(id, name, email)` in one table and `(id, address, preferences)` in another, joined by `id`. Used to separate hot narrow columns from wide rarely used ones, or sensitive columns from public ones.
+</QA>
+
+<QA q="How is partitioning different from sharding?">
+Partitioning is the general idea of splitting data. It often happens **inside one database server**, with the database planner handling routing, and queries across partitions are still single-node transactions.
+
+Sharding is **horizontal partitioning across multiple servers**. Each shard is an independent database, so you need a router, and cross-shard joins or transactions are expensive. Sharding scales writes and storage beyond one machine; plain partitioning mainly improves manageability and query speed.
+</QA>
+
+<QA q="Which partitioning strategy would you use for time-series data?">
+**Range partitioning by date** (day, week or month depending on volume). Queries almost always filter by time, so pruning works, and retention is just dropping the oldest partition.
+
+If write volume is very high, the newest partition becomes a hotspot, so use **composite** partitioning: range by time, then hash by device or user inside each time range. Automate creation of upcoming partitions so inserts never fail.
+</QA>
+
+<QA q="What are the main challenges with partitioning?">
+- **Choosing the key**: a bad key leads to scans of every partition or to skew.
+- **Hot partitions**: one partition takes most of the traffic (current month, a big tenant).
+- **Cross-partition joins and aggregates** are slower.
+- **Rebalancing** when partitions grow unevenly or the count changes; with plain `hash % N`, changing N moves most rows.
+- **Constraints**: unique keys usually must include the partition key.
+- **Operational overhead**: too many partitions slow down planning.
+</QA>
+
+<QA q="Give real-world examples of partitioning.">
+- **Amazon orders**: list partitioning by region.
+- **Twitter**: hash partitioning by `user_id`.
+- **Logs and metrics** (Elasticsearch, Prometheus, InfluxDB): range by timestamp, with old time chunks deleted for retention.
+- **Banking**: account number ranges.
+- **YouTube / Netflix**: hash of `video_id` for even spread.
+</QA>
+
+<QA q="What is partition pruning and how can it fail?">
+Partition pruning is the planner skipping partitions whose key range cannot match the query's filter, so a one-month query on a ten-year table reads one partition.
+
+It fails when the query does not filter on the partition key, when the key is wrapped in a function or cast the planner cannot reason about (e.g. `WHERE to_char(order_date, 'YYYY') = '2026'`), or when the value is only known at run time and the engine cannot prune at execution. Always check with `EXPLAIN`.
+</QA>
+
+<QA q="When would you choose hash partitioning over range partitioning?">
+Choose **hash** when writes and point lookups by key dominate and you need even load, e.g. user profiles by `user_id`. Choose **range** when queries scan ranges (dates, IDs in order) or when you need cheap retention. Hash spreads load but makes range queries touch every partition; range makes range queries cheap but tends to create a hot newest partition. Composite (range then hash) gets some of both.
+</QA>
+
+<Callout type="key">
+Partitioning = **one logical table, many physical pieces**. In interviews, name the strategy (range, list, hash, composite), justify the partition key from the query pattern, mention pruning and retention, and call out hot partitions and how you would avoid them.
+</Callout>

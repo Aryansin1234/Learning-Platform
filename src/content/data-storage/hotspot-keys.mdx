@@ -1,0 +1,311 @@
+export const meta = {
+  title: 'Hotspot Keys & Celebrity Problem',
+  summary: 'When one key gets a huge share of traffic, it overloads one shard no matter how many you have. How to spot it and spread it out.',
+  level: 'Advanced',
+  tags: ['hot key', 'hot partition', 'celebrity', 'key salting', 'singleflight', 'Redis', 'DynamoDB', 'fan-out'],
+  order: 14,
+};
+
+<Callout type="tldr">
+Sharding spreads **keys** across nodes, not **traffic**. If one key (a celebrity profile, a viral post, a global counter) gets a large share of requests, the single shard that owns it melts while the rest sit idle. Fixes fall into three groups: **cache it closer** (in-process L1 cache, request coalescing), **copy it** (replicas, salted copies for reads) and **split it** (sharded counters for writes, aggregated later).
+</Callout>
+
+## Definition
+
+A **hotspot key** (hot key, hot partition) is a key whose request rate is far above average, enough to exceed the capacity of the single node, partition or shard responsible for it.
+
+The **celebrity problem** is the classic social-network version: one account with tens of millions of followers creates enormous load whenever it posts (fan-out of writes) or whenever its profile and posts are read (concentrated reads).
+
+```mermaid
+%% Hash partitioning balances key counts, but one key still lands on one shard
+flowchart LR
+  C["Clients"] --> R["Router: hash(key) mod 4"]
+  R -->|"user:1..user:9999, even"| S0["Shard 0, 20 percent CPU"]
+  R --> S1["Shard 1, 22 percent CPU"]
+  R -->|"post:viral123, 200k req/s"| S2["Shard 2, 100 percent CPU"]
+  R --> S3["Shard 3, 19 percent CPU"]
+  classDef hot fill:#fde2e1,stroke:#c0392b
+  class S2 hot
+```
+
+## Why it matters
+
+- **Adding shards does not help.** A key lives on exactly one shard; doubling the cluster leaves that shard just as hot.
+- **Hot keys cascade.** A saturated Redis node times out, clients retry, cache misses pour onto the database, and unrelated keys on the same shard also fail.
+- **Real traffic is skewed.** Access patterns usually follow a power law (Zipf): a small number of keys get most of the traffic, and the top keys change suddenly when something goes viral.
+
+## Causes
+
+| Cause | Example | Read or write hot |
+| --- | --- | --- |
+| Celebrity users | A pop star's profile and timeline | Mostly read, plus fan-out writes |
+| Viral content | A post, video or product on the front page | Read |
+| Global counters | Like count on a viral post, global rate-limit counter | Write |
+| Sequential keys | Auto-increment IDs or ordered keys in range-partitioned stores (HBase, Bigtable, Spanner) | Write, all inserts hit the last range |
+| Time-based keys | Partition key `2026-12-30` or `minute=10:42` | Write, every event of the moment hits one partition |
+| Low-cardinality partition keys | Partition by `country` or `status` | Both |
+| Flash events | Ticket sale, product drop, New Year message burst | Both |
+
+## Detection
+
+- **Per-key metrics**: sample request keys at the client or proxy and count top-K with a Count-Min Sketch or the Space-Saving algorithm. Alert when one key exceeds a share of a shard's capacity.
+- **Redis**: `redis-cli --hotkeys` scans the keyspace and reports keys with the highest LFU access frequency. It only works when `maxmemory-policy` is an LFU policy (`allkeys-lfu` or `volatile-lfu`). `OBJECT FREQ key` reads one key's counter. `MONITOR` shows every command but is expensive, so use it only briefly. `redis-cli --bigkeys` finds large keys, which are a related problem.
+- **Shard-level symptoms**: one node at high CPU or network while others are idle, high p99 latency on one shard, throttling on one partition.
+- **DynamoDB**: CloudWatch Contributor Insights shows the most accessed and most throttled partition keys.
+- **Automatic detection**: some systems detect hot keys in real time and push them to local caches automatically, for example JD.com's open-source hotkey framework, and managed services such as Alibaba Cloud's Redis offering a hot key report.
+
+## Mitigations
+
+```mermaid
+%% Pick a fix based on whether the key is read-hot or write-hot
+flowchart TB
+  H["Hot key detected"] --> Q{"Read hot or write hot?"}
+  Q -->|read| R1["L1 in-process cache, short TTL"]
+  R1 --> R2["Request coalescing / singleflight"]
+  R2 --> R3["Replicate: read replicas or salted copies on N shards"]
+  Q -->|write| W1["Split into N sub-keys, aggregate on read"]
+  W1 --> W2["Buffer and batch writes in memory"]
+  W2 --> W3["Fix key design: avoid sequential or time-only keys"]
+```
+
+### 1. Local in-process cache (L1)
+
+Keep the hottest keys in each application server's memory for a short TTL (1-5 s). With 500 app pods, a key read 200,000 times per second turns into at most 500 requests every few seconds to Redis. Libraries: Caffeine (Java), `lru-cache` (Node), Ristretto (Go). The cost is staleness of up to one TTL, and memory per pod, so cache only detected hot keys or a bounded LRU.
+
+### 2. Request coalescing (singleflight)
+
+When many concurrent requests miss the same key, only one fetches it; the others wait for that result. Go's `golang.org/x/sync/singleflight` is the usual reference; CDNs and Varnish do the same with request collapsing. This prevents a **cache stampede** (thundering herd) on expiry.
+
+```go
+var group singleflight.Group
+
+func GetPost(ctx context.Context, id string) (*Post, error) {
+    if p, ok := l1.Get(id); ok {
+        return p, nil
+    }
+    v, err, _ := group.Do("post:"+id, func() (any, error) {
+        p, err := redisGetPost(ctx, id) // falls back to DB on miss
+        if err == nil {
+            l1.SetWithTTL(id, p, 2*time.Second)
+        }
+        return p, err
+    })
+    if err != nil {
+        return nil, err
+    }
+    return v.(*Post), nil
+}
+```
+
+### 3. Read replicas and salted copies
+
+- **Replicas**: route reads for hot keys to replicas of the owning shard (Redis Cluster `READONLY` on replicas, DB read replicas). Limited by the number of replicas per shard.
+- **Salted copies**: store the same value under N keys such as `post:viral123#0` to `post:viral123#7`, which hash to different shards. Readers pick a random suffix; writers update or invalidate all N copies.
+
+### 4. Write sharding: split counters
+
+A single counter that receives 100,000 increments per second cannot live on one key. Split it into N sub-counters, write to a random one, and sum them on read (or periodically roll them up).
+
+```python
+import random
+import redis
+
+r = redis.Redis()
+SHARDS = 16  # tune: more shards = more write spread, more keys to sum
+
+def incr_likes(post_id: str) -> None:
+    shard = random.randrange(SHARDS)
+    # Hash tags are intentionally NOT used, so sub-keys land on different cluster slots
+    r.incr(f"likes:{post_id}:{shard}")
+
+def get_likes(post_id: str) -> int:
+    keys = [f"likes:{post_id}:{i}" for i in range(SHARDS)]
+    # In Redis Cluster, MGET needs keys in one slot, so read per key (pipeline per node in practice)
+    return sum(int(r.get(k) or 0) for k in keys)
+```
+
+Readers can cache the summed total for a second or two, because exact real-time like counts rarely matter. Other options: buffer increments in the app and flush `INCRBY likes:p 37` every 100 ms, or send increments to Kafka and aggregate in a stream processor.
+
+### 5. Fix key design
+
+- Avoid **monotonically increasing keys** in range-partitioned stores: hash or reverse them, or prefix with a bucket (`hash(id) mod 16` + id).
+- For time-series writes, use a **composite key** like `(device_id, day)` instead of `day` alone.
+- Use **high-cardinality partition keys** in DynamoDB and Cassandra.
+
+### 6. Adaptive capacity (DynamoDB)
+
+DynamoDB automatically gives more of a table's throughput to busy partitions (**adaptive capacity**), and **splits a hot partition** into new partitions when traffic stays high ("split for heat"). It does not remove the hard per-partition limits of about 3,000 read units and 1,000 write units per second, and one single item cannot be split, so a truly hot single key still needs caching (DAX) or write sharding.
+
+### 7. Celebrities: fan-out on write vs on read
+
+<Compare items={[
+  { title: 'Fan-out on write (push)', tagline: 'Copy each new post into every follower’s timeline', points: ['Fast timeline reads: one precomputed list', 'A celebrity post means millions of writes', 'Wasteful for inactive followers', 'Good for normal users with few followers'] },
+  { title: 'Fan-out on read (pull)', tagline: 'Fetch posts from followed accounts at read time', points: ['One write per post, no matter the follower count', 'Reads are more expensive and need merging', 'Celebrity posts get cached hot and read by everyone', 'Good for accounts with huge follower counts'] },
+]} />
+
+Twitter's well-known **hybrid**: push posts from normal users into followers' cached timelines, but pull posts from celebrities at read time and merge them in. The celebrity's recent posts become one hot cached object, which then needs the L1 and replication techniques above.
+
+## Walkthrough: viral post read storm
+
+<Walkthrough
+  title="A viral post overloads one Redis shard, then L1 cache and singleflight absorb it"
+  height={360}
+  nodes={[
+    { id: 'users', label: 'Users', sub: '200k req/s', x: 10, y: 50, kind: 'user' },
+    { id: 'app', label: 'API pods', sub: '500 replicas', x: 36, y: 50, kind: 'service' },
+    { id: 'r2', label: 'Redis shard 2', sub: 'owns post:viral123', x: 66, y: 18, kind: 'cache' },
+    { id: 'r5', label: 'Redis shard 5', sub: 'salted copy 5', x: 66, y: 82, kind: 'cache' },
+    { id: 'db', label: 'PostgreSQL', sub: 'posts table', x: 90, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'users', to: 'app', label: 'GET /posts/viral123', detail: 'The post hits the front page. Traffic for this one ID jumps from 50 to 200,000 requests per second.' },
+    { from: 'app', to: 'r2', label: 'GET post:viral123 (x200k/s)', tone: 'warn', detail: 'Every pod asks Redis for the same key. The cluster slot for that key lives on shard 2, so it gets all of it.' },
+    { from: 'r2', to: 'app', label: 'timeouts, CPU 100 percent', tone: 'bad', detail: 'One Redis thread cannot serve that rate. Other keys on shard 2 start timing out too.' },
+    { from: 'app', to: 'db', label: 'SELECT * FROM posts WHERE id=..', tone: 'bad', detail: 'Pods treat timeouts as misses and fall back to the database, creating a stampede. This is the outage.' },
+    { from: 'app', to: 'app', label: 'hot key detected: enable L1', tone: 'ok', detail: 'A top-K sketch in the client flags post:viral123. Pods now keep it in an in-process LRU with a 2 second TTL.' },
+    { from: 'app', to: 'app', label: 'singleflight: 1 fetch per pod', tone: 'ok', detail: 'When the L1 entry expires, concurrent requests in a pod share one in-flight fetch instead of each calling Redis.' },
+    { from: 'app', to: 'r5', label: 'GET post:viral123#5 (random)', tone: 'ok', detail: 'That one fetch reads a random salted copy, so even the refreshes are spread over 8 shards.' },
+    { from: 'r5', to: 'app', label: 'post JSON', tone: 'ok', detail: 'Redis load drops to about 500 pods divided by 2 seconds, around 250 requests per second, spread across shards.' },
+    { from: 'app', to: 'users', label: '200 OK from L1', tone: 'ok', detail: 'Almost every request is now served from pod memory in microseconds. The cost is up to 2 seconds of staleness.' },
+  ]}
+/>
+
+```mermaid
+%% Read path after mitigation: L1, then coalesced fetch, then salted copy, then DB
+sequenceDiagram
+  autonumber
+  participant U as User
+  participant A as API pod
+  participant L as L1 cache
+  participant R as Redis, random copy
+  participant D as PostgreSQL
+  U->>A: GET /posts/viral123
+  A->>L: lookup post:viral123
+  alt L1 hit
+    L-->>A: post
+  else L1 miss, first caller in pod
+    A->>R: GET post:viral123 copy k
+    alt Redis hit
+      R-->>A: post
+    else Redis miss
+      A->>D: SELECT post
+      D-->>A: row
+      A->>R: SET all N copies
+    end
+    A->>L: store with 2 s TTL
+  end
+  A-->>U: 200 OK
+```
+
+## Advantages and disadvantages of the mitigations
+
+| Technique | Helps with | Cost |
+| --- | --- | --- |
+| L1 in-process cache | Read-hot keys | Staleness up to TTL, memory per pod, harder invalidation |
+| Singleflight / coalescing | Stampedes on miss or expiry | Waiting callers share one failure; needs timeouts |
+| Read replicas | Read-hot keys | Replica lag; capped by replicas per shard |
+| Salted copies | Read-hot keys | N writes or invalidations per update |
+| Split counters | Write-hot counters | Reads must sum N keys; slightly stale totals |
+| Write buffering | Write-hot counters | Lose buffered increments if a pod crashes |
+| Better key design | Sequential and time keys | Requires migration; range scans get harder |
+| Adaptive capacity | Uneven partitions in DynamoDB | Does not split a single hot item |
+
+<ProsCons
+  pros={[
+    'L1 caching plus singleflight removes most read-hot load with little code',
+    'Split counters scale writes almost linearly with the number of sub-keys',
+    'Detection with top-K sketches is cheap and works in real time',
+  ]}
+  cons={[
+    'Every fix trades freshness or write cost for spread',
+    'Hot keys change quickly, so static configuration is not enough',
+    'Salting and splitting complicate reads, invalidation and transactions',
+  ]}
+/>
+
+## Best practices
+
+- **Design keys for spread** from day one: high-cardinality partition keys, no time-only or sequential keys in range-partitioned stores.
+- **Detect continuously**: top-K per shard in clients or proxies, and dashboards of per-shard load, not just cluster averages.
+- Combine **L1 cache + singleflight + jittered TTLs** as the default read-path protection.
+- Treat **timeouts as errors, not misses**, so a slow cache does not trigger a database stampede; add circuit breakers.
+- Make counters **approximately correct** where the product allows it (likes, views).
+- Load test with **Zipf-distributed** keys, not uniform random keys.
+
+## Real-world examples
+
+<Callout type="example">
+- **Twitter**: hybrid fan-out, pushing tweets from normal users into Redis timelines but merging celebrity tweets at read time.
+- **Facebook**: the Memcache paper (2013) describes leases to stop thundering herds and regional pools to replicate hot keys.
+- **Instagram**: like counts on popular posts are denormalised and cached instead of counted on each read.
+- **Ticketing and flash sales**: inventory for one hot event is split into buckets of seats so purchases do not all lock one row.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Server-assisted client-side caching** (Redis 6+ `CLIENT TRACKING` with RESP3 invalidation messages, also in Valkey) makes L1 caches safer, because the server tells clients when a cached key changes.
+- **Valkey**, the Linux Foundation fork of Redis created in 2024, added multi-threaded I/O improvements in Valkey 8 that raise per-node throughput, which raises the ceiling for a hot shard but does not remove it.
+- **DynamoDB warm throughput** (November 2024) lets you see and pre-warm the throughput a table can handle instantly, useful before planned spikes like launches.
+- **Redis 8** (2025) added AGPLv3 as an open-source license option again, so teams now choose between Redis and Valkey; both keep `--hotkeys`, LFU counters and client tracking.
+</Callout>
+
+## Comparison with related concepts
+
+| | Hot key | Large key (big key) | Cache stampede | Uneven sharding |
+| --- | --- | --- | --- | --- |
+| Problem | Too many requests for one key | One value is huge (MB-sized list or hash) | Many misses for one key at once | Some shards own more keys or data |
+| Symptom | One shard at 100 percent CPU | Slow commands, network spikes, blocking deletes | DB spike when a key expires | Some shards fuller than others |
+| Fix | L1 cache, replicate, split | Split the value, paginate, `UNLINK` | Singleflight, locks, early refresh | Rebalance, better partition key, virtual nodes |
+
+## Analogy
+
+<Callout type="analogy">
+A supermarket has 20 checkout lanes, but a celebrity is signing autographs at lane 7. Opening more lanes does nothing for the queue at lane 7. You can give out printed signed photos at the door (L1 cache), let one person collect autographs for a whole group (singleflight), bring in look-alike signing tables at other lanes (salted copies), or, for the guest book everyone wants to sign, put out 16 guest books and count the signatures at the end of the day (split counters).
+</Callout>
+
+## Interview questions
+
+<QA q="Your Redis cluster has 30 shards but one shard is at 100 percent CPU. What do you do?">
+1. **Confirm it is a hot key**, not a big key or uneven slot distribution: check per-shard ops, run `--hotkeys` with LFU or sample keys on the client, check `--bigkeys`.
+2. **Immediate relief**: enable an in-process L1 cache with a short TTL for the hot keys, and add singleflight so misses are coalesced. Make sure timeouts do not fall through to the database.
+3. **Spread reads**: read from replicas, or store N salted copies on different slots.
+4. **If write-hot**: split the key into sub-keys and aggregate, or buffer writes in the app.
+5. **Prevent recurrence**: automatic top-K detection and Zipf load tests.
+
+Adding more shards does not help, because the key still lives on one slot.
+</QA>
+
+<QA q="How would you implement a like counter for a post that gets 100,000 likes per second?">
+Split it. Write each increment to `likes:post:shard` with a random shard in 0 to N-1, so writes spread across N keys on different nodes. Reads sum the N keys and cache the total for a second or two. Alternatively, buffer increments in each app server and flush `INCRBY` every 100 ms, or stream likes to Kafka and aggregate in Flink into a counter table.
+
+Keep the per-user like record (who liked what) separately, in a store partitioned by user or post-and-user, to stop double likes. The count can be eventually consistent.
+</QA>
+
+<QA q="What is singleflight and how is it different from a cache?">
+Singleflight deduplicates **concurrent in-flight** calls for the same key: the first caller does the work and the rest wait and get the same result. It keeps nothing after the call returns. A cache stores the result for later callers.
+
+They are complementary: the cache serves most requests, and singleflight protects the backend at the moments the cache entry is missing or expired. Add a timeout so one slow fetch does not block all waiters forever.
+</QA>
+
+<QA q="How does Twitter-style fan-out handle celebrities with 100 million followers?">
+For normal accounts, **fan-out on write**: a new tweet is pushed into each follower's cached timeline, so reading a timeline is one cheap lookup. For celebrities this would mean 100 million writes per tweet, so they use **fan-out on read**: their tweets are not pushed. When a user loads the timeline, the service merges the precomputed timeline with recent tweets from the celebrities they follow. Those celebrity tweet lists are hot keys themselves, served from heavily replicated caches.
+</QA>
+
+<QA q="Why are sequential or timestamp keys dangerous in some databases but fine in others?">
+In **range-partitioned** stores (HBase, Bigtable, Spanner, CockroachDB, MongoDB with ranged shard keys), keys are stored in sorted order and split into ranges. Monotonic keys mean every new insert goes to the last range, so one node takes all writes. Fixes: hash or reverse the key, prefix it with a bucket number, or use UUIDv4 in those systems.
+
+In **hash-partitioned** stores (DynamoDB, Cassandra, Redis Cluster), sequential keys hash to random places, so inserts spread fine. But a key that is only a date is still hot there, because all events for that date share one key.
+</QA>
+
+<QA q="Does DynamoDB adaptive capacity solve hot partitions?">
+Partly. Adaptive capacity shifts unused table throughput to busy partitions, and DynamoDB splits partitions that stay hot. But each partition still has limits (about 3,000 RCU and 1,000 WCU per second), and a **single item** cannot be split across partitions. A single hot item still needs DAX or another cache for reads, or write sharding with suffixes for writes. Good partition key design remains the main defence.
+</QA>
+
+<QA q="How do you detect hot keys in real time without hurting performance?">
+Sample, do not log everything. In the client library or proxy, sample a small percentage of requests and feed keys into a streaming top-K structure (Space-Saving or Count-Min Sketch with a heap). Export the top keys per shard every few seconds, alert when a key passes a threshold, and optionally push hot keys to the L1 cache automatically. Server-side, Redis `--hotkeys` with an LFU policy and per-shard CPU and ops metrics confirm the picture. Avoid `MONITOR` on busy production nodes.
+</QA>
+
+<Callout type="key">
+Sharding spreads keys, not load. For **read-hot** keys: L1 cache with short TTL, singleflight, then replicas or salted copies. For **write-hot** keys: split into sub-keys and aggregate, or buffer. For **celebrities**: fan-out on read. Always mention **detection** (top-K sampling, `--hotkeys`) and that adding shards does not help.
+</Callout>

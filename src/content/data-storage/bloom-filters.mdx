@@ -1,0 +1,424 @@
+export const meta = {
+  title: 'Bloom Filters & Probabilistic Structures',
+  summary: 'Answer membership, distinct-count and frequency questions in a few bits per item by accepting a small, tunable error.',
+  level: 'Intermediate',
+  tags: ['Bloom filter', 'counting Bloom', 'cuckoo filter', 'HyperLogLog', 'Count-Min Sketch', 'false positives', 'sketches', 'Redis'],
+  order: 17,
+};
+
+<Callout type="tldr">
+Probabilistic data structures answer questions about huge datasets using **tiny, fixed memory** by allowing a **small, known error**. A **Bloom filter** answers "is X in the set?" with "definitely not" or "probably yes" in about 10 bits per item for 1% false positives. A **cuckoo filter** does the same and supports deletes. **HyperLogLog** counts distinct items in 12 KB with under 1% error. A **Count-Min Sketch** estimates how often each item appears and never underestimates.
+</Callout>
+
+## Definition
+
+A **probabilistic data structure** stores a compact summary (a **sketch**) of a dataset instead of the data itself. It uses hashing to answer specific questions approximately, with error bounds you choose up front by sizing the structure.
+
+| Structure | Question | Error type | Memory |
+| --- | --- | --- | --- |
+| Bloom filter | Is X in the set? | False positives only | About 9.6 bits per item at 1% |
+| Counting Bloom filter | Is X in the set, with deletes? | False positives only | About 4x a Bloom filter |
+| Cuckoo filter | Is X in the set, with deletes? | False positives only | About 7 to 12 bits per item |
+| HyperLogLog | How many distinct items? | Relative error around 1.04 divided by sqrt(m) | 12 KB in Redis for any cardinality |
+| Count-Min Sketch | How often did X appear? | Overestimates only | width x depth counters |
+
+## Why it matters
+
+Exact answers at scale are expensive:
+
+- Checking whether a URL was already crawled across **10 billion** URLs needs hundreds of GB as an exact hash set, or about **12 GB** as a 1% Bloom filter.
+- Counting unique visitors per page per day exactly needs a set of user ids per page. HyperLogLog needs **12 KB per counter**, regardless of whether there are a thousand or a billion visitors.
+- Finding heavy hitters (top IPs, hot keys) in a fast stream exactly needs a counter per distinct key. A Count-Min Sketch uses a fixed grid of counters.
+
+The most common systems use is **avoiding expensive work**: skip a disk read, a network call or a database query when the filter says the key is definitely not there.
+
+<KeyNumbers items={[
+  { value: '9.6 bits', label: 'Per item for a 1% false positive Bloom filter, with k = 7 hash functions' },
+  { value: '14.4 bits', label: 'Per item for 0.1% false positives, k = 10' },
+  { value: '1.2 GB', label: 'Bloom filter for 1 billion items at 1% false positives' },
+  { value: '12 KB', label: 'Redis HyperLogLog, standard error 0.81%, any cardinality' },
+  { value: '1.44x', label: 'Bloom filter overhead versus the information-theoretic minimum' },
+]} />
+
+## Bloom filters
+
+### How it works
+
+A Bloom filter is a **bit array of m bits**, all zero at the start, plus **k independent hash functions** that each map an item to one of the m positions.
+
+- **Insert(x)**: compute the k hashes and set those k bits to 1.
+- **Query(x)**: compute the k hashes. If **any** bit is 0, x was **definitely never inserted**. If all k bits are 1, x is **probably** present: those bits might all have been set by other items.
+- **Delete**: not supported. Clearing a bit could erase evidence of other items and create false negatives.
+
+```mermaid
+%% Insert sets k bits, a query checks the same k bits
+flowchart LR
+  X["insert apple"] --> H1["h1 = 2"]
+  X --> H2["h2 = 5"]
+  X --> H3["h3 = 9"]
+  H1 --> BITS["bit array: 0 0 1 0 0 1 0 0 0 1 0 0"]
+  H2 --> BITS
+  H3 --> BITS
+  Q["query grape"] --> G1["h1 = 2: 1"]
+  Q --> G2["h2 = 7: 0"]
+  G2 --> NO["a bit is 0, definitely not present"]
+  G1 --> NO
+```
+
+In practice you do not need k truly independent hash functions. The **double hashing** trick (Kirsch and Mitzenmacher) computes two hashes h1 and h2 once and derives `g_i(x) = h1(x) + i * h2(x) mod m` for i from 0 to k-1, with no measurable loss in accuracy.
+
+### The math
+
+After inserting n items into m bits with k hashes, the probability that a given bit is still 0 is about `e^(-kn/m)`. A false positive needs all k probed bits to be 1:
+
+```text
+False positive rate      p  ≈ (1 - e^(-k*n/m))^k
+
+Optimal number of hashes k  = (m / n) * ln 2          ≈ 0.693 * m / n
+
+Bits needed for target p m  = -n * ln(p) / (ln 2)^2   ≈ 1.44 * n * log2(1/p)
+
+Bits per item            m/n = -ln(p) / (ln 2)^2       ≈ 1.44 * log2(1/p)
+```
+
+At the optimal k, about half the bits are set to 1. Every time you want 10x fewer false positives, you pay about **4.8 more bits per item**.
+
+| Target false positive rate | Bits per item | Optimal k | Memory for 100M items | Memory for 1B items |
+| --- | --- | --- | --- | --- |
+| 10% | 4.8 | 3 | 60 MB | 600 MB |
+| 1% | 9.6 | 7 | 120 MB | 1.2 GB |
+| 0.1% | 14.4 | 10 | 180 MB | 1.8 GB |
+| 0.01% | 19.2 | 13 | 240 MB | 2.4 GB |
+
+Worked example: a service holds 50 million usernames and wants 1% false positives. `m = 50,000,000 * 9.6 ≈ 480 million bits ≈ 60 MB`, with k = 7. Each lookup costs 7 bit probes, usually 7 cache misses, which is still well under a microsecond.
+
+### A minimal implementation
+
+```python
+import math, hashlib
+
+class BloomFilter:
+    def __init__(self, n_items: int, fp_rate: float):
+        self.m = math.ceil(-n_items * math.log(fp_rate) / (math.log(2) ** 2))
+        self.k = max(1, round(self.m / n_items * math.log(2)))
+        self.bits = bytearray((self.m + 7) // 8)
+
+    def _positions(self, item: str):
+        digest = hashlib.sha256(item.encode()).digest()
+        h1 = int.from_bytes(digest[:8], "little")
+        h2 = int.from_bytes(digest[8:16], "little") | 1
+        return ((h1 + i * h2) % self.m for i in range(self.k))   # double hashing
+
+    def add(self, item: str):
+        for p in self._positions(item):
+            self.bits[p // 8] |= 1 << (p % 8)
+
+    def might_contain(self, item: str) -> bool:
+        return all(self.bits[p // 8] & (1 << (p % 8)) for p in self._positions(item))
+
+bf = BloomFilter(n_items=1_000_000, fp_rate=0.01)   # m ≈ 9.6M bits (1.2 MB), k = 7
+bf.add("alice")
+bf.might_contain("alice")   # True
+bf.might_contain("mallory") # False (or True about 1% of the time)
+```
+
+Real systems use fast non-cryptographic hashes such as xxHash or MurmurHash instead of SHA-256.
+
+### Bloom filter in a storage engine read path
+
+LSM-tree databases (RocksDB, Cassandra, HBase, LevelDB, ScyllaDB) keep a Bloom filter per SSTable in memory. A point lookup checks each table's filter and only reads from disk when the filter says "maybe". See [Storage Engines](#/data-storage/storage-engines).
+
+<Walkthrough
+  title="Point lookup in an LSM tree with per-SSTable Bloom filters"
+  height={330}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'GET user:991', x: 10, y: 50, kind: 'client' },
+    { id: 'mem', label: 'Memtable', sub: 'in memory', x: 38, y: 18, kind: 'cache' },
+    { id: 'bf', label: 'Bloom filters', sub: 'one per SSTable', x: 38, y: 82, kind: 'worker' },
+    { id: 'sst1', label: 'SSTable L0', sub: 'newest', x: 78, y: 18, kind: 'db' },
+    { id: 'sst2', label: 'SSTable L1', sub: 'older', x: 78, y: 50, kind: 'db' },
+    { id: 'sst3', label: 'SSTable L2', sub: 'oldest', x: 78, y: 82, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'client', to: 'mem', label: 'lookup user:991', detail: 'Reads check the in-memory memtable first because it holds the newest writes.' },
+    { from: 'mem', to: 'client', label: 'not in memtable', tone: 'warn', detail: 'The key was written long ago, so it has already been flushed to an SSTable on disk.' },
+    { from: 'client', to: 'bf', label: 'probe filter for L0', detail: 'Instead of reading the L0 file, the engine hashes the key k times and checks the bits in the in-memory Bloom filter for that file.' },
+    { from: 'bf', to: 'bf', label: 'L0: a bit is 0, definitely absent', tone: 'ok', detail: 'One zero bit is proof the key was never written to this file. A disk read is skipped entirely.' },
+    { from: 'bf', to: 'bf', label: 'L1: all bits 1, maybe present', tone: 'warn', detail: 'All probed bits are set. This could be a real hit or a 1% false positive, so the engine must check the file.' },
+    { from: 'bf', to: 'sst2', label: 'read index block + data block', detail: 'One disk or page-cache read for the L1 file. It turns out to be a false positive: the key is not there.' },
+    { from: 'bf', to: 'sst3', label: 'L2: maybe present, read block', detail: 'The L2 filter also says maybe. This time the data block really contains user:991.' },
+    { from: 'sst3', to: 'client', label: 'value found', tone: 'ok', detail: 'Two disk reads instead of three. With dozens of SSTables, filters cut point-lookup I/O to roughly one read per query, which is why LSM engines always keep them in memory.' },
+  ]}
+/>
+
+### Bloom filter variants
+
+- **Counting Bloom filter**: replace each bit with a small counter (usually 4 bits). Insert increments, delete decrements. Supports deletes at about **4x the memory**. Counters can overflow, and deleting an item that was never inserted corrupts the filter.
+- **Scalable Bloom filter**: when a filter fills up, add a new, larger filter with a tighter error rate. Queries check all layers. Useful when n is unknown up front. Redis `BF.RESERVE` with expansion works this way.
+- **Partitioned / blocked Bloom filter**: put all k bits for an item inside one CPU cache line (for example 512 bits). One cache miss per lookup instead of k, at a small cost in accuracy. Used in RocksDB and many query engines.
+- **Ribbon, xor and binary fuse filters**: static filters (built once from a known set) that need noticeably less memory than Bloom filters for the same error rate. RocksDB offers a Ribbon filter for this reason.
+
+## Cuckoo filters
+
+A cuckoo filter stores a short **fingerprint** of each item (for example 8 to 16 bits) in a table of buckets, each bucket holding several slots (commonly 4). Each item has exactly two candidate buckets.
+
+- `i1 = hash(x) mod buckets`
+- `i2 = i1 XOR hash(fingerprint(x))`
+
+This **partial-key cuckoo hashing** means you can compute the other bucket from either bucket plus the fingerprint, without the original item. That is what makes relocation, and therefore deletion, possible.
+
+```mermaid
+%% Cuckoo insert: use a free slot, else evict a fingerprint to its alternate bucket
+flowchart TB
+  S["insert x: fingerprint f"] --> C1{"Free slot in bucket i1 or i2?"}
+  C1 -->|yes| P["store f there"]
+  C1 -->|no| E["kick out a random fingerprint g from one bucket"]
+  E --> M["put f in its slot, move g to its alternate bucket"]
+  M --> C2{"Alternate bucket has a free slot?"}
+  C2 -->|yes| P
+  C2 -->|"no, under max kicks"| E
+  C2 -->|"max kicks reached"| F["filter is full: resize or reject"]
+```
+
+- **Lookup**: compute f, i1 and i2, and check whether either bucket holds f. Two memory accesses.
+- **Delete**: remove one copy of f from i1 or i2. Only delete items you actually inserted, or you may remove another item that shares the fingerprint.
+- **False positive rate**: about `2 * b / 2^f` for bucket size b and fingerprint bits f. With b = 4 and f = 12, about 0.2%.
+- **Load**: with 4-slot buckets the table reaches about **95% occupancy** before inserts start failing.
+
+Cuckoo filters beat Bloom filters in space when the target false positive rate is below roughly 3%, support deletes, and have faster lookups. The downside: inserts can fail when the table is nearly full, and inserting the same item many times fills its two buckets.
+
+## HyperLogLog
+
+HyperLogLog (HLL) estimates **cardinality**: the number of distinct elements in a stream.
+
+### The intuition
+
+Hash every item to a uniform random bit string. Among n random hashes, seeing a hash that starts with r leading zeros is roughly a 1 in 2 to the power r event, so the **maximum run of leading zeros observed** tells you about how many distinct values you have seen (about 2 to the power r). Duplicates hash to the same value, so they never change the answer.
+
+One estimator is very noisy. HLL splits the stream into **m buckets (registers)** using the first p bits of the hash (m = 2 to the power p), keeps the maximum leading-zero count per register, and combines registers with a **harmonic mean** plus bias corrections.
+
+```text
+hash(x) = 64-bit value
+register index  = first p bits              (Redis: p = 14, so m = 16384 registers)
+rank            = leading zeros in remaining bits + 1
+register[idx]   = max(register[idx], rank)
+
+estimate ≈ alpha_m * m^2 / sum(2^-register[j])
+standard error ≈ 1.04 / sqrt(m)              (m = 16384  ->  0.81%)
+```
+
+Properties that make HLL so useful:
+
+- **Fixed memory**: 16384 registers of 6 bits is 12 KB, for 10 distinct items or 10 billion.
+- **Mergeable**: the union of two HLLs is the element-wise max of their registers. Count unique users per hour, then merge 24 sketches for the day without rescanning anything.
+- **No intersection** directly. You can estimate it with inclusion-exclusion (`|A| + |B| - |A union B|`), but the error grows badly when the intersection is small.
+
+```bash
+# Redis HyperLogLog: unique visitors per page per day
+PFADD visitors:page42:2026-12-31 user:1 user:2 user:3 user:2
+PFCOUNT visitors:page42:2026-12-31            # 3
+PFMERGE visitors:page42:week visitors:page42:2026-12-25 visitors:page42:2026-12-31
+PFCOUNT visitors:page42:week
+```
+
+HLL++ (Google) improves accuracy for small cardinalities with a sparse representation and empirical bias correction. It is what BigQuery `APPROX_COUNT_DISTINCT` uses.
+
+## Count-Min Sketch
+
+A Count-Min Sketch (CMS) estimates the **frequency** of each item in a stream.
+
+- A 2D array of counters with **d rows** (depth) and **w columns** (width), and one hash function per row.
+- **Update(x, c)**: for each row i, add c to `counter[i][h_i(x)]`.
+- **Query(x)**: return the **minimum** of `counter[i][h_i(x)]` over all rows.
+
+Collisions only ever add to a counter, so every row **overestimates**. The minimum is the row with the fewest collisions, and the estimate is never below the true count.
+
+```text
+Guarantee: estimate(x) <= true(x) + epsilon * N   with probability at least 1 - delta
+           (N = total of all counts)
+
+width  w = ceil(e / epsilon)        e ≈ 2.718
+depth  d = ceil(ln(1 / delta))
+
+Example: epsilon = 0.001, delta = 0.01  ->  w = 2719, d = 5  ->  13,595 counters (about 54 KB with 32-bit counters)
+```
+
+The error is relative to the **total stream size**, so CMS is accurate for heavy hitters and useless for rare items. To track the **top-k**, pair a CMS with a small min-heap of the current top candidates. Variants such as **conservative update** (only raise the counters that equal the current minimum) reduce overestimation further.
+
+Common uses: hot key detection in caches, heavy-hitter IPs for [Rate Limiting](#/traffic-edge/rate-limiting) and DDoS detection, trending hashtags, and frequency-based admission policies such as TinyLFU in the Caffeine cache.
+
+## Choosing a structure
+
+```mermaid
+%% Pick a probabilistic structure by the question you need to answer
+flowchart TB
+  Q{"What do you need to know?"} -->|"Is X in the set?"| D{"Need deletes?"}
+  D -->|no| BF["Bloom filter"]
+  D -->|"yes"| CF["Cuckoo filter or counting Bloom"]
+  Q -->|"How many distinct?"| HLL["HyperLogLog"]
+  Q -->|"How often does X occur?"| CMS["Count-Min Sketch"]
+  Q -->|"What are the top items?"| TOPK["Count-Min Sketch plus heap, or Top-K"]
+  Q -->|"Percentiles of a metric?"| TD["t-digest or DDSketch"]
+```
+
+| Structure | Insert | Query | Delete | Mergeable | Typical memory |
+| --- | --- | --- | --- | --- | --- |
+| Bloom | O(k) | O(k) | No | Yes (bitwise OR, same size and hashes) | 1.44 log2(1/p) bits per item |
+| Counting Bloom | O(k) | O(k) | Yes | Yes (add counters) | About 4x Bloom |
+| Cuckoo | O(1) amortised, can fail | O(1), 2 buckets | Yes | No | (log2(1/p) + 3) / load bits per item |
+| HyperLogLog | O(1) | O(m) or cached | No | Yes (max registers) | 12 KB fixed |
+| Count-Min | O(d) | O(d) | Only with care | Yes (add arrays) | w x d counters |
+
+## Real-world examples
+
+<Callout type="example">
+- **LSM storage engines**: Cassandra, HBase, RocksDB, LevelDB and ScyllaDB keep Bloom filters per SSTable to skip disk reads. Cassandra exposes `bloom_filter_fp_chance` per table to trade memory for fewer reads.
+- **Akamai**: about three quarters of objects requested from its CDN were requested only once. Akamai used a Bloom filter so an object is cached only on its second request, keeping one-hit wonders out of the cache.
+- **Google Chrome Safe Browsing** historically shipped a compact probabilistic set of malicious URL prefixes to the browser, so most URLs were cleared locally without asking the server.
+- **Medium** used Bloom filters to avoid recommending articles a user had already read.
+- **Redis**: HyperLogLog (`PFADD`, `PFCOUNT`) is built in, and Bloom, cuckoo, Count-Min Sketch and Top-K types are available through the probabilistic module, which ships with Redis 8.
+- **Analytics engines**: BigQuery, Presto and Trino, Spark, Druid and ClickHouse offer approximate distinct counts based on HLL, and Apache DataSketches provides mergeable sketches used by many of them.
+- **PostgreSQL** offers a `bloom` index extension for queries that filter on many columns at once.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Tiny, fixed memory regardless of data size or cardinality',
+    'Constant-time inserts and queries, very cache-friendly',
+    'Error rates are tunable and mathematically bounded',
+    'Many sketches are mergeable, ideal for distributed and windowed aggregation',
+    'Cheap way to avoid expensive disk reads, network calls and database queries',
+  ]}
+  cons={[
+    'Answers are approximate: false positives or overestimates are always possible',
+    'Plain Bloom filters cannot delete, and none of them can list their contents',
+    'Must be sized for the expected n up front; overfilling ruins accuracy fast',
+    'Count-Min error is relative to total volume, so rare items are poorly estimated',
+    'Merging requires identical size, hash functions and seeds',
+  ]}
+/>
+
+## When to use and when not to
+
+Use a probabilistic structure when:
+
+- A **false positive is cheap** (you just do the expensive lookup) but a **full lookup is expensive**: disk reads, remote calls, cross-region checks.
+- You need **counts or uniques over huge streams** where approximate is good enough: analytics dashboards, monitoring, trending.
+- Memory is constrained: edge devices, per-key state for millions of keys, browser-side checks.
+
+Do not use one when:
+
+- The answer must be **exact**: billing, inventory, security allow lists, deduplication of payments.
+- A **false positive is harmful**, for example blocking a legitimate user with no fallback check.
+- The dataset is **small** enough for an exact hash set in memory.
+
+## Best practices
+
+- **Size from n and p**: compute m and k from the formulas, plan for growth, and rebuild or use a scalable variant when n exceeds the design.
+- **Always have a fallback**: treat "maybe" as "go check the source of truth".
+- **Use good, fast hashes** (xxHash, MurmurHash3) with double hashing, and fix the seeds so filters can be merged and persisted.
+- **Monitor the fill ratio**: a Bloom filter with more than about half its bits set is past its design point.
+- **Use cache-line blocked filters** in hot paths to reduce cache misses.
+- **Pick the right structure**: cuckoo if you need deletes and low error, HLL for uniques, CMS for frequencies.
+- **Combine with negative caching** to stop cache penetration, as described in [Caching](#/data-storage/caching).
+
+## Common pitfalls
+
+- **Treating "maybe" as "yes"** and skipping the real check.
+- **Deleting from a plain Bloom filter** by clearing bits, which creates false negatives.
+- **Overfilling**: inserting 3x the planned items turns a 1% filter into one with a false positive rate above 50%.
+- **Using CMS for rare items**: the error bound is relative to total traffic, so the estimate for a rare key can be mostly noise.
+- **Intersecting HLLs naively** and trusting the result when the overlap is small.
+- **Different hash seeds across nodes**, which makes sketches impossible to merge.
+
+## What's new
+
+<Callout type="trend">
+- **Redis 8** folded the formerly separate Redis Stack modules into the core distribution, so Bloom, cuckoo, Count-Min Sketch, Top-K and t-digest types are available out of the box alongside the built-in HyperLogLog.
+- **Smaller static filters**: xor filters, binary fuse filters and Ribbon filters reach the same false positive rate as Bloom filters with less memory when the set is known at build time. RocksDB supports Ribbon filters for SSTables.
+- **Sketches in data platforms**: Apache DataSketches (HLL, Theta, KLL quantiles) is widely used in Druid, Spark and other engines, and Theta sketches support set intersection with better accuracy than HLL.
+- **Learned indexes and learned Bloom filters** are an active research area that use a model to predict membership and a small backup filter to keep the no-false-negatives guarantee.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Bloom filter', tagline: 'Membership, smallest and simplest', points: ['False positives only', 'No deletes', 'About 9.6 bits per item at 1%', 'Mergeable with bitwise OR'] },
+  { title: 'Cuckoo filter', tagline: 'Membership with deletes', points: ['False positives only', 'Supports deletes of inserted items', 'Less space than Bloom below about 3% error', 'Inserts can fail near capacity'] },
+  { title: 'HyperLogLog', tagline: 'Count distinct', points: ['Relative error about 1.04 / sqrt(m)', '12 KB fixed in Redis', 'Mergeable by max of registers', 'No membership or intersection'] },
+  { title: 'Count-Min Sketch', tagline: 'Frequency estimates', points: ['Never underestimates', 'Error is epsilon times total count', 'Good for heavy hitters and top-k', 'Mergeable by adding counters'] },
+]} />
+
+Related: [Storage Engines](#/data-storage/storage-engines), [Caching](#/data-storage/caching), [Hotspot Keys](#/data-storage/hotspot-keys), [Rate Limiting](#/traffic-edge/rate-limiting), [Database Indexing](#/data-storage/db-indexing).
+
+## Analogy
+
+<Callout type="analogy">
+A Bloom filter is a **nightclub bouncer with a checklist of tick marks** rather than names. When someone arrives, the bouncer checks a few boxes derived from their name. If any box is unticked, that person was definitely never on the list. If all are ticked, they are probably on it, so the bouncer calls the manager (the real database) to confirm. The bouncer never forgets a real guest, and only occasionally sends a stranger to the manager by mistake.
+</Callout>
+
+## Interview questions
+
+<QA q="How does a Bloom filter work, and why can it not have false negatives?">
+A Bloom filter is an array of m bits and k hash functions. Inserting an item sets the k bits its hashes point to. Querying checks those k bits: if any is 0, the item is definitely absent; if all are 1, it is probably present.
+
+There are no false negatives because bits only ever go from 0 to 1. Once an item is inserted, its k bits stay set forever, so a query for it always finds them set. False positives happen because other items may have set all k bits of an item that was never inserted.
+</QA>
+
+<QA q="How do you size a Bloom filter for 100 million items at 1% false positives?">
+Use `m = -n ln(p) / (ln 2)^2` and `k = (m/n) ln 2`.
+
+- Bits per item: `-ln(0.01) / 0.48 ≈ 4.6 / 0.48 ≈ 9.6`.
+- Total: `100,000,000 * 9.6 ≈ 960 million bits ≈ 120 MB`.
+- Hashes: `9.6 * 0.693 ≈ 6.6`, so k = 7.
+
+Rule of thumb: about 1.44 times log2(1/p) bits per item, and each 10x improvement in error costs about 4.8 more bits per item. Add headroom for growth, because exceeding n raises the error quickly.
+</QA>
+
+<QA q="How would you support deletion in a membership filter?">
+- **Counting Bloom filter**: each bit becomes a small counter; insert increments and delete decrements. About 4x the memory and only safe if you delete items that were really inserted.
+- **Cuckoo filter**: stores fingerprints in buckets; delete removes one copy of the fingerprint from one of the two candidate buckets. Smaller than a counting Bloom filter and faster to query.
+- **Rebuild periodically**: keep the exact set elsewhere and rebuild a plain Bloom filter from it on a schedule, which is what LSM engines effectively do during compaction.
+</QA>
+
+<QA q="Explain HyperLogLog in simple terms.">
+Hash each item into random bits. Seeing a hash that starts with many zeros is rare: a run of r leading zeros happens about once in 2 to the power r distinct items. So the longest run seen hints at how many distinct items there were. Duplicates produce the same hash, so they do not change anything.
+
+To reduce noise, HLL splits items into m registers using the first bits of the hash, tracks the longest run per register, and combines them with a harmonic mean and corrections. Standard error is about 1.04 divided by sqrt(m). Redis uses 16384 registers in 12 KB for 0.81% error. Sketches merge by taking the max of each register, so you can combine hourly counts into daily counts.
+</QA>
+
+<QA q="What is a Count-Min Sketch and what are its error guarantees?">
+It is a d by w grid of counters with one hash function per row. An update adds to one counter per row; a query takes the minimum across rows.
+
+Because collisions only add, every estimate is greater than or equal to the true count. With `w = ceil(e/epsilon)` and `d = ceil(ln(1/delta))`, the estimate exceeds the true count by at most epsilon times the total stream count with probability at least 1 minus delta. It is accurate for frequent items and poor for rare ones. Pair it with a heap to track top-k items.
+</QA>
+
+<QA q="How do LSM-tree databases use Bloom filters?">
+An LSM tree has many immutable SSTable files. A point lookup might otherwise have to check every file from newest to oldest, each costing a disk read. Each SSTable has an in-memory Bloom filter of its keys. The engine probes the filter first and reads the file only when the filter says "maybe".
+
+With a 1% filter, almost all files that do not contain the key are skipped, so a lookup usually costs about one disk read. Filters are built when the SSTable is written (flush or compaction), so the no-delete limitation does not matter: files are immutable and filters are rebuilt with them. Filters do not help range scans, which is why some engines also offer prefix Bloom filters.
+</QA>
+
+<QA q="How would you prevent cache penetration from requests for non-existent ids?">
+Keep a Bloom filter of all valid ids in front of the cache and database. If the filter says the id is definitely absent, return 404 immediately without touching the cache or database. If it says maybe, follow the normal cache-aside path.
+
+Update the filter on every insert. Because plain Bloom filters cannot delete, deleted ids stay "maybe" until the filter is rebuilt, which only costs an extra lookup. Combine with short-TTL negative caching for the remaining false positives. A cuckoo filter works too if you need deletes.
+</QA>
+
+<QA q="You need unique visitor counts per page for 10 million pages, per day, and the ability to roll up to weeks. How?">
+Exact sets would need storage proportional to visitors per page. Instead keep one HyperLogLog per page per day: 10 million pages times 12 KB is about 120 GB per day at the full dense size, and far less in practice because Redis uses a sparse encoding for small counts.
+
+For a weekly figure, merge the seven daily sketches (`PFMERGE`), which is exact with respect to the union and adds no extra error beyond the HLL error. In a warehouse, store the HLL sketch column per page per day and merge with the engine's HLL functions. Accept about 1% error, which is fine for analytics but not for billing.
+</QA>
+
+<QA q="Bloom filter or cuckoo filter: how do you choose?">
+- Choose a **Bloom filter** when you never delete, want the simplest structure, need to merge filters with bitwise OR, or target a relatively high error rate (above about 3%).
+- Choose a **cuckoo filter** when you need deletes, want lower memory at low error rates, and want fast lookups (two bucket reads).
+- Watch for cuckoo insert failures near full capacity and repeated inserts of the same key. For static sets built once, consider xor or Ribbon filters, which are smaller still.
+</QA>
+
+<Callout type="key">
+Probabilistic structures trade a **small, bounded error** for **tiny, fixed memory**. Know the four workhorses: Bloom (membership, no false negatives, about 10 bits per item at 1%), cuckoo (membership with deletes), HyperLogLog (distinct counts in 12 KB, mergeable) and Count-Min Sketch (frequencies, never underestimates). In interviews, give the sizing formula and always say what happens on a false positive.
+</Callout>

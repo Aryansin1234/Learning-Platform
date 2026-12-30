@@ -1,0 +1,526 @@
+export const meta = {
+  title: 'Scaling Agent Infrastructure',
+  summary: 'Capacity planning for agents in tokens per minute and concurrent runs, provider RPM and TPM limits, spreading load across deployments and regions, admission control and backpressure, priority classes, tenant fairness, batch APIs, autoscaling on queue depth, sandbox and state capacity, retry budgets, load testing and cost guardrails, with a full worked example.',
+  level: 'Advanced',
+  tags: ['capacity planning', 'tokens per minute', 'rate limits', 'admission control', 'backpressure', 'fair queuing', 'priority classes', 'autoscaling', 'KEDA', 'batch API', 'retry budgets', 'load testing', 'sandboxes', 'cost guardrails'],
+  order: 21,
+};
+
+<Callout type="tldr">
+Agent systems rarely run out of CPU. They run out of **tokens per minute at the model provider**, **sandbox slots**, **downstream tool capacity** and **money**. Plan capacity in **concurrent runs** (Little's law: arrival rate times run duration) and **tokens per minute** (which grow roughly with the square of step count, because every step resends the context). Spread load over **many deployments, regions and providers** using live headroom, put a **queue with token-aware admission control** in front of them, split traffic into **priority classes** with **fair sharing between tenants**, send offline work to **batch APIs**, autoscale workers on **queue depth capped by token capacity**, make retries **budgeted at one layer**, load test with a **simulated model**, and enforce **cost guardrails** that can stop a runaway loop in minutes, not at the end of the month.
+</Callout>
+
+## Definition
+
+- **Agent run**: one task executed by an agent loop, made of many **steps** (model call, then zero or more tool calls). A run holds context that grows step by step.
+- **RPM / TPM**: requests per minute and tokens per minute, the two limits providers enforce, usually per model, per deployment or project, and per region. Some providers split TPM into input and output limits.
+- **Deployment**: one quota-bearing endpoint for a model: an account or project, a region, a provisioned-throughput reservation, or a self-hosted replica set.
+- **Admission control**: deciding at the door whether a new run or step may start now, wait in a queue, or be rejected, based on available capacity.
+- **Backpressure**: propagating "slow down" from the saturated resource (the provider) back to producers, so queues stay bounded instead of growing until something falls over. See [Backpressure](#/communication/backpressure).
+- **Priority class**: a label such as interactive, standard or batch that decides who gets capacity first when it is scarce.
+- **Retry budget**: a cap on retries as a fraction of normal traffic, so failures do not multiply load.
+
+This page is about the fleet. The per-request mechanics of quotas, failover and caching live in [LLM Gateway](#/agentic-ai/llm-gateway); checkpointing and leases live in [Durable Agents](#/agentic-ai/durable-agents); cost techniques live in [LLM Cost and Latency](#/ai-llm/llm-cost-latency).
+
+## Why it matters
+
+- **The bottleneck is external and shared.** Your whole company may share a few TPM pools. One team's eval sweep can starve every customer-facing agent.
+- **Load is bursty and amplified.** One user click can become 30 model calls and 50 tool calls. A marketing email can triple run starts within minutes.
+- **Failure is contagious.** A provider slowdown makes runs last longer, which raises concurrency (Little's law), which raises token demand, which triggers 429s, which trigger retries. Without admission control this spiral takes the platform down.
+- **Spend is unbounded by default.** A looping agent costs real money every second. Cost is a capacity dimension, not a monthly report.
+- **Interviewers push here.** "Design an agent platform" quickly becomes "what happens at 10x traffic when the provider gives you 429s?". The strong answer is numbers plus control loops.
+
+## How it works
+
+### Capacity in two units: concurrency and tokens
+
+**Little's law** gives concurrency: `L = lambda x W`. If 5 runs start per second and each takes 40 seconds, about 200 runs are in flight. Concurrency sizes workers, memory, open streams, sandboxes and checkpoint write rates.
+
+**Tokens per minute** size the model layer, and agents have a quirk: each step resends the whole context. If the fixed prefix (system prompt, tool schemas) is `P` tokens and each step adds `d` tokens (model output plus tool results), then step `k` sends about `P + k x d` input tokens. Over `n` steps:
+
+```text
+input_tokens(run) = n x P + d x (0 + 1 + ... + (n - 1))
+                  = n x P + d x n x (n - 1) / 2
+```
+
+So input tokens grow **quadratically** with step count. With `P = 5,000`, `d = 1,200`:
+
+| Steps per run | Fixed part | Growing part | Total input tokens |
+| --- | --- | --- | --- |
+| 5 | 25,000 | 12,000 | 37,000 |
+| 10 | 50,000 | 54,000 | 104,000 |
+| 20 | 100,000 | 228,000 | 328,000 |
+| 40 | 200,000 | 936,000 | 1,136,000 |
+
+Doubling steps from 10 to 20 roughly triples token demand. This is why step limits, context compaction and tool-result trimming (see [Agent Memory](#/agentic-ai/agent-memory)) are capacity levers, not just cost levers. Prompt caching cuts the price and latency of the repeated prefix; whether cached tokens count against your TPM limit **depends on the provider**, so measure it before relying on it in a capacity plan.
+
+<KeyNumbers items={[
+  { value: 'L = lambda x W', label: 'Little law: in-flight runs equal start rate times run duration' },
+  { value: 'about n squared', label: 'how agent input tokens grow with step count when context is resent each step' },
+  { value: 'TPM, not RPM', label: 'the limit agents usually hit first, because each request is large' },
+  { value: '60 to 80%', label: 'typical planning target for sustained use of a quota, leaving headroom for bursts and retries' },
+  { value: '10% retry budget', label: 'a common cap on retries as a share of normal traffic' },
+  { value: 'minutes', label: 'how fast a cost guardrail should detect and stop a runaway loop' },
+]} />
+
+### Provider limits and spreading load
+
+Limits are scoped in ways that matter for design:
+
+- **Per model and per deployment**: a quota on one model in one region of one account. Large models usually have the tightest quota.
+- **Per minute, enforced over shorter windows**: providers often smooth enforcement, so a burst in the first seconds of a minute can be rejected even when the minute total is under the limit. Pace traffic rather than spending the whole minute's budget at once.
+- **Input and output may be separate**, and `max_tokens` may be counted at request time. A huge `max_tokens` value can consume quota you never use.
+- **Provisioned throughput** (reserved capacity units sold by major clouds) gives a guaranteed rate at a fixed price, good for the steady base. Pay-as-you-go quota absorbs the peaks.
+- **Remaining-quota headers**: providers commonly return remaining requests and tokens and a reset time on each response. These are the best live signal for a scheduler.
+
+To get more capacity than one deployment offers, pool many:
+
+```mermaid
+flowchart LR
+  subgraph Sched["Token scheduler"]
+    HR["Headroom table per deployment"]
+    PICK["Pick: residency, model, cache affinity, headroom"]
+  end
+  subgraph Pool["Deployments for logical model large"]
+    D1["Provisioned, region A"]
+    D2["Pay as you go, region A"]
+    D3["Pay as you go, region B"]
+    D4["Second provider, same model family"]
+    D5["Self-hosted replicas"]
+  end
+  REQ["Step ready to call model"] --> PICK
+  HR --> PICK
+  PICK -->|"base load"| D1
+  PICK -->|"overflow"| D2
+  PICK -->|"overflow"| D3
+  PICK -.->|"failover"| D4
+  PICK -->|"small model steps"| D5
+  D1 -->|"remaining tokens headers"| HR
+  D2 --> HR
+  D3 --> HR
+```
+
+Rules that work well:
+
+- **Fill provisioned capacity first** (you pay for it anyway), then overflow to pay-as-you-go, then to other regions, then to a second provider.
+- **Weight by live headroom**, not static weights. A deployment that just returned 429 gets near-zero weight for its reset window.
+- **Keep cache affinity**: steps of the same run should prefer the same deployment so the provider prompt cache stays warm. Break affinity only when headroom forces it.
+- **Respect residency**: an EU tenant's pool contains only EU deployments, which means EU capacity must be planned on its own.
+- **Validate equivalence**: a "same model" on another provider can differ in tool-calling format, context limit and quality. Treat it as a separate route that passed evals.
+
+### Admission control and backpressure
+
+Without admission control, every run starts immediately and fights for tokens. With it, the platform decides **how many runs may be active** and queues the rest.
+
+Two levels of gate:
+
+1. **Run admission**: a run starts only if its class and tenant are under their concurrency limit and estimated token demand fits. Otherwise it waits in a queue, and the API returns `202` with a position or `429` with `retry-after` if the queue itself is full.
+2. **Step admission**: before each model call, the worker reserves tokens from the shared bucket for that deployment pool. If none are available, the step waits (the run is paused, not failed).
+
+Adapt the limit to what the provider actually delivers, like TCP congestion control (**AIMD**: additive increase, multiplicative decrease):
+
+```python
+class AdaptiveLimit:
+    """Concurrency limit for one deployment pool, adjusted from live signals."""
+
+    def __init__(self, start=200, floor=20, ceiling=2000):
+        self.limit, self.floor, self.ceiling = start, floor, ceiling
+
+    def on_success(self, latency_s: float, target_s: float):
+        if latency_s <= target_s:
+            self.limit = min(self.ceiling, self.limit + 1)        # additive increase
+
+    def on_throttle(self):                                         # 429 or overload error
+        self.limit = max(self.floor, int(self.limit * 0.7))        # multiplicative decrease
+
+    def on_latency_spike(self, p95_s: float, target_s: float):
+        if p95_s > 2 * target_s:                                    # provider slowing down
+            self.limit = max(self.floor, int(self.limit * 0.85))
+```
+
+Shed in a defined order when the queue grows: pause batch, then slow standard, then reject new low-priority runs, and protect interactive. Bound every queue by **age** as well as length: an interactive run that waited 60 seconds has already failed its user, so reject it early with a clear message instead of starting it late.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Queued: submitted
+  Queued --> Rejected: queue full or too old
+  Queued --> Admitted: class and tenant under limit
+  Admitted --> Running: worker leases run
+  Running --> WaitingTokens: step reservation fails
+  WaitingTokens --> Running: tokens available
+  Running --> Preempted: higher class needs capacity
+  Preempted --> Queued: checkpoint saved
+  Running --> Completed
+  Running --> Failed: budget or error
+  Rejected --> [*]
+  Completed --> [*]
+  Failed --> [*]
+```
+
+**Preemption at step boundaries** is a capability agents have that request-response services lack: because runs are checkpointed (see [Durable Agents](#/agentic-ai/durable-agents)), a batch run can be parked between steps and resumed later without losing work.
+
+### Priority classes and multi-tenant fairness
+
+| Class | Examples | Latency target | Capacity policy | When short of capacity |
+| --- | --- | --- | --- | --- |
+| Interactive | Chat agent, copilot in an IDE | First token in seconds | Reserved share, can borrow | Protected, last to shed |
+| Standard | Async tasks a user is waiting on, webhooks | Minutes | Guaranteed share, can borrow | Queue, slow down |
+| Batch | Backfills, evals, nightly reports | Hours | Only idle capacity, or batch API | Paused or preempted first |
+| Internal | Experiments, load tests | Best effort | Hard cap | Rejected |
+
+Inside a class, tenants share capacity fairly. **Weighted fair queuing** or its simple cousin **deficit round robin** works well with token costs: each tenant gets a token quantum per round proportional to its weight, and a step is dispatched only if the tenant's deficit covers its estimated tokens.
+
+```python
+from collections import deque
+
+class TokenDRR:
+    """Deficit round robin across tenants, where cost is estimated tokens."""
+
+    def __init__(self, weights: dict[str, int], quantum: int = 50_000):
+        self.weights, self.quantum = weights, quantum
+        self.queues = {t: deque() for t in weights}
+        self.deficit = {t: 0 for t in weights}
+        self.active = deque(weights)
+
+    def enqueue(self, tenant: str, step):
+        self.queues[tenant].append(step)
+
+    def next_batch(self, capacity_tokens: int):
+        dispatched = []
+        for _ in range(len(self.active)):
+            t = self.active[0]
+            self.active.rotate(-1)
+            q = self.queues[t]
+            if not q:
+                self.deficit[t] = 0            # idle tenants do not bank credit
+                continue
+            self.deficit[t] += self.quantum * self.weights[t]
+            while q and q[0].est_tokens <= self.deficit[t] and q[0].est_tokens <= capacity_tokens:
+                step = q.popleft()
+                self.deficit[t] -= step.est_tokens
+                capacity_tokens -= step.est_tokens
+                dispatched.append(step)
+        return dispatched
+```
+
+Further fairness controls:
+
+- **Per-tenant concurrency caps** so a tenant that submits 50,000 runs gets a steady share, not the whole fleet.
+- **Hierarchical shares**: organisation, then team, then agent, so borrowing happens inside a team before across teams.
+- **Shuffle sharding** of tenants over worker pools and deployments, so one abusive tenant can only degrade a few shards.
+- **Dedicated capacity** for top-tier customers, sold as provisioned throughput passed through.
+
+### Batch APIs for offline work
+
+Provider batch APIs take a file of requests and return results within a completion window (commonly up to a day) at a large discount, and they usually draw from a **separate quota** so they do not compete with online traffic. The catch for agents: a batch request is **one model call**, and an agent run is a chain of dependent calls.
+
+- **Good fits**: single-step fan-out (classify 2M tickets, extract fields from documents), offline evals that score many transcripts, embedding backfills, generating synthetic test data.
+- **Step-synchronous batch agents**: advance thousands of offline runs one step per batch round. Each run takes hours, but total cost drops. Works for nightly research or enrichment agents with no user waiting.
+- **Poor fits**: anything with a human waiting, or runs with many steps where each round trip can take hours.
+- **Self-hosted equivalent**: run batch on your own GPUs in off-peak hours at high batch sizes, where throughput per GPU is much higher than at interactive latency targets (see [LLM Inference Serving](#/ai-llm/llm-inference-serving)).
+
+### Worker pools and autoscaling
+
+Agent workers are **I/O bound**: they wait seconds on models and tools. An async worker can drive many runs at once; the limits are memory (each run holds its context and tool outputs), event-loop CPU for JSON and tokenizing, and open connections.
+
+The right scaling signal is **demand that can actually be served**:
+
+```text
+desired_workers = ceil( min(runnable_runs, runs_supported_by_token_capacity) / runs_per_worker )
+```
+
+Scaling on queue depth alone is a trap: if the queue is long **because** the provider is throttling, more workers only produce more 429s. Feed the autoscaler a metric that excludes runs waiting on tokens.
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: agent-workers-standard
+spec:
+  scaleTargetRef:
+    name: agent-worker-standard
+  minReplicaCount: 4
+  maxReplicaCount: 120
+  cooldownPeriod: 300
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: |
+          min(
+            sum(agent_runnable_runs{class="standard"}),
+            sum(agent_token_capacity_runs{class="standard"})
+          )
+        threshold: "40"          # runs per worker replica
+```
+
+Other worker practices: separate pools per priority class so a batch surge cannot evict interactive workers; scale up fast and down slowly; drain gracefully on scale-in by checkpointing and releasing leases (see [Graceful Shutdown](#/delivery/graceful-shutdown)); keep a warm minimum for interactive pools because node and image start-up take tens of seconds.
+
+### Sandbox and tool capacity
+
+Tools are the second bottleneck, and often the one nobody planned for.
+
+- **Code sandboxes** (microVMs such as Firecracker, or gVisor containers) take time and memory to start. Keep a **warm pool** sized by Little's law: `executions per second x average duration`, plus burst headroom, and replenish asynchronously. Snapshot-restore of a prepared VM is a common way to cut cold starts.
+- **Session-scoped sandboxes** (a coding agent's workspace) live for the whole run, so their concurrency equals the number of active runs using them, which can be far larger than per-call sandboxes. Idle-timeout and hibernate them.
+- **Headless browsers** are memory heavy; give them their own pool and strict per-tenant caps.
+- **Internal APIs and MCP servers** were sized for human traffic. An agent fleet can hit them at machine speed. Put **bulkheads** (per-tool concurrency limits), per-tool rate limits and circuit breakers in the tool layer, and tell owners your expected peak. See [Resilience Patterns](#/architecture-ops/resilience-patterns) and [Tool Calling and MCP](#/agentic-ai/tool-calling-mcp).
+
+### State store sizing
+
+Each step writes a checkpoint or event. Size the store from steps, not runs:
+
+- **Write rate** = run starts per second x steps per run (plus status updates). 100 run starts per second at 10 steps each is about 1,000 step writes per second: fine for one well-tuned Postgres primary with small rows, but plan sharding by `run_id` well before it reaches several thousand.
+- **Size**: store **deltas** (new messages, tool results) rather than the full context each step, and put large tool outputs in object storage with a reference. Full-context checkpoints multiply storage by the step count.
+- **Retention**: hot for active runs and a few days for debugging, then compact to a final transcript in cheaper storage for evals and audit.
+- **Hot keys**: a run is written by one worker at a time, so per-row contention is low; the hot spot is usually the queue table or a global counter, so avoid both. See [Database Sharding](#/data-storage/database-sharding).
+
+### Retries without retry storms
+
+Retry amplification is multiplicative. If the SDK, the worker and the orchestrator each retry 3 times, one failing call can become `4 x 4 x 4 = 64` attempts. During a provider incident that turns a 30% error rate into a self-inflicted outage.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as Agent worker
+  participant S as Token scheduler
+  participant G as Gateway
+  participant P as Provider deployment
+  W->>S: reserve 9k tokens for step 6
+  S-->>W: granted on deployment A
+  W->>G: model call, retries owned by gateway
+  G->>P: request
+  P-->>G: 429 retry after 4 s
+  G->>S: report throttle on A
+  S->>S: limit for A times 0.7, weight near zero
+  G->>G: retry budget has room, try deployment B
+  G->>P: request on B
+  P-->>G: 200 with usage
+  G-->>W: result
+  W->>S: reconcile actual tokens
+```
+
+Rules:
+
+- **One retrying layer per call**, usually the gateway. Set SDK retries to zero.
+- **Retry budget**: retries allowed only while they are under about 10% of successful calls in the window; beyond that, fail fast and let the run pause.
+- **Full jitter** on backoff and honour `retry-after`.
+- **Retry the step, never the run**. Durable runs resume from the checkpoint; restarting a 20-step run because step 19 failed multiplies cost by up to 20.
+- **Circuit breakers per deployment** turn sustained failures into fast rerouting instead of slow timeouts.
+- **Pause, do not fail**: when all deployments are throttled, park runs in `WaitingTokens` and resume them as capacity returns.
+
+### Load testing agents
+
+You cannot load test an agent fleet against real models at full scale without paying for it and without hitting your real quota. Use layers:
+
+1. **Simulated model**: an OpenAI-compatible mock server that returns responses with realistic latency distributions, token counts, streaming pace and injected 429s and 5xx, replayed from production traces. This tests workers, queues, schedulers and state stores at 10x load for little money.
+2. **Recorded tool stubs** with realistic latency, plus a few real sandbox and tool calls to find their limits.
+3. **Small real-model test** at, say, 5% of target, to validate that the provider headers, limits and latencies match the simulation.
+4. **Chaos drills**: throttle a deployment, kill a region, slow the provider by 3x, and check that admission control sheds batch first and interactive stays within its SLO.
+
+Measure what users feel and what the system pays: queue wait by class, time to first token, run completion time, steps per run, tokens per run, 429 rate, retry rate, cost per run, and **goodput** (successful runs per minute, not attempts).
+
+### Cost guardrails
+
+Cost is enforced in layers that catch different failure shapes:
+
+| Guardrail | Scope | Catches | Action |
+| --- | --- | --- | --- |
+| Step, token and wall-clock limits | Per run | Loops, runaway context | Stop run, mark failed, alert owner |
+| Per-run money budget | Per run | Expensive model chosen for long task | Downgrade model or stop |
+| Tenant daily and monthly budget | Per tenant | Abuse, unexpected usage | Warn, degrade, block per plan |
+| Spend-rate anomaly | Per agent version | Bad release that doubles steps | Page on-call, auto-rollback |
+| Global spend circuit breaker | Platform | Incident, bug in a shared prompt | Pause batch and internal classes |
+
+The spend-rate check is the one most teams lack: compare cost per minute per agent version against its baseline and alert within minutes. A new version that averages 30 steps instead of 10 shows up there long before the invoice. Tie it to the release pipeline so the canary is rolled back automatically (see [Progressive Delivery](#/delivery/progressive-delivery) and [FinOps and Cost](#/architecture-ops/finops-cost)).
+
+## Capacity worked example
+
+A company runs two agent workloads on one large model, with a small model for simple steps.
+
+**Interactive support agent**: peak 6 run starts per second, 8 steps per run, 4 seconds per step (3 s model, 1 s tools), prefix 5,000 tokens, 1,200 tokens added per step, 350 output tokens per step. **Nightly research agent**: 120,000 runs per night, 25 steps each, same token shape.
+
+```python
+lam, steps, step_s = 6, 8, 4.0
+P, d, out = 5_000, 1_200, 350
+
+duration_s   = steps * step_s                                   # 32 s per run
+in_flight    = lam * duration_s                                 # 192 concurrent runs (Little)
+in_per_run   = steps * P + d * steps * (steps - 1) / 2          # 40,000 + 33,600 = 73,600
+out_per_run  = steps * out                                      # 2,800
+runs_per_min = lam * 60                                         # 360
+tpm_peak     = runs_per_min * (in_per_run + out_per_run)        # about 27.5M tokens per minute
+rpm_peak     = runs_per_min * steps                             # 2,880 requests per minute
+
+deployment_tpm = 2_000_000          # illustrative quota per deployment
+target_util    = 0.7                # headroom for bursts and retries
+deployments    = tpm_peak / (deployment_tpm * target_util)      # about 19.6, so 20
+
+# 40 percent of steps routed to a small self-hosted model
+tpm_large      = tpm_peak * 0.6                                 # about 16.5M
+deployments_large = tpm_large / (deployment_tpm * target_util)  # about 11.8, so 12
+```
+
+What the numbers say:
+
+- **RPM is irrelevant** at 2,880 per minute; **TPM binds** at 27.5M per minute. Agents hit token limits long before request limits.
+- **Routing simple steps to a small model** cuts large-model deployments from 20 to 12. Trimming tool results so `d` falls from 1,200 to 600 cuts input per run from 73,600 to 56,800, another 23%.
+- **Workers are trivial**: 192 runs in flight at 50 runs per async worker is 4 workers; run 8 across zones for redundancy.
+- **Sandboxes**: if 30% of the 48 steps per second (6 starts x 8 steps) run code for 1.5 s, that is `14.4 x 1.5`, about 22 concurrent sandboxes. Keep a warm pool of about 50 for bursts.
+- **Checkpoints**: 48 step writes per second at peak, small deltas of about 8 KB, about 0.4 MB per second. One database handles it; plan retention, not throughput.
+- **Research agent**: 25 steps gives `25 x 5,000 + 1,200 x 25 x 24 / 2 = 485,000` input tokens per run, about 6.6 times a support run. 120,000 runs is about 58 billion input tokens per night. Online, over 8 hours, that needs about 121M TPM, far more than the 20 deployments. Options: step-synchronous batch API (separate quota, large discount), self-hosted GPUs overnight, or compaction to cut context growth. This is the decision the numbers force.
+
+<Walkthrough
+  title="A batch surge meets a provider slowdown"
+  height={400}
+  nodes={[
+    { id: 'api', label: 'Runs API', sub: 'admission control', x: 8, y: 50, kind: 'service' },
+    { id: 'qi', label: 'Interactive queue', sub: 'reserved share', x: 30, y: 18, kind: 'queue' },
+    { id: 'qb', label: 'Batch queue', sub: 'idle capacity only', x: 30, y: 82, kind: 'queue' },
+    { id: 'sched', label: 'Token scheduler', sub: 'DRR per tenant', x: 54, y: 50, kind: 'service' },
+    { id: 'wk', label: 'Worker pools', sub: 'KEDA scaled', x: 54, y: 12, kind: 'worker' },
+    { id: 'da', label: 'Deployment A', sub: 'provisioned', x: 86, y: 25, kind: 'external' },
+    { id: 'db', label: 'Deployment B', sub: 'other region', x: 86, y: 75, kind: 'external' },
+    { id: 'cost', label: 'Spend monitor', sub: 'per version rate', x: 54, y: 90, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'api', to: 'qb', label: '50k eval runs submitted', tone: 'warn', detail: 'An internal team submits a large eval sweep at 10:00. Admission control places all of it in the batch class, which only uses capacity the other classes leave idle.' },
+    { from: 'api', to: 'qi', label: 'interactive peak, 6 starts per s', detail: 'Customer traffic rises at the same time. Interactive runs keep their reserved share of the token pool and start within a second.' },
+    { from: 'sched', to: 'da', label: 'fill provisioned first', tone: 'ok', detail: 'The scheduler dispatches steps to the provisioned deployment until its headroom is used, keeping each run on the same deployment for prompt cache affinity.' },
+    { from: 'da', to: 'sched', label: '429 and p95 latency 2x', tone: 'bad', detail: 'The provider slows down. Remaining-token headers fall and some calls are throttled. AIMD cuts the concurrency limit for A by 30 percent.' },
+    { from: 'sched', to: 'db', label: 'overflow to region B', tone: 'warn', detail: 'Headroom-weighted routing moves new steps to deployment B. Runs pinned to A for cache affinity are moved only when they would otherwise wait.' },
+    { from: 'sched', to: 'qb', label: 'preempt batch at step boundary', tone: 'warn', detail: 'Capacity is still short, so batch runs are parked after their current step with checkpoints saved. Nothing is lost, they resume when capacity returns.' },
+    { from: 'wk', to: 'wk', label: 'no scale-up on throttled backlog', tone: 'ok', detail: 'Queue depth is high, but the autoscaler metric is capped by token capacity, so it does not add workers that would only produce more 429s.' },
+    { from: 'cost', to: 'api', label: 'spend rate normal, no action', tone: 'ok', detail: 'Cost per minute per agent version is within baseline. Interactive p95 stayed within SLO, and the eval sweep finishes later in the afternoon.' },
+  ]}
+/>
+
+## Variants and choices
+
+- **Central token scheduler versus per-worker limits**: a central scheduler (often inside the gateway) sees global headroom and enforces fairness exactly; per-worker local limits avoid a hop but drift. A hybrid is common: the scheduler leases token slices to workers every second.
+- **Push versus pull dispatch**: workers pulling from queues is simpler and self-balancing; a scheduler pushing steps allows finer fairness and preemption.
+- **Provisioned versus pay-as-you-go**: reserve for the steady base, burst on demand. Reserving for peak wastes money off-peak.
+- **Hosted versus self-hosted capacity**: self-hosting gives control over limits and batch scheduling but turns token capacity into GPU capacity planning, with its own utilisation problem.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Predictable latency for interactive users even during batch surges and provider slowdowns',
+    'Fair sharing so one tenant or team cannot starve others',
+    'Higher effective capacity by pooling deployments, regions and providers',
+    'Lower cost through batch APIs, provisioned base load and small-model routing',
+    'Retry storms and runaway loops contained by budgets and guardrails',
+  ]}
+  cons={[
+    'More moving parts: scheduler, headroom tracking, classes and control loops to tune',
+    'Queueing adds latency for lower classes, and tuning shares is political as well as technical',
+    'Cache affinity and headroom-based spreading pull in opposite directions',
+    'Multi-provider pools need separate evals and prompt variants per route',
+    'Load testing realism depends on simulated models that can drift from reality',
+  ]}
+/>
+
+## When to use and when not
+
+- **Use** the full set once several teams or tenants share model quota, or once 429s show up in production.
+- **Use** priority classes as soon as batch and interactive work share a pool. This is the cheapest big win.
+- **Start smaller** for one product with modest traffic: a gateway with per-tenant limits, step budgets and one retry layer covers most needs.
+- **Do not** build a custom token scheduler before you have measured that per-deployment limits and simple queues are not enough.
+
+## Best practices
+
+- **Plan in tokens per minute and concurrent runs**, and recompute when steps per run change.
+- **Treat step count as a capacity parameter**: compaction and trimming buy capacity.
+- **Fill provisioned capacity first**, overflow by live headroom, keep cache affinity when possible.
+- **Gate admission per class and tenant**, bound queues by age, shed batch before interactive.
+- **Scale workers on servable demand**, never on a backlog caused by throttling.
+- **Size sandbox warm pools and tool bulkheads** with Little's law, and warn tool owners of agent peaks.
+- **Own retries in one layer with a budget**, retry steps not runs, pause rather than fail.
+- **Load test with a simulated model** replaying production traces, then validate with a small real-model test.
+- **Watch spend rate per agent version** and wire it to automatic rollback.
+
+## Common pitfalls
+
+- **Planning in requests per second** and discovering TPM is the real limit.
+- **Ignoring quadratic context growth**, so a prompt change that adds steps triples demand.
+- **Autoscaling on raw queue depth**, adding workers that only produce more 429s.
+- **One shared queue** where a backfill blocks customers.
+- **Retries at every layer**, turning a partial outage into a total one.
+- **Restarting whole runs** on failure instead of resuming from the last step.
+- **Forgetting downstream tools**, so an agent fleet takes down an internal API built for humans.
+- **Budget checks only at month end**, long after a loop has burned the budget.
+
+## Real-world examples
+
+<Callout type="example">
+- **Provider quotas**: major model APIs publish per-model RPM and TPM limits that rise with usage tier, and return remaining-quota headers on responses. Cloud platforms offer **provisioned throughput** for reserved capacity alongside on-demand quota.
+- **Batch APIs**: OpenAI and Anthropic offer batch endpoints at roughly half price with completion windows of up to about a day, which teams use for evals and bulk classification.
+- **Autoscaling on queues**: KEDA is widely used on Kubernetes to scale consumers on queue length or Prometheus metrics.
+- **Sandboxes**: Firecracker microVMs (built for AWS Lambda) and gVisor are common foundations for isolated code execution, and hosted sandbox services build warm pools on top of them.
+- **Adaptive concurrency**: Netflix open-sourced a concurrency-limits library that applies TCP-style congestion control to service calls, the same idea as AIMD for token pools.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Gateways become schedulers**: AI gateways are adding priority, fairness and token-aware queuing rather than plain rate limiting.
+- **Inference-aware load balancing** for self-hosted fleets uses KV-cache use and queue length per replica (for example the Kubernetes Gateway API Inference Extension).
+- **Priority and flex tiers**: some providers now sell cheaper, lower-priority processing tiers and premium priority tiers, which map directly onto internal priority classes.
+- **Longer-running agents** (hours of autonomous work) shift capacity planning from requests to sessions: sandboxes, state and context compaction dominate.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Web service scaling', tagline: 'CPU and connections', points: ['Short requests, millisecond latency', 'Bottleneck is your own compute', 'Scale on CPU or RPS', 'Retries are cheap'] },
+  { title: 'Agent infrastructure scaling', tagline: 'Tokens, sandboxes and money', points: ['Long runs, seconds per step', 'Bottleneck is external token quota', 'Scale on servable demand', 'Retries cost money and quota'] },
+  { title: 'Batch data processing', tagline: 'Throughput over latency', points: ['Jobs measured in hours', 'Bottleneck is cluster size', 'Scale on backlog', 'Agents borrow its tools for batch class'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Think of an **airport with a fixed number of runway slots** per hour, the provider's TPM. Adding more gates and ground crew (workers) does not land more planes. Air traffic control (admission control) holds planes at their origin rather than letting them circle and burn fuel (retries). Scheduled passenger flights (interactive) get priority over cargo (batch), cargo flies at night (batch API), and each airline gets a fair share of slots. Long-haul flights (many-step runs) need far more fuel than short hops, and not in proportion to distance.
+</Callout>
+
+## Interview questions
+
+<QA q="How do you estimate model capacity for an agent workload?">
+Start with Little's law for concurrency: run starts per second times run duration. Then compute tokens per run from the step structure: each step resends the prefix and the accumulated context, so input tokens are about `n x P + d x n x (n - 1) / 2`, plus output per step. Multiply by runs per minute at peak to get TPM, compare with RPM (usually far lower relative to limits), divide by per-deployment quota at 60 to 80% target use to get deployment count. Then size sandboxes, workers and checkpoint writes from steps per second. State assumptions and show which knob (steps, trimming, routing) moves the number most.
+</QA>
+
+<QA q="Your agents are getting 429s. Should you add workers?">
+No. 429s mean the token quota is the bottleneck, and more workers only add concurrent demand and more throttling. Instead: check the remaining-quota headers and which deployments are saturated, spread load to deployments with headroom, add an adaptive concurrency limit (AIMD), pause batch work, make sure only one layer retries with a budget, cut tokens per step (trimming, compaction, small-model routing), and buy more quota or provisioned throughput if the sustained demand really exceeds it. The autoscaler should use servable demand, not raw queue depth.
+</QA>
+
+<QA q="How do you keep one tenant from starving others on a shared agent platform?">
+Per-tenant concurrency caps and token budgets at admission, then weighted fair queuing or deficit round robin on estimated tokens inside each priority class, so heavy tenants get a steady share instead of everything. Use hierarchical shares (org, team, agent), shuffle sharding over worker pools and deployments to contain abusive tenants, separate classes so tenants' batch work never competes with interactive work, and dedicated provisioned capacity for customers who pay for guarantees.
+</QA>
+
+<QA q="When would you use a batch API for agents, given agents are multi-step?">
+For single-call fan-out work (classification, extraction, scoring transcripts in evals, embeddings) batch APIs are ideal: discounted and on a separate quota. For multi-step agents with no one waiting, you can run step-synchronous batches: advance every run one step per batch round. Each run takes much longer, but cost and online quota pressure drop. For anything interactive or with tight deadlines, use online capacity, possibly a lower-priority tier.
+</QA>
+
+<QA q="How do you prevent a retry storm during a provider incident?">
+Retries live in one layer (usually the gateway) with SDK retries off. A retry budget caps retries at about 10% of successful traffic, backoff uses full jitter and honours `retry-after`, and circuit breakers per deployment fail fast and reroute. Failed steps are retried, not whole runs, because runs resume from checkpoints. When everything is throttled, runs are paused in a waiting state and admission stops starting new low-priority runs, so demand falls instead of multiplying.
+</QA>
+
+<QA q="What would you autoscale agent workers on?">
+On runnable work that the model layer can actually serve: `min(runnable runs, runs supported by current token capacity) / runs per worker`. Workers are I/O bound, so CPU is a poor signal, and raw queue depth is misleading when the queue is long because of throttling. Use separate pools per priority class, scale up fast and down slowly, keep a warm floor for interactive, and drain by checkpointing and releasing leases on scale-in.
+</QA>
+
+<QA q="How do you load test an agent platform without spending a fortune?">
+Replace the model with an OpenAI-compatible mock that replays production latency, token counts and streaming pace and injects 429s and errors. Replay real run traces to get realistic step and tool distributions. That exercises queues, schedulers, workers, sandboxes and state stores at 10x for little cost. Validate with a small real-model run to calibrate the simulation, and run chaos drills: throttle a deployment, slow the provider, lose a region. Measure queue wait per class, TTFT, run completion, goodput, retries and cost per run.
+</QA>
+
+<QA q="What cost guardrails would you put on a fleet of agents?">
+Per run: step, token, wall-clock and money limits. Per tenant: daily and monthly budgets with warn, degrade and block behaviour by plan. Per agent version: a spend-rate monitor that compares cost per minute and steps per run with the baseline and auto-rolls back a canary that regresses. Platform-wide: a spend circuit breaker that pauses batch and internal classes. All are enforced in the request path from gateway usage data, so a loop is caught in minutes.
+</QA>
+
+<QA q="Why does a provider slowdown turn into an outage for agent systems?">
+Little's law: if each step slows from 4 to 8 seconds, runs last twice as long, so concurrency doubles at the same start rate. Double concurrency means double in-flight token demand, which hits TPM limits and produces 429s, which trigger retries, which add more demand, while timeouts restart work. Without admission control, adaptive limits and retry budgets, the system spirals. The fix is to limit concurrency to what the provider delivers, shed low-priority work, and pause rather than retry.
+</QA>
+
+<Callout type="key">
+Scaling agents is **capacity planning for a scarce, shared, external resource**. Count **concurrent runs** with Little's law and **tokens per minute** with the quadratic context model, then pool **deployments, regions and providers** by live headroom. Put **admission control, priority classes and fair queuing** in front, use **batch APIs and preemption** for offline work, scale workers on **servable demand**, size **sandboxes and tools** explicitly, keep **one budgeted retry layer**, load test with a **simulated model**, and let **spend-rate guardrails** stop bad releases in minutes.
+</Callout>

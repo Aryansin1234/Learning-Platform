@@ -1,0 +1,417 @@
+export const meta = {
+  title: 'Agent Workflow Patterns',
+  summary: 'Prompt chaining, routing, parallelization, orchestrator-workers, evaluator-optimizer, plan-and-execute, reflection and human-in-the-loop gates, graph-based orchestration with LangGraph, and how to pick the simplest pattern that works.',
+  level: 'Intermediate',
+  tags: ['workflow patterns', 'prompt chaining', 'routing', 'orchestrator-workers', 'evaluator-optimizer', 'plan-and-execute', 'LangGraph', 'human-in-the-loop'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Most successful LLM systems are not free-roaming agents but **compositions of a few simple patterns**: **chain** steps in sequence, **route** inputs to specialized handlers, **parallelize** independent work or vote, let an **orchestrator** split work among **workers**, loop a generator with an **evaluator**, **plan then execute**, **reflect** on output, and insert **human approval gates** before risky actions. Graph frameworks such as **LangGraph** express these as nodes, edges and shared state with checkpoints. Pick the **simplest pattern that meets the quality bar**, and add autonomy only when the task needs it.
+</Callout>
+
+## Definition
+
+- **Workflow pattern**: a reusable arrangement of LLM calls, tools and code where the control flow is defined (fully or mostly) by the developer.
+- **Agentic pattern**: a pattern in which the model chooses some of the control flow at runtime, such as which worker to spawn or when to stop iterating.
+- **Graph-based orchestration**: representing the system as a state machine: **nodes** do work, **edges** (fixed or conditional) decide what runs next, and a typed **state** object flows through and is persisted.
+
+The patterns below are commonly described in practitioner guides, notably Anthropic's "Building effective agents" (2024), and appear in every major framework under various names. They sit on a spectrum from fully code-driven to fully model-driven. See [What AI Agents Are](#/agentic-ai/ai-agents) for the agent end of the spectrum.
+
+## Why it matters
+
+- **Reliability**: fixed paths are testable and predictable; each step can be evaluated alone.
+- **Cost and latency**: you pay only for the calls the pattern needs, not for a model wandering.
+- **Debuggability**: when something fails you know which node failed.
+- **Interviews**: candidates are commonly asked to justify "why an agent here instead of a pipeline". Knowing the pattern vocabulary lets you answer precisely. See [AI System Design Interviews](#/interview-prep/ai-system-design-interviews).
+
+## The patterns
+
+### 1. Prompt chaining
+
+Break a task into a fixed sequence; each call consumes the previous output. Add **gates** (code checks) between steps.
+
+```mermaid
+%% Prompt chain with a programmatic gate
+flowchart LR
+  IN["Input"] --> S1["LLM: outline"]
+  S1 --> G{"Gate: outline valid?"}
+  G -->|yes| S2["LLM: draft"]
+  G -->|no| FAIL["Stop or retry"]
+  S2 --> S3["LLM: translate"]
+  S3 --> OUT["Output"]
+```
+
+- **Use when** the task decomposes cleanly into fixed subtasks: outline then write, extract then validate then format.
+- **Why it works**: each call has an easier job, so accuracy goes up, at the cost of latency.
+
+### 2. Routing
+
+Classify the input, then send it to a specialized prompt, tool set or model.
+
+- **Use when** inputs fall into distinct categories handled better separately: refund vs technical vs sales questions, or easy vs hard queries routed to a small vs large model.
+- **Router options**: an LLM classifier, an embedding similarity match, or a traditional classifier. Always include a fallback route.
+- Routing is also the cheapest **cost optimization**: send most traffic to a small model. See [LLM Cost & Latency](#/ai-llm/llm-cost-latency).
+
+### 3. Parallelization
+
+Two flavours:
+
+- **Sectioning**: split independent subtasks and run them concurrently, then aggregate. Example: one call answers the question while another screens it for policy violations; or review a document's security, performance and style aspects in parallel.
+- **Voting**: run the same task several times (or with different prompts or models) and combine: majority vote, best-of-n with a judge, or "flag if any reviewer flags". Example: code vulnerability review where any of three reviewers finding an issue triggers a human look.
+
+Parallelization trades **tokens for latency or confidence**.
+
+### 4. Orchestrator-workers
+
+A central LLM **dynamically** decides the subtasks, dispatches them to worker calls (often in parallel), and synthesizes results. Unlike sectioning, the subtasks are **not known in advance**.
+
+```mermaid
+%% Orchestrator decides subtasks at runtime and synthesizes
+flowchart TB
+  Q["Task: change API across repo"] --> O["Orchestrator LLM plans subtasks"]
+  O --> W1["Worker: file A"]
+  O --> W2["Worker: file B"]
+  O --> W3["Worker: file C"]
+  W1 --> SY["Orchestrator synthesizes"]
+  W2 --> SY
+  W3 --> SY
+  SY --> CHECK{"Complete?"}
+  CHECK -->|no| O
+  CHECK -->|yes| DONE["Result"]
+```
+
+- **Use when** the number and nature of subtasks depend on the input: multi-file code changes, research across an unknown number of sources.
+- This is the bridge to multi-agent designs. See [Multi-Agent Systems](#/agentic-ai/multi-agent-systems).
+
+### 5. Evaluator-optimizer
+
+One call **generates**, another **evaluates** against criteria and gives feedback, and the loop repeats until the evaluator passes or a limit hits.
+
+- **Use when** there are clear evaluation criteria and iteration measurably helps: translation nuance, code that must pass tests, writing that must hit a rubric.
+- The best evaluators are **not LLMs at all** when possible: compilers, test suites, schema validators, linters. Use an LLM judge only for qualities code cannot check. See [LLM Evals](#/ai-llm/llm-evals).
+- Always cap iterations; generators and judges can disagree forever.
+
+### 6. Plan-and-execute
+
+A **planner** writes an explicit multi-step plan; an **executor** (often a cheaper model or a ReAct agent) performs each step; a **replanner** revises the plan after each step or on failure.
+
+- **Use when** tasks are long and benefit from foresight, and when a human should review the plan before execution.
+- **Benefit**: the strong model is called only to plan; execution steps can be cheaper. The plan doubles as a progress record.
+- **Risk**: plans go stale. Re-plan on new information rather than following blindly.
+
+### 7. Reflection
+
+The model critiques **its own** output (or trajectory) and revises. Variants include self-critique prompts, Reflexion-style episodic notes ("last attempt failed because..."), and a separate critic persona.
+
+- Helps most when the critique is **grounded** in external feedback (test failures, tool errors). Pure self-reflection without new information gives inconsistent gains and can talk a correct answer into a wrong one.
+
+### 8. Human-in-the-loop gates
+
+Pause execution and wait for a person to **approve, edit or reject** before continuing.
+
+- **Where**: before irreversible actions (payment, send email, deploy, delete), after a plan is drafted, when confidence is low, or when the agent is stuck.
+- **How**: the workflow persists its state, emits an approval request, and resumes from the same point when the answer arrives, possibly hours later. This requires durable state. See [Durable Agents](#/agentic-ai/durable-agents).
+- **UX**: show the exact action and arguments, allow editing, record who approved.
+
+## Pattern summary
+
+| Pattern | Who decides the flow | Best for | Cost profile | Main risk |
+| --- | --- | --- | --- | --- |
+| Prompt chaining | Code | Fixed decomposable tasks | N sequential calls | Latency adds up |
+| Routing | Classifier then code | Distinct input categories | 1 extra small call | Misroutes |
+| Parallel: sectioning | Code | Independent subtasks | N calls, parallel latency | Aggregation quality |
+| Parallel: voting | Code | Higher confidence | N times the tokens | Correlated errors |
+| Orchestrator-workers | Model plans, code dispatches | Unknown subtasks | Variable | Over-decomposition, cost |
+| Evaluator-optimizer | Loop with judge | Clear criteria, iteration helps | 2 calls per round | Endless loops, judge bias |
+| Plan-and-execute | Model plans, executor runs | Long tasks, reviewable plans | 1 big plus many small calls | Stale plans |
+| Reflection | Model | Revisions with feedback | Extra calls per revision | Degrading correct answers |
+| Human gate | Human | Risky or ambiguous steps | Human time | Approval fatigue, latency |
+| Autonomous agent | Model | Open-ended tasks | Highest, variable | Compounding errors |
+
+## Graph-based orchestration
+
+Real systems combine patterns: route, then chain, with a human gate and an evaluator loop. A **graph** makes that explicit. LangGraph (from the LangChain team) models an application as a `StateGraph`: a typed state, nodes that return partial state updates, and conditional edges. A **checkpointer** persists state after every node, enabling resume, time travel debugging and human interrupts.
+
+### Example: route, draft, evaluate, approve
+
+```python
+from typing import Literal, TypedDict
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import interrupt, Command
+
+class State(TypedDict):
+    ticket: str
+    category: str
+    draft: str
+    feedback: str
+    attempts: int
+    approved: bool
+
+def classify(state: State) -> dict:
+    label = llm_small(f"Classify as refund, technical or other:\n{state['ticket']}").strip().lower()
+    return {"category": label if label in {"refund", "technical"} else "other", "attempts": 0}
+
+def draft_reply(state: State) -> dict:
+    prompt = f"Category: {state['category']}\nTicket: {state['ticket']}\nFeedback: {state.get('feedback', '')}"
+    return {"draft": llm_large(prompt), "attempts": state["attempts"] + 1}
+
+def evaluate(state: State) -> dict:
+    verdict = llm_judge(f"Does this reply follow policy and answer the ticket? Reply PASS or a fix.\n{state['draft']}")
+    return {"feedback": "" if verdict.startswith("PASS") else verdict}
+
+def human_approval(state: State) -> dict:
+    decision = interrupt({"draft": state["draft"], "category": state["category"]})   # pauses the graph
+    return {"approved": decision == "approve"}
+
+def send(state: State) -> dict:
+    send_email(state["ticket"], state["draft"])        # idempotent send keyed by ticket ID
+    return {}
+
+def after_classify(state: State) -> Literal["draft_reply", "escalate"]:
+    return "escalate" if state["category"] == "other" else "draft_reply"
+
+def after_eval(state: State) -> Literal["draft_reply", "human_approval", "send", "escalate"]:
+    if not state["feedback"]:
+        return "human_approval" if state["category"] == "refund" else "send"
+    return "draft_reply" if state["attempts"] < 3 else "escalate"
+
+g = StateGraph(State)
+g.add_node("classify", classify)
+g.add_node("draft_reply", draft_reply)
+g.add_node("evaluate", evaluate)
+g.add_node("human_approval", human_approval)
+g.add_node("send", send)
+g.add_node("escalate", lambda s: {})
+
+g.add_edge(START, "classify")
+g.add_conditional_edges("classify", after_classify)
+g.add_edge("draft_reply", "evaluate")
+g.add_conditional_edges("evaluate", after_eval, ["draft_reply", "human_approval", "send", "escalate"])
+g.add_conditional_edges("human_approval", lambda s: "send" if s["approved"] else "escalate")
+g.add_edge("send", END)
+g.add_edge("escalate", END)
+
+app = g.compile(checkpointer=MemorySaver())          # use a database-backed checkpointer in production
+
+config = {"configurable": {"thread_id": "ticket-981"}}
+app.invoke({"ticket": "I was charged twice for order A-77"}, config)   # runs until the interrupt
+# ... later, when a human clicks Approve:
+app.invoke(Command(resume="approve"), config)                         # resumes from the checkpoint
+```
+
+What this shows:
+
+- **Routing** (`classify` with a conditional edge), **evaluator-optimizer** (`draft_reply` and `evaluate` loop with a 3-attempt cap), and a **human gate** (`interrupt`) composed in one graph.
+- **State is explicit and typed**; every node returns only the fields it changes.
+- **Checkpoints** make the pause safe: the process can restart and the run resumes by `thread_id`.
+- **Side effects come last** and should be idempotent, because nodes can re-run on resume.
+
+```mermaid
+%% The compiled graph from the example
+stateDiagram-v2
+  [*] --> classify
+  classify --> draft_reply: refund or technical
+  classify --> escalate: other
+  draft_reply --> evaluate
+  evaluate --> draft_reply: feedback and attempts left
+  evaluate --> human_approval: pass and refund
+  evaluate --> send: pass and technical
+  evaluate --> escalate: attempts exhausted
+  human_approval --> send: approve
+  human_approval --> escalate: reject
+  send --> [*]
+  escalate --> [*]
+```
+
+### Running the graph
+
+<Walkthrough
+  title="Refund ticket through route, evaluate loop and human gate"
+  height={320}
+  nodes={[
+    { id: 'in', label: 'Ticket queue', sub: 'new ticket', x: 8, y: 50, kind: 'queue' },
+    { id: 'router', label: 'classify', sub: 'small model', x: 30, y: 20, kind: 'service' },
+    { id: 'gen', label: 'draft_reply', sub: 'large model', x: 55, y: 20, kind: 'service' },
+    { id: 'judge', label: 'evaluate', sub: 'policy judge', x: 80, y: 20, kind: 'service' },
+    { id: 'ckpt', label: 'Checkpointer', sub: 'Postgres', x: 55, y: 82, kind: 'db' },
+    { id: 'human', label: 'Support lead', sub: 'approval UI', x: 85, y: 75, kind: 'user' },
+    { id: 'mail', label: 'Email API', sub: 'send', x: 25, y: 82, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'in', to: 'router', label: 'charged twice for A-77', detail: 'A new thread starts. The router, a cheap model, labels the ticket as refund.' },
+    { from: 'router', to: 'gen', label: 'category=refund', detail: 'A conditional edge sends refund and technical tickets to drafting and everything else to a human queue.' },
+    { from: 'gen', to: 'judge', label: 'draft v1', detail: 'The large model drafts a reply. State now holds the draft and attempts=1.' },
+    { from: 'judge', to: 'gen', label: 'fix: cite refund window', tone: 'warn', detail: 'The evaluator finds a policy gap. Its feedback is written into state and the loop returns to drafting.' },
+    { from: 'gen', to: 'judge', label: 'draft v2', detail: 'The second draft uses the feedback. attempts=2, still under the cap of 3.' },
+    { from: 'judge', to: 'ckpt', label: 'PASS, interrupt for approval', tone: 'ok', detail: 'The draft passes. Because it is a refund, the graph hits interrupt. State is checkpointed and the worker is free.' },
+    { from: 'ckpt', to: 'human', label: 'approval request', detail: 'The UI shows the exact draft. The lead could approve, edit or reject. This can take minutes or hours.' },
+    { from: 'human', to: 'ckpt', label: 'resume: approve', tone: 'ok', detail: 'Resuming with the thread ID loads the checkpoint and continues from the approval node, not from the start.' },
+    { from: 'ckpt', to: 'mail', label: 'send reply (idempotent)', tone: 'ok', detail: 'The send node runs once. An idempotency key on the ticket ID makes a replay after a crash harmless.' },
+  ]}
+/>
+
+### Other ways to orchestrate
+
+- **Plain code**: functions, `if` statements and `asyncio.gather`. Best for simple chains and routes; no framework needed.
+- **Agent SDKs** (for example OpenAI Agents SDK, Google ADK): agents, handoffs and guardrails as primitives.
+- **Durable workflow engines** (for example Temporal): deterministic workflows with LLM calls as activities, strong retries and long waits. See [Durable Agents](#/agentic-ai/durable-agents).
+- **Data pipeline tools** for batch LLM jobs: the same chain pattern applied over millions of records with a queue. See [Batch vs Stream](#/communication/batch-vs-stream).
+
+## Choosing the simplest pattern that works
+
+```mermaid
+%% Decision path from simplest to most autonomous
+flowchart TB
+  A{"One call with good context enough?"} -->|yes| P0["Single call plus retrieval"]
+  A -->|no| B{"Steps known in advance?"}
+  B -->|yes| C{"Distinct input types?"}
+  C -->|yes| P1["Routing plus chains"]
+  C -->|no| P2["Prompt chain, parallel where independent"]
+  B -->|no| D{"Subtasks known only at runtime?"}
+  D -->|yes| P3["Orchestrator-workers"]
+  D -->|no| E{"Clear quality criteria?"}
+  E -->|yes| P4["Evaluator-optimizer loop"]
+  E -->|no| P5["Autonomous agent with budgets"]
+  P1 --> H{"Risky actions?"}
+  P2 --> H
+  P3 --> H
+  P4 --> H
+  P5 --> H
+  H -->|yes| G["Add human gates"]
+```
+
+A practical process:
+
+1. **Build the baseline**: one call, good prompt, retrieval if needed. Measure it on an eval set.
+2. **Find the failure**: is it wrong category handling (add routing), too much in one prompt (chain), missing quality (evaluator), unknown steps (orchestrator or agent)?
+3. **Add one pattern** and re-measure. Keep it only if it moves the metric enough to justify cost and latency.
+4. **Add gates** wherever an error is expensive.
+5. **Graduate to an agent** only when the path truly cannot be predicted.
+
+<KeyNumbers items={[
+  { value: '1', label: 'Extra call for a router, usually on a small cheap model' },
+  { value: '2x per round', label: 'Calls in an evaluator-optimizer loop: generate plus judge' },
+  { value: '3-5', label: 'Typical cap on evaluator or reflection iterations' },
+  { value: 'N x tokens', label: 'Cost of voting with N samples' },
+  { value: 'max(step)', label: 'Latency of parallel sectioning, versus the sum for a chain' },
+]} />
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Predictable, testable steps with clear failure points',
+    'Cost and latency are bounded by the pattern',
+    'Each node can use the right model and prompt',
+    'Patterns compose: route then chain then gate',
+    'Graph state and checkpoints enable pause, resume and human review',
+  ]}
+  cons={[
+    'Less flexible than an agent for truly open-ended tasks',
+    'Chains add latency step by step',
+    'Voting and evaluator loops multiply token spend',
+    'Frameworks add abstraction and learning curve',
+    'Over-engineering: many patterns where one call would do',
+  ]}
+/>
+
+## Best practices
+
+- Start with a single call and an eval set; add patterns only when evals justify them.
+- Put **code checks** between steps (schema validation, regex, tests) rather than more LLM calls.
+- Prefer **deterministic evaluators** (tests, compilers, validators) over LLM judges.
+- Cap every loop: iterations, tokens and time.
+- Make side-effecting nodes **idempotent** and place them late in the flow.
+- Persist state for anything that waits on humans or runs long.
+- Trace per node: inputs, outputs, tokens, latency. See [LLMOps & Observability](#/agentic-ai/llmops-observability).
+- Use small models for routing and simple steps, large ones for hard reasoning.
+- Keep human approval UIs specific: exact action, editable, auditable.
+
+## Common pitfalls
+
+- Reaching for multi-agent frameworks before trying a chain.
+- LLM-as-judge loops with no cap and no external grounding.
+- Reflection that rewrites correct answers into wrong ones.
+- Routers without a fallback route.
+- Voting with the same model and prompt, so errors are correlated and the vote adds little.
+- Human gates everywhere, causing approval fatigue and rubber-stamping.
+- Side effects in early nodes, then re-running the node on resume and duplicating the action.
+- Hiding control flow inside prompts where it cannot be tested.
+
+## Real-world examples
+
+<Callout type="example">
+- **Support systems** commonly route tickets by intent, draft replies with retrieval, and require human approval for refunds or account changes.
+- **Coding agents** use evaluator-optimizer loops where the evaluator is the test suite and linter, and orchestrator-workers for multi-file changes.
+- **Deep research features** plan searches, fan out to parallel readers, then synthesize: plan-and-execute plus orchestrator-workers.
+- **Content moderation and guardrails** run in parallel with the main response (sectioning), blocking output if the screen fails. See [LLM Guardrails](#/ai-llm/llm-guardrails).
+- **LangGraph** documentation includes reference implementations of routing, orchestrator-workers, evaluator-optimizer, plan-and-execute and human-in-the-loop interrupts.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Vocabulary convergence**: the chaining, routing, parallelization, orchestrator-workers and evaluator-optimizer terms are now widely shared across vendors and frameworks.
+- **Durable execution for agents**: workflow engines and frameworks add checkpointing, long waits and resumable human gates as first-class features.
+- **Reasoning models** reduce the need for some explicit planner and reflection steps, since the model plans internally, but external evaluators remain valuable.
+- **Agent SDK primitives** such as handoffs, guardrails and sessions package these patterns behind small APIs.
+- **Visual and declarative builders** let teams define graphs in configuration, while code-first graphs remain common for complex logic.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Workflow patterns', tagline: 'Code-defined paths', points: ['Chaining, routing, parallel, gates', 'Predictable cost and latency', 'Test each node', 'Default choice for most products'] },
+  { title: 'Autonomous agent', tagline: 'Model-defined path', points: ['Model picks tools and when to stop', 'Variable cost', 'Needs budgets and strong evals', 'For open-ended tasks'] },
+  { title: 'Multi-agent system', tagline: 'Several agents coordinate', points: ['Roles, handoffs, shared state', 'Context isolation per agent', 'Highest token spend', 'For broad, parallelizable work'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Think of a **restaurant kitchen**. **Prompt chaining** is the line: prep, cook, plate. **Routing** is the host sending guests to the bar or the dining room. **Parallelization** is several cooks working different dishes for the same table. **Orchestrator-workers** is the head chef reading an unusual order and assigning stations on the fly. **Evaluator-optimizer** is the chef tasting and sending a dish back until it is right. **Human gates** are the manager signing off before comping a meal. You do not need a head chef improvising for a sandwich shop.
+</Callout>
+
+## Interview questions
+
+<QA q="What is the difference between a workflow and an agent, and how do you choose?">
+In a workflow, code defines the control flow and LLMs perform steps. In an agent, the model decides the next step. Choose a workflow when steps are known or can be categorized; it is cheaper, faster and testable. Choose an agent when the number and order of steps depend on what is discovered. Start with the simplest design, measure with evals, and add autonomy only where measured quality demands it.
+</QA>
+
+<QA q="Explain prompt chaining with gates. Why not one big prompt?">
+Chaining splits the task into steps, each with a focused prompt; gates are code checks between steps that stop or retry on bad intermediate output. Each step is easier, so accuracy improves, intermediate results can be validated and cached, and failures are localized. The cost is extra latency and calls. One big prompt is fine when it already meets the quality bar.
+</QA>
+
+<QA q="When would you use orchestrator-workers instead of parallel sectioning?">
+Sectioning splits into subtasks known at design time, for example always checking security, performance and style. Orchestrator-workers is for when subtasks depend on the input and are decided at runtime, such as which files need changing or which sources to research. The orchestrator plans, dispatches and synthesizes, possibly in rounds.
+</QA>
+
+<QA q="How do you make an evaluator-optimizer loop reliable?">
+Use deterministic evaluators where possible (tests, compilers, schema validators). When using an LLM judge, give it a specific rubric, ask for actionable feedback, and calibrate it against human labels. Cap iterations, keep the best-scoring candidate rather than the last, detect no-progress rounds, and track how often the loop exhausts its budget. Consider a different model as judge to reduce shared blind spots.
+</QA>
+
+<QA q="How do you implement a human approval step in a long-running workflow?">
+Persist state at the gate with a checkpointer or durable workflow engine, emit an approval request (queue, UI notification) with the exact proposed action, and free the worker. When the human responds, resume from the checkpoint by thread or workflow ID with the decision. Make downstream side effects idempotent because resume can re-run a node. Record approver, time and any edits. Add a timeout path such as escalate or cancel.
+</QA>
+
+<QA q="What does LangGraph add over a hand-written loop?">
+A typed shared state, nodes and conditional edges that make control flow explicit, checkpointers that persist state after each node, interrupts for human input with resume, streaming of intermediate updates, and composition of subgraphs. It suits multi-step, stateful flows. For a simple chain or a single tool loop, plain code is often clearer.
+</QA>
+
+<QA q="Does reflection always improve output?">
+No. Reflection helps when the critique uses new external signal: test failures, tool errors, retrieved evidence. Pure self-critique without new information gives mixed results and can change correct answers to wrong ones. Bound it, ground it, and measure it on evals before keeping it.
+</QA>
+
+<QA q="Design the flow for a system that answers customer emails and can issue refunds.">
+Route by intent with a small model and a fallback to humans. For informational intents, a chain: retrieve policy and account data, draft, validate with code (no promises outside policy) and an LLM judge, then send. For refunds, the drafter proposes an amount via a structured tool call; code checks the limit and eligibility; above a threshold, a human gate approves. Send and refund tools are idempotent keyed by ticket ID. Persist state, trace every node, and evaluate on historical tickets. See [Design a Support Agent](#/agentic-ai/design-support-agent).
+</QA>
+
+<QA q="How do you decide which pattern to add when quality is not good enough?">
+Analyze failures on an eval set. Mixed input types handled poorly suggests routing. One prompt doing too much suggests chaining. Errors a checker could catch suggest an evaluator loop. Unknown subtasks suggest orchestrator-workers. Low confidence on critical outputs suggests voting or a human gate. Add one change at a time and keep it only if it improves the metric enough to justify the added cost and latency.
+</QA>
+
+<Callout type="key">
+Know the toolbox: **chain, route, parallelize, orchestrate, evaluate, plan, reflect, gate**. Compose them in an explicit graph with typed state and checkpoints when flows get complex. Start with one call, add one pattern at a time based on eval failures, cap every loop, make side effects idempotent, and reserve full autonomy for tasks whose steps genuinely cannot be predicted.
+</Callout>

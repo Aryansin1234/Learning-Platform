@@ -1,0 +1,401 @@
+export const meta = {
+  title: 'Graph Databases',
+  summary: 'Store data as nodes and relationships so multi-hop queries like friends-of-friends, fraud rings and recommendations stay fast.',
+  level: 'Intermediate',
+  tags: ['Neo4j', 'Cypher', 'Gremlin', 'property graph', 'RDF', 'SPARQL', 'index-free adjacency', 'GQL', 'Neptune'],
+  order: 16,
+};
+
+<Callout type="tldr">
+A graph database stores **nodes** (things) and **relationships** (how things connect) as first-class data. Instead of computing joins at query time, it follows stored pointers from one node to its neighbours, so a query that walks **many hops** costs roughly the size of the part of the graph it touches, not the size of the whole dataset. Use it when the **connections** are the question: social graphs, fraud rings, recommendations, network topology, permissions and knowledge graphs.
+</Callout>
+
+## Definition
+
+A **graph database** is a database whose primary data model is a graph:
+
+- **Nodes** (vertices) represent entities such as a person, an account, a device or a product.
+- **Relationships** (edges) connect two nodes, have a **type** and a **direction**, for example `(alice)-[:FOLLOWS]->(bob)`.
+- **Properties** are key-value pairs stored on both nodes and relationships, for example `since: 2021` on a `FOLLOWS` edge.
+- **Labels** group nodes into sets such as `:Person` or `:Account`, which you can index.
+
+This is the **labelled property graph** model used by Neo4j, Memgraph, Amazon Neptune (openCypher and Gremlin), TigerGraph and others. The other major model is **RDF**, which stores everything as subject-predicate-object **triples** and is queried with **SPARQL**.
+
+## Why it matters
+
+Relational databases can store a graph as an `edges` table, but every hop is another **join**. A three-hop question ("which accounts share a device with someone who shares a card with a known fraudster?") becomes three self-joins over very large tables. Each join is an index lookup per row, and the intermediate result can explode.
+
+A graph database turns each hop into **pointer chasing** from a node to its adjacent relationships. The cost depends on how many nodes and edges you actually visit, not on the total number of rows in the table.
+
+<KeyNumbers items={[
+  { value: 'O(log n) per hop', label: 'Relational join hop using a B-tree index on the edges table' },
+  { value: 'O(1) per hop', label: 'Native graph hop using index-free adjacency (pointer to neighbour list)' },
+  { value: '~150 to 300', label: 'Typical friends per user, so 2 hops is tens of thousands of nodes, 3 hops can be millions' },
+  { value: '3 to 6 hops', label: 'Practical depth limit for interactive (sub-second) traversals in most graphs' },
+]} />
+
+The **fan-out** number matters most. With an average degree of 200, two hops visit about 40,000 nodes and three hops about 8 million. Graph databases make each hop cheap, but they cannot make an exponential frontier small. Good graph queries bound their depth and filter early.
+
+## How it works
+
+### Storage: native versus non-native
+
+There are two ways to build a graph database:
+
+- **Native graph storage** (Neo4j, Memgraph, TigerGraph): records are laid out for traversal. Each node record points to its first relationship, and each relationship record points to the next relationship of both its start and end node. Walking neighbours means following these pointers. This property is called **index-free adjacency**.
+- **Non-native storage** (JanusGraph on Cassandra or HBase, Neptune on its own distributed storage, Apache AGE on PostgreSQL): the graph is mapped onto an underlying store, usually as rows keyed by node id with adjacency lists in columns. A hop is a key lookup. It scales horizontally more easily but each hop has higher constant cost.
+
+```mermaid
+%% A native graph store links records with pointers so traversal avoids index lookups
+flowchart LR
+  subgraph Nodes["Node store"]
+    A["Node Alice"]
+    B["Node Bob"]
+    C["Node Carol"]
+  end
+  subgraph Rels["Relationship store"]
+    R1["FOLLOWS Alice to Bob"]
+    R2["FOLLOWS Alice to Carol"]
+  end
+  A -->|first rel| R1
+  R1 -->|next rel of Alice| R2
+  R1 -->|end node| B
+  R2 -->|end node| C
+  P[("Property store")]
+  A -.-> P
+  R1 -.-> P
+```
+
+In Neo4j's classic record format, node and relationship records are **fixed size**, so the record for id `N` lives at offset `N * record_size`. Finding a record is arithmetic, not a search. Properties and labels live in separate stores linked from the record.
+
+### The same data in a relational model
+
+```mermaid
+%% The relational version needs a join table for every relationship type
+erDiagram
+  PERSON ||--o{ FOLLOWS : "follower"
+  PERSON ||--o{ FOLLOWS : "followee"
+  PERSON ||--o{ PURCHASE : makes
+  PRODUCT ||--o{ PURCHASE : "bought in"
+  PERSON {
+    bigint id
+    string name
+  }
+  FOLLOWS {
+    bigint follower_id
+    bigint followee_id
+    date since
+  }
+  PRODUCT {
+    bigint id
+    string title
+  }
+  PURCHASE {
+    bigint person_id
+    bigint product_id
+    timestamp at
+  }
+```
+
+A "people who follow people I follow also bought" query is a four-way join here. In a graph it is a single path pattern.
+
+### Query languages
+
+| Language | Style | Used by | Notes |
+| --- | --- | --- | --- |
+| Cypher / openCypher | Declarative, ASCII-art patterns | Neo4j, Memgraph, Neptune, AGE | Most popular property graph language |
+| GQL | Declarative, ISO standard | Emerging across vendors | Published as ISO/IEC 39075 in 2024, heavily based on Cypher |
+| SQL/PGQ | Graph patterns inside SQL | Relational engines | Part of SQL:2023, lets you query tables as a graph |
+| Gremlin | Imperative traversal steps | JanusGraph, Neptune, Cosmos DB | Apache TinkerPop; you describe the walk |
+| SPARQL | Triple pattern matching | RDF stores, Neptune, GraphDB | W3C standard for RDF and linked data |
+
+A friends-of-friends recommendation in Cypher:
+
+```cypher
+// People my friends follow, that I do not follow yet, ranked by how many friends follow them
+MATCH (me:Person {id: $userId})-[:FOLLOWS]->(friend:Person)-[:FOLLOWS]->(suggestion:Person)
+WHERE suggestion <> me
+  AND NOT (me)-[:FOLLOWS]->(suggestion)
+RETURN suggestion.name, count(DISTINCT friend) AS mutuals
+ORDER BY mutuals DESC
+LIMIT 10;
+```
+
+The same idea in SQL needs a self-join and an anti-join:
+
+```sql
+SELECT s.followee_id AS suggestion, COUNT(DISTINCT f.followee_id) AS mutuals
+FROM follows f
+JOIN follows s ON s.follower_id = f.followee_id
+WHERE f.follower_id = :user_id
+  AND s.followee_id <> :user_id
+  AND NOT EXISTS (
+    SELECT 1 FROM follows x
+    WHERE x.follower_id = :user_id AND x.followee_id = s.followee_id
+  )
+GROUP BY s.followee_id
+ORDER BY mutuals DESC
+LIMIT 10;
+```
+
+And in Gremlin, where you describe the traversal step by step:
+
+```groovy
+g.V().has('Person', 'id', userId).as('me')
+  .out('FOLLOWS').aggregate('friends')
+  .out('FOLLOWS').where(neq('me'))
+  .where(without('friends'))
+  .groupCount().by('name')
+  .order(local).by(values, desc).limit(local, 10)
+```
+
+### How a traversal executes
+
+1. **Find the anchor node** using an index, for example a unique index on `Person.id`. This is the only index lookup in many queries.
+2. **Expand** along relationships of the requested type and direction by following adjacency pointers.
+3. **Filter** on node and relationship properties as you go, pruning the frontier.
+4. **Repeat** for each hop in the pattern, keeping track of visited nodes to avoid cycles.
+5. **Aggregate and return** the matched paths or their projections.
+
+The walkthrough below follows that recommendation query through a native graph engine.
+
+<Walkthrough
+  title="Friends-of-friends query in a native graph database"
+  height={320}
+  nodes={[
+    { id: 'app', label: 'Social API', sub: 'suggestions', x: 12, y: 50, kind: 'service' },
+    { id: 'planner', label: 'Query planner', sub: 'Cypher', x: 40, y: 20, kind: 'worker' },
+    { id: 'idx', label: 'Index', sub: 'Person.id', x: 40, y: 80, kind: 'cache' },
+    { id: 'graph', label: 'Graph store', sub: 'nodes + rels', x: 78, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'app', to: 'planner', label: 'MATCH (me)-[:FOLLOWS*2]->(s)', detail: 'The API sends a parameterised Cypher query asking for accounts followed by the people the user follows.' },
+    { from: 'planner', to: 'planner', label: 'plan: seek, expand, expand, filter', detail: 'The planner picks the anchor (the user id has a unique index), then plans two Expand operators and an anti-join filter for accounts already followed.' },
+    { from: 'planner', to: 'idx', label: 'seek Person.id = 42', detail: 'The only index lookup in the whole query: find the record id of the starting node.' },
+    { from: 'idx', to: 'planner', label: 'node record 9137', tone: 'ok', detail: 'The index returns the internal node id. From now on the engine works with record pointers.' },
+    { from: 'planner', to: 'graph', label: 'expand FOLLOWS from 9137', detail: 'The engine reads node 9137, follows its first relationship pointer and walks the chain of FOLLOWS relationships. About 200 friends are found without touching any index.' },
+    { from: 'planner', to: 'graph', label: 'expand FOLLOWS from 200 friends', detail: 'Second hop: each friend is expanded the same way. The frontier grows to about 40,000 candidate accounts.' },
+    { from: 'graph', to: 'graph', label: 'prune visited and already followed', tone: 'warn', detail: 'Candidates the user already follows, and the user themself, are filtered out. Without depth limits and early filtering this step is where queries blow up.' },
+    { from: 'graph', to: 'app', label: 'top 10 by mutual count', tone: 'ok', detail: 'Results are grouped by candidate, counted, sorted and limited. Total work is proportional to the 40,000 visited edges, not to the billions of edges in the graph.' },
+  ]}
+/>
+
+### Graph algorithms
+
+Beyond pattern queries, graph platforms ship analytics libraries (Neo4j Graph Data Science, TigerGraph GSQL library, Neptune Analytics, Spark GraphFrames):
+
+| Algorithm | Question it answers | Typical use |
+| --- | --- | --- |
+| BFS / shortest path | How are A and B connected? | Degrees of separation, routing |
+| Dijkstra / A* | Cheapest weighted path | Logistics, network routing |
+| PageRank | Which nodes are most influential? | Ranking, influencer detection |
+| Connected components | Which nodes form an island? | Entity resolution, fraud rings |
+| Louvain / Leiden | Which communities exist? | Segmentation, community detection |
+| Node similarity / embeddings | Which nodes look alike? | Recommendations, link prediction |
+
+Pattern queries are usually **OLTP** (small, local, many per second). Whole-graph algorithms are **OLAP** (touch everything, run in batch or in memory). Many systems use one engine for each.
+
+## Types and variants
+
+| Variant | Model | Examples | Best for |
+| --- | --- | --- | --- |
+| Native property graph | Nodes, edges, properties | Neo4j, Memgraph, TigerGraph | Deep traversals, low-latency OLTP |
+| Distributed property graph | Graph mapped on a wide-column or KV store | JanusGraph, Neptune, Dgraph | Very large graphs, horizontal scale |
+| RDF triple store | Subject-predicate-object | GraphDB, Stardog, Neptune, Virtuoso | Knowledge graphs, ontologies, linked data |
+| Multi-model | Documents plus graph | ArangoDB, Cosmos DB (Gremlin API), SurrealDB | One store for mixed workloads |
+| Graph on relational | Graph queries over tables | Apache AGE, SQL/PGQ engines | Occasional graph queries on existing data |
+| Graph analytics engine | In-memory, whole-graph | Neptune Analytics, GraphFrames, Neo4j GDS | PageRank, community detection, embeddings |
+| App-specific graph store | Objects and associations on sharded SQL | Facebook TAO, LinkedIn LIquid | Huge social graphs with simple, hot queries |
+
+### Property graph versus RDF
+
+```mermaid
+%% The same fact in two models
+flowchart LR
+  subgraph PG["Property graph"]
+    A1(["Alice: Person"]) -->|"WORKS_AT since 2020"| B1(["Acme: Company"])
+  end
+  subgraph RDF["RDF triples"]
+    A2["ex:alice"] -->|"ex:worksAt"| B2["ex:acme"]
+    A2 -->|"rdf:type"| T2["ex:Person"]
+  end
+```
+
+- **Property graph**: edges can carry properties directly. Developer friendly, great for application data.
+- **RDF**: everything is a triple with global URIs. Putting a property on an edge needs reification or RDF-star. Strong for **merging data from many sources** and for reasoning with ontologies (OWL).
+
+## Scaling graphs
+
+Graphs are hard to shard. A good shard key for a table is easy to find; a good **partition of a graph** must cut as few edges as possible, and minimum edge-cut partitioning is NP-hard. Every edge that crosses a partition turns a pointer hop into a **network hop**.
+
+Common approaches:
+
+- **Scale up and replicate**: keep the whole graph on one large machine and add read replicas. Neo4j clusters use Raft for the primaries and scale reads with secondaries. Many production graphs fit in a few hundred GB of RAM.
+- **Hash partitioning** by node id (JanusGraph, Neptune, Dgraph, TAO). Simple and balanced, but most multi-hop queries cross partitions.
+- **Domain partitioning**: split by tenant, region or customer when queries rarely cross that boundary.
+- **Vertex-cut partitioning** for analytics: split high-degree nodes across machines so no single machine owns a celebrity.
+
+### The supernode problem
+
+A **supernode** is a node with a huge number of relationships: a celebrity with 100 million followers, a "country: USA" node, a shared office Wi-Fi IP address in a fraud graph. Expanding it is expensive, and it often adds no signal.
+
+Fixes: store relationship-type and direction groups so the engine only scans the edges it needs, add **intermediate bucketing nodes** (for example per month), cap expansion with `LIMIT` inside the traversal, or model very common values as **properties** instead of nodes.
+
+See [Hotspot Keys](#/data-storage/hotspot-keys) for the same problem in key-value stores.
+
+## Real-world examples
+
+<Callout type="example">
+- **Facebook TAO**: the social graph (users, posts, likes, friendships) is stored as objects and associations on sharded MySQL with a large write-through cache tier in front. It serves billions of reads per second for simple one-hop queries.
+- **LinkedIn**: "people you may know" and degree-of-connection badges rely on an in-house distributed graph service (LIquid) built for very high query rates over the member graph.
+- **Fraud detection in banking**: banks and payment companies link accounts, cards, devices, phone numbers and addresses. A ring of accounts that share devices with a known fraudster is a short path query in a graph and a painful set of joins in SQL.
+- **Google Knowledge Graph and Wikidata**: entity graphs that power search info boxes and are queried with SPARQL in the Wikidata case.
+- **NASA and others**: lessons-learned and engineering knowledge bases built on Neo4j so engineers can find related projects through shared people, parts and failures.
+- **Network and IT operations**: dependency graphs of services, hosts and links to compute the blast radius of a failing component.
+</Callout>
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Multi-hop queries stay fast because each hop is a pointer follow, not a join',
+    'The model matches how people describe connected domains, so schemas are easy to evolve',
+    'Pattern queries in Cypher or GQL are far shorter than equivalent recursive SQL',
+    'Built-in graph algorithms: shortest path, PageRank, community detection',
+    'Flexible schema: add new relationship types without migrations',
+  ]}
+  cons={[
+    'Hard to shard: cross-partition edges turn pointer hops into network hops',
+    'Weak at bulk aggregation and full scans compared with columnar warehouses',
+    'Supernodes and unbounded depth can make a single query explode',
+    'Smaller ecosystem, fewer engineers who know Cypher or Gremlin well',
+    'Often a second store next to the system of record, so data must be synced',
+  ]}
+/>
+
+## When to use and when not to
+
+Use a graph database when:
+
+- Queries routinely traverse **3 or more hops** or have **variable depth** (paths of unknown length).
+- The **relationships carry meaning** and properties (weight, time, role).
+- You need **path** answers, not just rows: "how is this account connected to that one?"
+- The domain is highly connected and evolving: knowledge graphs, identity graphs, IAM permissions, supply chains.
+
+Do not use one when:
+
+- Access is mostly by **primary key** or simple filters. A key-value or document store is simpler and faster.
+- The workload is **aggregations over everything** (revenue by month). Use a warehouse, see [Data Warehouses and Lakehouses](#/data-storage/data-warehouses-lakehouses).
+- Relationships are **one or two hops** and well defined. Joins with good indexes in PostgreSQL are fine; recursive CTEs handle occasional hierarchies.
+- You need massive **write throughput** on a graph that cannot be partitioned well.
+
+## Best practices
+
+- **Model for the questions** you will ask. Start from the queries, then decide what is a node, a relationship or a property.
+- **Use specific relationship types** (`:PURCHASED`, `:VIEWED`) instead of a generic `:RELATED` with a type property, so traversals skip irrelevant edges.
+- **Index the anchors**: unique constraints on ids and indexes on the properties you start traversals from.
+- **Bound every traversal**: fixed or maximum depth (`*1..3`), early `WHERE` filters and `LIMIT`.
+- **Watch for supernodes** and design around them before they appear in production.
+- **Keep the system of record elsewhere** if needed, and feed the graph with [Change Data Capture](#/data-storage/change-data-capture) or events.
+- **Profile queries** (`PROFILE` and `EXPLAIN` in Cypher) and look at "db hits" and rows per operator.
+- **Separate OLTP and OLAP**: run heavy algorithms on a replica or a dedicated analytics engine.
+
+## Common pitfalls
+
+- **Using a graph as a general-purpose database** for tables that are not connected, then fighting the tool.
+- **Unbounded variable-length paths** such as `[:KNOWS*]`, which can visit the entire graph.
+- **Cartesian products** from two disconnected `MATCH` patterns in the same query.
+- **Modelling everything as a node**, including values like colours or booleans, which creates artificial supernodes.
+- **Expecting free horizontal scale**: sharding a graph usually costs you query latency.
+- **Forgetting direction**: traversing in both directions doubles the work when only one is meaningful.
+
+## What's new
+
+<Callout type="trend">
+- **GQL is an ISO standard**: ISO/IEC 39075 (Graph Query Language) was published in 2024, the first new ISO database query language since SQL. It is largely based on Cypher, and vendors are converging on it.
+- **SQL/PGQ**: SQL:2023 added property graph queries to SQL, so relational engines can define a graph over existing tables and query it with `MATCH`-style patterns.
+- **GraphRAG**: retrieval-augmented generation that builds a knowledge graph from documents and retrieves connected entities and community summaries, not just similar text chunks. Microsoft published GraphRAG in 2024, and graph vendors now combine graph traversal with [vector search](#/data-storage/vector-databases).
+- **Vector indexes inside graph databases**: Neo4j and others added native vector indexes so similarity search and traversal can run in one query.
+- **Managed graph analytics**: services such as Amazon Neptune Analytics load a graph into memory for fast algorithms without running a cluster yourself.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Graph database', tagline: 'Connections are first-class', points: ['Nodes and typed relationships with properties', 'Each hop is a pointer follow', 'Great for deep and variable-depth traversals', 'Hard to shard, weak at bulk aggregation'] },
+  { title: 'Relational database', tagline: 'Rows and joins', points: ['Tables with foreign keys', 'Each hop is an index join', 'Great for transactions and ad hoc reporting', 'Deep recursive queries get slow and hard to write'] },
+  { title: 'Document database', tagline: 'Aggregates as documents', points: ['Nested JSON per entity', 'Relationships via embedded ids', 'Great for read-by-key and flexible schema', 'Cross-document traversals need many round trips'] },
+]} />
+
+Related: [SQL vs NoSQL](#/data-storage/sql-vs-nosql), [Database Indexing](#/data-storage/db-indexing), [Database Sharding](#/data-storage/database-sharding), [Vector Databases](#/data-storage/vector-databases).
+
+## Analogy
+
+<Callout type="analogy">
+A relational database is a **phone book**: to find who your friend's friends are, you look up each name in the index again, page after page. A graph database is a **paper map with roads drawn on it**: from any town you just follow the roads leading out of it. Following roads is fast no matter how big the country is, but if one town has ten thousand roads, you still have to look at all of them.
+</Callout>
+
+## Interview questions
+
+<QA q="What is index-free adjacency and why does it matter?">
+In a native graph store, each node record holds a direct pointer to its relationships, and each relationship points to its start and end nodes and to the next relationship in the chain. Moving from a node to its neighbours is a pointer dereference, O(1) per hop, instead of an index lookup, O(log n) per hop, as in a relational join.
+
+The consequence: traversal cost depends on the size of the **subgraph visited**, not on the size of the whole database. A 3-hop query on a graph with 10 billion edges costs about the same as on a graph with 10 million edges if the local neighbourhood is the same size.
+</QA>
+
+<QA q="When would you choose a graph database over PostgreSQL?">
+Choose a graph database when queries are **deep or variable-depth traversals** that are central to the product: fraud rings, recommendations over several hops, network impact analysis, permission inheritance, knowledge graphs.
+
+Stay with PostgreSQL when relationships are one or two hops, when most access is by key, when you need strong transactions with other relational data, or when you need heavy aggregations. Recursive CTEs, the `ltree` extension or Apache AGE handle occasional graph queries without a new system. A common design keeps PostgreSQL as the system of record and streams changes into a graph store for the traversal-heavy features.
+</QA>
+
+<QA q="How do you scale a graph database?">
+- **Vertically first**: many graphs fit in memory on one large machine. Add read replicas for read scale; primaries replicate with a consensus protocol.
+- **Partition by domain** when queries rarely cross a boundary (per tenant, per region).
+- **Hash partition by node id** in distributed graph stores (JanusGraph, Neptune, Dgraph). Balanced, but most traversals become cross-partition network hops.
+- **Smarter partitioning** (graph partitioning algorithms, vertex cuts for supernodes) reduces cross-partition edges, at the cost of rebalancing complexity.
+- **Cache hot neighbourhoods** and precompute expensive results (for example "people you may know" computed offline).
+
+The core issue: minimum edge-cut partitioning is NP-hard, so every distributed graph trades query latency for scale.
+</QA>
+
+<QA q="What is a supernode and how do you handle it?">
+A supernode is a node with an enormous number of relationships, such as a celebrity account or a shared IP address. Any traversal that passes through it must consider all of those edges, which kills latency and often adds noise.
+
+Handling options: model very common values as properties instead of nodes, split edges by type and direction so traversals scan only relevant ones, add intermediate bucket nodes (by time or category), limit expansion per node, skip supernodes explicitly in fraud queries, or precompute results that involve them.
+</QA>
+
+<QA q="Property graph or RDF: what is the difference?">
+A **property graph** has nodes and relationships that both carry key-value properties; relationships are typed and directed. It is queried with Cypher, GQL or Gremlin and suits application data.
+
+**RDF** represents everything as subject-predicate-object triples with global identifiers (URIs). It is queried with SPARQL and supports ontologies and inference. It shines when merging data from many sources and publishing linked data. Adding properties to an edge is awkward in classic RDF (it needs reification or RDF-star), which is natural in a property graph.
+</QA>
+
+<QA q="Design a fraud detection feature using a graph.">
+- **Model**: nodes for `Account`, `Card`, `Device`, `Phone`, `Address`, `IP`. Relationships such as `USES`, `HAS_CARD`, `LOGGED_IN_FROM`.
+- **Ingest**: stream signups, logins and payments into the graph via events or CDC from the transactional database.
+- **Online check**: at signup or payment time, run a bounded query (2 to 4 hops) asking whether this account connects to known fraudulent accounts through shared devices, cards or phones. Return a risk score in tens of milliseconds.
+- **Offline analytics**: run connected components and community detection nightly to find rings, and feed features (component size, distance to fraud) into an ML model.
+- **Pitfalls**: shared public IPs and popular devices become supernodes, so exclude or down-weight them.
+</QA>
+
+<QA q="How would you store a social follow graph for a Twitter-like product?">
+For the core follow graph at very large scale, most companies use a **sharded key-value or SQL store** with adjacency lists (followers and following lists per user), plus caching, because the hot queries are one hop: "who do I follow" and "who follows me". Facebook TAO and Twitter's earlier FlockDB are examples.
+
+A graph database becomes useful for the **multi-hop** features (who to follow, mutual connections, community detection), often running on a replica or offline pipeline. The design point: match the store to the query depth, not to the fact that the data looks like a graph. See [News Feed](#/hld-case-studies/news-feed).
+</QA>
+
+<QA q="Why can graph queries be slow even in a graph database?">
+- **Exponential fan-out**: with degree d, depth k visits about d to the power k nodes.
+- **Unbounded variable-length patterns** that walk huge parts of the graph.
+- **Missing anchor index**, so the query starts with a full node scan.
+- **Supernodes** on the path.
+- **Cartesian products** from disconnected patterns.
+- **Cross-partition hops** in distributed graphs.
+
+Fix by profiling the plan, anchoring on indexed properties, bounding depth, filtering early and modelling around supernodes.
+</QA>
+
+<Callout type="key">
+A graph database makes **relationships first-class** and each hop a cheap pointer follow, so deep and variable-depth queries stay fast. In interviews, justify it by query depth (3 or more hops, path questions), mention index-free adjacency, Cypher or GQL, the supernode problem and why graphs are hard to shard, and say what stays in your system of record.
+</Callout>

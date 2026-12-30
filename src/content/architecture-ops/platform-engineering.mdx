@@ -1,0 +1,391 @@
+export const meta = {
+  title: 'Platform Engineering',
+  summary: 'Build an internal developer platform that turns infrastructure, CI/CD and operations into self-service golden paths, run like a product for your own engineers.',
+  level: 'Intermediate',
+  tags: ['internal developer platform', 'IDP', 'golden path', 'Backstage', 'self-service', 'platform as product', 'DORA', 'Team Topologies', 'Crossplane'],
+  order: 15,
+};
+
+<Callout type="tldr">
+**Platform engineering** is the discipline of building and running an **internal developer platform (IDP)**: a curated set of self-service tools, templates and APIs that let product teams create, deploy and operate services without filing tickets or becoming Kubernetes experts. The platform offers **golden paths** (opinionated, supported ways to do common tasks), is treated as a **product** with developers as customers, and is judged by outcomes such as **DORA metrics**, onboarding time and developer satisfaction.
+</Callout>
+
+## Definition
+
+- **Platform engineering**: designing, building and maintaining a shared platform that reduces the **cognitive load** on application teams by abstracting infrastructure and operational concerns behind self-service interfaces.
+- **Internal developer platform (IDP)**: the sum of tools, workflows, APIs and documentation that the platform team provides. It is not one product; it is the integrated layer on top of cloud, Kubernetes, CI/CD, observability and security tooling.
+- **Internal developer portal**: the user interface of the platform (for example **Backstage**). It shows the service catalog, templates, docs and scorecards. The portal is part of the platform, not the platform itself.
+- **Golden path** (Spotify's term; Netflix calls it the **paved road**): the opinionated, well-supported way to build a common kind of thing, such as a new HTTP service, with CI, security scanning, observability and deployment already wired in.
+- **Platform as a product**: the platform team runs the platform like a product team: user research, a roadmap, documentation, SLOs and adoption metrics, rather than as a ticket queue.
+
+## Why it matters
+
+As organisations adopt microservices, Kubernetes, cloud services, infrastructure as code and supply-chain security, the number of things a product engineer must know grows faster than any one person can keep up with. "You build it, you run it" without support turns into "you build it, you also learn 14 tools".
+
+- **Cognitive load**: developers spend time on YAML, IAM policies and pipeline plumbing instead of features.
+- **Inconsistency**: every team builds its own pipeline and Terraform modules, so security fixes and upgrades have to be done 50 times.
+- **Ticket-ops bottleneck**: central ops teams that provision everything by ticket become the slowest step in delivery.
+- **Compliance and security**: baking controls into the golden path (signed images, SBOMs, least-privilege IAM, encryption) is far more reliable than auditing each team afterwards.
+- **Onboarding**: a new engineer should be able to ship to production in days, not weeks.
+
+The goal is not to take control away from teams. It is to make the **right way the easy way**.
+
+## How it works
+
+### Layers of an internal developer platform
+
+```mermaid
+%% An IDP sits between developers and the raw infrastructure
+flowchart TB
+  DEV([Product developers]) --> UI["Developer portal · Backstage"]
+  DEV --> CLI["CLI / API / Git"]
+  UI --> ORCH["Platform orchestration · templates, workflows, APIs"]
+  CLI --> ORCH
+  ORCH --> CICD["CI/CD · GitHub Actions, Argo CD"]
+  ORCH --> INFRA["Infra provisioning · Terraform, Crossplane"]
+  ORCH --> OBS["Observability · OTel, Grafana"]
+  ORCH --> SEC["Security · secrets, policy, scanning"]
+  CICD --> RUN[("Runtime · Kubernetes, cloud services")]
+  INFRA --> RUN
+  OBS --> RUN
+  SEC --> RUN
+```
+
+The CNCF Platforms white paper describes the same idea as a set of **platform capabilities** (provisioning, environments, CI/CD, observability, secrets, identity, messaging, data) exposed through consistent **interfaces** (portal, CLI, APIs, templates, docs). A typical IDP is assembled from these parts:
+
+| Layer | Purpose | Example tools |
+| --- | --- | --- |
+| Developer portal | Single pane: catalog, templates, docs, scorecards | Backstage, Port, Cortex, OpsLevel |
+| Service catalog | Who owns what, dependencies, links to runbooks and dashboards | Backstage Software Catalog |
+| Scaffolding | Create new services and resources from golden-path templates | Backstage Software Templates, Cookiecutter |
+| Infrastructure APIs | Declarative, self-service resources (databases, queues, buckets) | Crossplane, Terraform modules, Kratix |
+| Delivery | Build, test, sign, deploy, progressive rollout | GitHub Actions, GitLab CI, Argo CD, Flux, Argo Rollouts |
+| Runtime | Where workloads run | Kubernetes, serverless, managed PaaS |
+| Policy and security | Guardrails enforced automatically | OPA Gatekeeper, Kyverno, Vault, Sigstore |
+| Observability | Default dashboards, alerts and SLOs per service | OpenTelemetry, Prometheus, Grafana |
+
+### Golden paths
+
+A golden path is an end-to-end, supported route for a common job, not just a template file. A good one covers:
+
+1. **Create**: a template generates a repo with code skeleton, Dockerfile, tests, CI pipeline and catalog entry.
+2. **Provision**: the service declares what it needs (a PostgreSQL database, a Kafka topic) and the platform creates it with sane defaults.
+3. **Deploy**: GitOps manifests and a progressive delivery strategy are already present.
+4. **Operate**: logs, metrics and traces flow by default, with a starter dashboard and SLO-based alerts.
+5. **Evolve**: the platform team can push upgrades (base images, library versions) across all services that use the path.
+
+Golden paths are **optional but attractive**. Teams can step off the path when they have a real reason, but they then own the extra work. If most teams avoid the path, the path is wrong, not the teams.
+
+### Self-service through declarative APIs
+
+Self-service does not mean "everyone gets admin on the AWS console". It means developers ask for **abstract resources** and the platform turns them into compliant infrastructure. With Crossplane, the platform team publishes a composite resource and developers request it with a short manifest:
+
+```yaml
+# What a product team writes: an abstract, opinionated database claim
+apiVersion: platform.example.com/v1alpha1
+kind: PostgresDatabase
+metadata:
+  name: orders-db
+  namespace: team-orders
+spec:
+  size: small            # platform maps this to instance class, storage, IOPS
+  version: "16"
+  backups: daily
+  writeConnectionSecretToRef:
+    name: orders-db-conn # credentials land here as a Kubernetes Secret
+```
+
+Behind it, a Composition owned by the platform team creates the RDS or Cloud SQL instance, subnet group, parameter group, encryption key, backup policy and monitoring, all with the organisation's standards applied. Developers get a stable interface; the platform team can change the implementation underneath.
+
+### The service catalog
+
+The catalog answers "what exists, who owns it, and how does it fit together". In Backstage each component describes itself in a file in its own repo:
+
+```yaml
+# catalog-info.yaml at the root of the repository
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: orders-service
+  description: Creates and tracks customer orders
+  annotations:
+    github.com/project-slug: example/orders-service
+    backstage.io/techdocs-ref: dir:.
+  tags: [java, grpc]
+spec:
+  type: service
+  lifecycle: production
+  owner: team-orders
+  system: checkout
+  providesApis: [orders-api]
+  dependsOn: [resource:orders-db]
+```
+
+With ownership in the catalog, incident tooling can page the right team, scorecards can show which services lack an SLO, and migrations can be tracked across the whole estate.
+
+### End-to-end: a new service in under an hour
+
+```mermaid
+%% Self-service creation of a new service through the portal
+sequenceDiagram
+  autonumber
+  participant D as Developer
+  participant P as Backstage portal
+  participant G as GitHub
+  participant CI as CI pipeline
+  participant X as Crossplane
+  participant A as Argo CD
+  D->>P: choose Java gRPC service template
+  P->>G: create repo from skeleton + catalog-info.yaml
+  P->>G: open PR in GitOps repo with manifests
+  G->>CI: first build, tests, scan, sign image
+  CI-->>G: image pushed by digest
+  A->>G: detect merged manifests
+  A->>X: apply PostgresDatabase claim
+  X-->>A: database ready, secret written
+  A-->>D: service running in dev, links in portal
+```
+
+Here is the same flow step by step, including a policy guardrail catching a mistake before it reaches production.
+
+<Walkthrough
+  title="Golden path: from template to running service"
+  height={380}
+  nodes={[
+    { id: 'dev', label: 'Developer', sub: 'team-orders', x: 9, y: 18, kind: 'user' },
+    { id: 'portal', label: 'Backstage', sub: 'scaffolder', x: 38, y: 18, kind: 'service' },
+    { id: 'git', label: 'GitHub', sub: 'app + GitOps repos', x: 70, y: 18, kind: 'external' },
+    { id: 'ci', label: 'CI pipeline', sub: 'build, scan, sign', x: 92, y: 55, kind: 'worker' },
+    { id: 'argo', label: 'Argo CD', sub: 'GitOps controller', x: 62, y: 84, kind: 'worker' },
+    { id: 'policy', label: 'Kyverno', sub: 'admission policy', x: 34, y: 84, kind: 'lb' },
+    { id: 'xp', label: 'Crossplane', sub: 'PostgresDatabase', x: 9, y: 62, kind: 'db' },
+  ]}
+  steps={[
+    { from: 'dev', to: 'portal', label: 'template: java-grpc-service', detail: 'The developer fills in a form: name, owner team, system, and whether a database is needed. No tickets, no YAML from scratch.' },
+    { from: 'portal', to: 'git', label: 'create repo + catalog-info.yaml', detail: 'The scaffolder renders the skeleton, Dockerfile, CI workflow and catalog file, then registers the component in the catalog with its owner.' },
+    { from: 'git', to: 'ci', label: 'push triggers first build', detail: 'The shared, versioned CI workflow runs tests, SAST and dependency scans, builds the image, signs it and attaches an SBOM.' },
+    { from: 'ci', to: 'git', label: 'bump image digest in GitOps repo', tone: 'ok', detail: 'CI never touches the cluster directly. It commits the new digest, and the cluster pulls the change.' },
+    { from: 'argo', to: 'policy', label: 'apply Deployment', detail: 'Argo CD syncs the manifests. Every object passes through admission control on the way into the cluster.' },
+    { from: 'policy', to: 'argo', label: 'denied: no resource limits', tone: 'bad', detail: 'An early edit removed CPU and memory limits. The platform policy rejects it with a message that links to the docs, instead of letting a noisy neighbour reach production.' },
+    { from: 'argo', to: 'xp', label: 'PostgresDatabase size small', detail: 'After the fix is merged, the database claim is applied. Crossplane creates an encrypted, backed-up instance with the standard parameter group.' },
+    { from: 'xp', to: 'argo', label: 'secret orders-db-conn ready', tone: 'ok', detail: 'Credentials are written to a Secret the pod mounts. The developer never sees or copies the password.' },
+    { from: 'argo', to: 'dev', label: 'Healthy: dashboards + SLO linked', tone: 'ok', detail: 'The service runs in dev with default telemetry. The portal page shows deploys, dashboards, alerts and the owning team.' },
+  ]}
+/>
+
+### Platform as a product
+
+The difference between a platform and a pile of shared scripts is product thinking:
+
+- **Know the users**: interview developers, watch them onboard, measure where they get stuck.
+- **Thinnest viable platform** (from Team Topologies): start with the smallest useful layer, even a well-written wiki page and a few templates, and grow it based on demand.
+- **Roadmap and versioning**: publish what is coming, deprecate with notice, version templates and APIs.
+- **Documentation and support**: a platform without docs pushes the load back onto a support channel.
+- **SLOs for the platform**: CI queue time, deploy success rate, portal availability. The platform is production for its users.
+- **Adoption is earned, not mandated**: if teams must be forced onto the platform, it is not yet better than the alternative.
+
+### Team Topologies view
+
+Team Topologies (Skelton and Pais) defines four team types. Platform engineering maps onto them directly:
+
+| Team type | Role | Relation to the platform |
+| --- | --- | --- |
+| Stream-aligned | Delivers features for a product or user journey | Main customer of the platform, consumes it "as a service" |
+| Platform | Builds internal services that reduce load on stream-aligned teams | Owns the IDP |
+| Enabling | Coaches teams on new practices for a limited time | Helps teams adopt golden paths |
+| Complicated-subsystem | Owns a part that needs deep specialist knowledge | May be offered through the platform (for example a video codec library) |
+
+## Measuring success
+
+You cannot claim a platform is working without data. Common measures:
+
+- **DORA metrics**: deployment frequency, lead time for changes, change failure rate and time to restore service. DORA's 2023 report renamed the last one **failed deployment recovery time** to focus on deploy-caused failures.
+- **Developer experience**: survey-based measures such as the **SPACE** framework (satisfaction, performance, activity, communication, efficiency) and the **DevEx** framework (feedback loops, cognitive load, flow state).
+- **Platform-specific**: time to first deploy for a new hire, time to create a new service, percentage of services on the golden path, ticket volume to ops, number of manual steps left.
+- **Business and risk**: share of services with SLOs, critical CVEs fixed within target, cost per service.
+
+<KeyNumbers items={[
+  { value: '4', label: 'DORA key metrics: 2 for throughput, 2 for stability' },
+  { value: 'On demand', label: 'Elite deployment frequency: multiple deploys per day' },
+  { value: 'Under 1 day', label: 'Elite lead time from commit to production' },
+  { value: 'Under 1 hour', label: 'Elite time to restore service' },
+]} />
+
+Avoid turning these into targets for individual teams: when deployment frequency becomes a KPI, people split deploys to game it. Use them to find bottlenecks.
+
+## Variants and maturity
+
+```mermaid
+%% Typical evolution of internal platforms
+stateDiagram-v2
+  [*] --> TicketOps
+  TicketOps: Ticket ops · central team provisions by request
+  SharedScripts: Shared scripts · wikis, modules, copy-paste pipelines
+  Golden: Golden paths · templates and self-service for common cases
+  Product: Platform as product · APIs, portal, SLOs, roadmap
+  TicketOps --> SharedScripts
+  SharedScripts --> Golden
+  Golden --> Product
+  Product --> Golden: scope too broad, refocus
+```
+
+Common shapes of a platform:
+
+- **PaaS-style**: developers push code, the platform handles everything (Heroku-like experience, Cloud Foundry, Google Cloud Run behind an internal wrapper). Simplest for users, least flexible.
+- **Kubernetes-based IDP**: Kubernetes as the substrate, with templates, GitOps and Crossplane or Terraform modules on top. Most common in large organisations.
+- **Portal-first**: start with Backstage as a catalog and docs hub, then add self-service actions gradually.
+- **Workload specification**: developers describe their workload once in a platform-neutral format (for example **Score**, a CNCF sandbox project) and the platform translates it to Compose, Kubernetes or Helm.
+
+## Advantages and disadvantages
+
+<ProsCons
+  pros={[
+    'Lower cognitive load: developers focus on product code, not infrastructure plumbing',
+    'Consistency: security, compliance and observability are built into every service by default',
+    'Faster onboarding and new-service creation, from weeks to hours',
+    'Upgrades and fixes can be rolled out once, across all services on the golden path',
+    'Removes ticket-based bottlenecks through self-service',
+  ]}
+  cons={[
+    'Significant investment: a dedicated team and ongoing maintenance',
+    'Risk of building a platform nobody wants if user needs are not researched',
+    'Abstractions leak: when something breaks, teams may lack the skills to debug underneath',
+    'A rigid platform slows teams with unusual needs and pushes them to shadow IT',
+    'Portal tools like Backstage need real engineering effort to customise and keep current',
+  ]}
+/>
+
+## When to use it
+
+- **Use it** when you have many teams (often cited as roughly 10 or more, or 50 plus engineers) repeating the same infrastructure work, inconsistent pipelines, slow onboarding, or a central ops team drowning in tickets.
+- **Use it** when compliance requirements (SOC 2, PCI DSS, regulated industries) need consistent controls across all services.
+- **Do not start with it** in a small startup with one or two teams. A managed PaaS and a handful of conventions give most of the benefit without a platform team.
+- **Do not** create a platform team just to rename the ops team. If it still works from tickets, nothing has changed.
+
+## Best practices
+
+- **Start from developer pain**, measured through surveys and observation, not from a tool you want to try.
+- **Build the thinnest viable platform** and iterate. Ship one golden path end to end before adding a second.
+- **Prefer composition over invention**: integrate managed services and open-source tools, write glue, avoid building your own orchestrator.
+- **Everything as code and through Git**: templates, policies and infrastructure definitions are versioned and reviewed.
+- **Guardrails, not gates**: enforce policies automatically with clear error messages and docs links, rather than manual approvals.
+- **Keep escape hatches**: allow teams to go off the path, but make the trade-off visible.
+- **Own ownership data**: a catalog where every service has an owner is the foundation for incidents, security and cost.
+- **Measure and publish** platform SLOs and adoption. Treat breaking changes like a public API would.
+- Link to and reuse existing practices: [Infrastructure as Code](#/architecture-ops/infrastructure-as-code), [Deployment Strategies](#/architecture-ops/deployment-strategies), [Containers and Kubernetes](#/architecture-ops/containers-kubernetes), [Monitoring](#/architecture-ops/monitoring) and [SLOs and error budgets](#/architecture-ops/slo-error-budgets).
+
+## Common pitfalls
+
+- **Building in isolation**: a platform team that spends a year on a "v1" without users usually ships the wrong thing.
+- **Portal without platform**: installing Backstage with an empty catalog and no self-service actions adds a website, not capability.
+- **Mandating adoption** before the path is better than what teams already have.
+- **Over-abstraction**: hiding Kubernetes so completely that nobody can debug a failing pod.
+- **Template rot**: scaffolding that generates code once and is never updated. Prefer shared, versioned pipeline steps and libraries that can be upgraded centrally.
+- **No ownership of cost**: self-service without quotas and cost visibility leads to forgotten, expensive resources. See [FinOps](#/architecture-ops/finops-cost).
+- **Measuring activity** (number of templates, portal page views) instead of outcomes (lead time, onboarding time, satisfaction).
+
+## Real-world examples
+
+<Callout type="example">
+- **Spotify** built **Backstage** internally to tame hundreds of microservices and thousands of components, then open-sourced it in 2020 and donated it to the CNCF, where it is one of the most widely adopted projects in the platform space.
+- **Netflix** popularised the **paved road**: a supported set of libraries, tools and deployment paths (including Spinnaker) that teams are encouraged, but not forced, to use.
+- **Red Hat Developer Hub** and **Spotify Portal for Backstage** are commercial products built on Backstage, a sign of how standard the portal pattern has become.
+- **Mercado Libre**, **Zalando** and many large banks have described internal platforms that let teams create production-ready services from templates in minutes, with compliance controls applied automatically.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Platform engineering went mainstream**: Gartner predicted that by 2026, 80% of large software engineering organisations would have platform teams, and CNCF published a Platforms white paper and a Platform Engineering Maturity Model in 2023.
+- **DORA research on platforms**: the 2024 DORA report studied internal platforms directly and found they can raise developer productivity, while poorly designed ones can hurt throughput and stability. The lesson: user-centred design matters more than the tooling.
+- **AI on the golden path**: platforms increasingly offer AI coding assistants, model gateways and approved LLM access as platform capabilities, with the platform handling credentials, cost limits and data policies.
+- **Declarative platform APIs**: Crossplane compositions, Kratix promises and workload specs such as Score push platforms toward "platform as an API", with the portal as just one client.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'DevOps', tagline: 'Culture and practices', points: ['Breaks down walls between development and operations', 'You build it, you run it', 'Not a team or a product', 'Platform engineering is one way to make DevOps scale'] },
+  { title: 'SRE', tagline: 'Reliability as engineering', points: ['Owns reliability of production services', 'SLOs, error budgets, toil reduction, incident response', 'Often a consumer and contributor to the platform', 'Focus is the running system, not developer workflow'] },
+  { title: 'Platform engineering', tagline: 'Product for developers', points: ['Builds the internal developer platform', 'Self-service golden paths, catalog, templates', 'Measured by developer outcomes and adoption', 'Reduces cognitive load across many teams'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+An internal developer platform is like a **well-run shared kitchen** in a food hall. Each restaurant (product team) cooks its own menu, but nobody installs their own gas lines, fire suppression or health inspections. The kitchen operator (platform team) provides standard stations, pre-approved suppliers and a clear process for opening a new stall. A chef who needs a wood-fired oven can still ask for one, but the standard station is ready on day one and already passes inspection.
+</Callout>
+
+## Interview questions
+
+<QA q="What is platform engineering and how is it different from DevOps?">
+**DevOps** is a culture and set of practices: development and operations collaborate, automate delivery and share responsibility for production. **Platform engineering** is a concrete way to make that work at scale: a dedicated team builds an internal developer platform that gives product teams self-service access to infrastructure, CI/CD, observability and security, through golden paths.
+
+DevOps on its own can push too much operational knowledge onto every team. Platform engineering keeps "you build it, you run it" but makes the running part easier by providing well-designed, supported building blocks.
+</QA>
+
+<QA q="What is a golden path, and how do you stop it becoming a golden cage?">
+A golden path is an opinionated, supported, end-to-end way to do a common task, such as creating a new HTTP service, with CI, scanning, deployment and observability included.
+
+To avoid a cage:
+
+- Make the path **optional but clearly better**, so adoption is pulled, not pushed.
+- Provide **escape hatches**: teams can replace components (a different database, custom pipeline steps) and take ownership of that part.
+- **Listen to teams that leave the path**; their reasons show where the path is missing capabilities.
+- Keep the path **composable** (shared pipeline steps, libraries, modules) rather than a single monolithic template.
+</QA>
+
+<QA q="What is Backstage and what are its main features?">
+Backstage is an open-source framework for building developer portals, created by Spotify and now a CNCF project. Core features:
+
+- **Software Catalog**: every component, API, resource, system and owner, described in `catalog-info.yaml` files stored in each repo.
+- **Software Templates** (scaffolder): forms that create repos, PRs and resources from golden-path templates.
+- **TechDocs**: docs-as-code, rendered from Markdown in each repo.
+- **Plugins**: a large ecosystem integrating CI, Kubernetes, cloud costs, incidents, security scanners and more.
+
+It is a framework, not a finished product. Teams must host it, write or configure plugins and keep it updated, which is why commercial distributions exist.
+</QA>
+
+<QA q="How would you measure whether a platform is successful?">
+Combine delivery, experience and adoption metrics:
+
+- **DORA**: deployment frequency, lead time, change failure rate, recovery time. Compare teams before and after adoption.
+- **Developer experience surveys** (SPACE, DevEx): perceived cognitive load, satisfaction, feedback loop speed.
+- **Platform-specific**: time to first production deploy for new hires, time to create a new service, percentage of services on golden paths, ops ticket volume.
+- **Platform reliability**: CI queue time, deploy success rate, portal uptime, all with SLOs.
+
+Avoid vanity metrics like number of templates, and do not turn DORA metrics into per-team targets.
+</QA>
+
+<QA q="How would you design self-service database provisioning?">
+Expose an **abstract, declarative API** rather than raw cloud access. For example, a `PostgresDatabase` resource with a few fields (size, version, backup policy) that a team commits to Git.
+
+- A controller such as **Crossplane** (or a Terraform module run by a pipeline) maps the request to the real cloud resources, applying encryption, networking, backups, monitoring and tagging standards.
+- **Credentials** are generated and delivered as secrets, never handed to humans.
+- **Policy** (OPA or Kyverno) enforces quotas, allowed sizes and regions.
+- **Cost and ownership** tags come from the catalog, so every database has an owner.
+- **Day-2 operations**: upgrades, scaling and deletion follow the same declarative path, with deletion protection for production.
+</QA>
+
+<QA q="What is the difference between an internal developer platform and a developer portal?">
+The **platform** is the capability: APIs, automation, templates, pipelines, infrastructure abstractions and the team that runs them. The **portal** is one interface to that capability, a website showing the catalog, docs and self-service actions. You can have a platform used only through Git and a CLI, and you can install a portal with nothing behind it. A useful platform usually offers several interfaces (portal, CLI, API, Git) over the same underlying capabilities.
+</QA>
+
+<QA q="When should a company not invest in a platform team?">
+When it is small: one to a few teams can share conventions and use a managed PaaS or serverless without a dedicated platform. Also when there is no clear, repeated pain (each team's needs are genuinely different), or when leadership expects the platform team to simply take over operations tickets. A platform team makes sense when many teams repeat the same infrastructure work and the cost of that duplication, inconsistency and slow onboarding exceeds the cost of a few engineers building shared capabilities.
+</QA>
+
+<QA q="What does platform as a product mean in practice?">
+It means the platform team behaves like a product team whose customers are internal developers:
+
+- **User research**: interviews, surveys, onboarding observation.
+- **Product management**: a roadmap, prioritisation by impact, clear scope.
+- **Thinnest viable platform**: start small, deliver value early, iterate.
+- **Docs, support and versioning**: changes are announced, breaking changes deprecated with notice.
+- **Success metrics** based on adoption and outcomes, and **SLOs** for platform services.
+- **Voluntary adoption** as the main signal that the platform is better than alternatives.
+</QA>
+
+<Callout type="key">
+Platform engineering turns infrastructure and operations into **self-service golden paths**, run as a **product** for developers. In interviews, describe the layers (portal, catalog, templates, infra APIs, delivery, observability, policy), explain how a new service goes from template to production, stress **guardrails over gates** and **escape hatches**, and measure success with **DORA**, developer experience and adoption rather than tool counts.
+</Callout>

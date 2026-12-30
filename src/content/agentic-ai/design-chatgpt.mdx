@@ -1,0 +1,550 @@
+export const meta = {
+  title: 'Design a ChatGPT-style Assistant',
+  summary: 'A full system design for a consumer AI assistant at 100M+ user scale: streaming over SSE, conversation storage, context assembly, model routing, GPU capacity and queueing, tiered rate limits, tools, file uploads, memory, safety and multi-region serving.',
+  level: 'Advanced',
+  tags: ['HLD', 'ChatGPT', 'LLM serving', 'SSE', 'streaming', 'context window', 'model routing', 'GPU scheduling', 'rate limiting', 'memory', 'safety', 'multi-region'],
+  order: 10,
+};
+
+<Callout type="tldr">
+A ChatGPT-style assistant is a **chat product on top of a scarce, expensive resource: GPUs**. The request path is: authenticate, check the tier's **token-based rate limit**, load the conversation, **assemble context** (system prompt, memory, history, files, tool results) within the context window, **route** to a model, wait in a **priority queue** for GPU capacity, and **stream tokens back over SSE** while persisting the message. Conversations live in a sharded store keyed by user. The hard parts are **GPU capacity planning and admission control**, **long-lived streaming connections** at hundreds of thousands of concurrent streams, **context management**, a **tool-calling loop** with sandboxes, and a **safety layer** that does not ruin latency.
+</Callout>
+
+## Definition
+
+A **ChatGPT-style assistant** is a multi-turn conversational product (ChatGPT, Gemini, Claude.ai, Microsoft Copilot are well-known examples) where users send messages and receive model-generated replies that stream in token by token. Beyond plain chat it offers tools (web search, code execution, image generation), file and image uploads, persistent memory across conversations, and paid tiers with higher limits and stronger models. OpenAI has publicly reported hundreds of millions of weekly users for ChatGPT, so "100M+ users" is a realistic design target.
+
+This page designs the **product and serving platform**, not model training. Model internals are in [How LLMs Work](#/ai-llm/how-llms-work) and serving internals in [LLM Inference Serving](#/ai-llm/llm-inference-serving).
+
+## Step 1: Requirements
+
+### Functional
+
+- Create conversations, send a message, receive a **streamed** reply; stop generation mid-stream.
+- List, rename, search, share and delete conversations; regenerate or edit a previous message (branching).
+- **Model choice**: an automatic default plus a picker for paid tiers.
+- **Tools**: web search with citations, code execution in a sandbox, image generation.
+- **File uploads**: PDFs, documents, spreadsheets and images used as context.
+- **Memory**: the assistant can remember user facts across conversations; users can view and delete them.
+- **Tiers**: free, paid and enterprise with different models, limits and data policies.
+
+### Non-functional
+
+- **Time to first token** p50 under about 1 s and p99 under a few seconds for the default model under normal load.
+- **Streaming smoothness**: steady token flow, faster than reading speed.
+- **Availability** 99.9% or better for chat; degrade (smaller model, queue, disable tools) rather than fail.
+- **Durability**: a message the user saw must not disappear from history.
+- **Fairness and cost control**: free users must not starve paid users; abuse must not exhaust GPUs.
+- **Safety and privacy**: moderation of inputs and outputs, enterprise data not used for training, data residency options, deletion honoured.
+- Global users with low latency.
+
+### Out of scope
+
+Training and fine-tuning models, the voice pipeline in depth (see [Multimodal and Voice](#/ai-llm/multimodal-voice)), billing internals, and the developer API product (similar platform, different front door).
+
+## Step 2: Estimates
+
+Assumptions: 100M daily active users, 10 messages per user per day, average assembled context 2,000 input tokens per message (history plus system prompt plus memory), average reply 500 output tokens, average generation time about 15 s, peak at 3x average.
+
+| Quantity | Calculation | Result |
+| --- | --- | --- |
+| Messages per day | 100M x 10 | 1B |
+| Average message rate | 1B / 86,400 | about 11.6K per second, peak about 35K |
+| Output tokens per second | 11.6K x 500 | about 5.8M per second average, about 17M at peak |
+| Input (prefill) tokens per second | 11.6K x 2,000 | about 23M per second average |
+| Concurrent streams | 11.6K/s x 15 s | about 175K average, about 500K at peak |
+| GPUs for decode | assume 1,500 output tokens per second per GPU for a large model with batching | about 3.9K average, about 12K at peak, before headroom and prefill |
+| Message storage | 1B x about 2 KB with metadata | about 2 TB per day, about 730 TB per year before replication |
+| File uploads | 2% of messages x 1 MB | about 20 TB per day to object storage |
+
+The GPU number is the one to discuss: throughput per GPU varies by an order of magnitude with model size, quantization, batch size and hardware, so state it as an assumption. The conclusion is robust: **thousands to tens of thousands of GPUs**, which is why routing, caching and admission control matter more than anything in the web tier.
+
+<KeyNumbers items={[
+  { value: '~12K/s', label: 'average messages (1B per day), about 35K at peak' },
+  { value: '~6M/s', label: 'output tokens generated on average' },
+  { value: '~500K', label: 'concurrent SSE streams at peak' },
+  { value: '10K+', label: 'GPUs at peak under the stated assumptions' },
+  { value: '~2 TB/day', label: 'new conversation data before replication' },
+]} />
+
+## Step 3: API design
+
+```http
+POST /v1/conversations
+201 Created
+{ "conversationId": "c_8f2", "title": null }
+
+POST /v1/conversations/c_8f2/messages
+Authorization: Bearer <token>
+Accept: text/event-stream
+Idempotency-Key: 4c1e-...
+{ "parentMessageId": "m_101",
+  "content": [{ "type": "text", "text": "Summarise the attached PDF" },
+              { "type": "file", "fileId": "f_77" }],
+  "model": "auto",
+  "tools": ["web_search", "code"] }
+
+200 OK
+Content-Type: text/event-stream
+
+event: message.created
+data: {"messageId":"m_102","model":"model-large-2026-10"}
+
+event: delta
+data: {"text":"The report argues"}
+
+event: done
+data: {"finishReason":"stop","usage":{"input":2140,"output":486}}
+
+POST /v1/conversations/c_8f2/messages/m_102/stop
+GET  /v1/conversations?cursor=...
+GET  /v1/conversations/c_8f2            (messages tree)
+POST /v1/files                          (presigned upload URL)
+GET  /v1/memories     DELETE /v1/memories/{id}
+```
+
+Design notes:
+
+- **SSE over HTTP** fits one-way token streaming, works through proxies and CDNs, and is what the major LLM APIs use for streaming. [WebSockets](#/communication/websockets) are an option for voice or full-duplex features.
+- `parentMessageId` makes the conversation a **tree**, so edits and regenerations create branches instead of overwriting.
+- **Idempotency-Key** prevents a retried POST (flaky mobile network) from generating twice and being billed twice.
+- **Resumable streams**: SSE `id:` fields per event let a client reconnect with `Last-Event-ID` and resume from a buffered position.
+
+## Step 4: Data model
+
+```mermaid
+%% Core entities for conversations, memory and files
+erDiagram
+  USER ||--o{ CONVERSATION : "owns"
+  CONVERSATION ||--o{ MESSAGE : "contains"
+  MESSAGE ||--o{ MESSAGE : "parent of"
+  USER ||--o{ MEMORY : "has"
+  USER ||--o{ FILE : "uploads"
+  MESSAGE }o--o{ FILE : "attaches"
+  USER {
+    string user_id
+    string tier
+    string region
+    string data_policy
+  }
+  CONVERSATION {
+    string conversation_id
+    string user_id
+    string title
+    string current_leaf_id
+    timestamp updated_at
+  }
+  MESSAGE {
+    string message_id
+    string conversation_id
+    string parent_id
+    string role
+    json content
+    string model
+    int input_tokens
+    int output_tokens
+  }
+  FILE {
+    string file_id
+    string object_key
+    string status
+    string extracted_text_key
+  }
+  MEMORY {
+    string memory_id
+    string text
+    vector embedding
+    timestamp created_at
+  }
+```
+
+| Data | Store | Key and reason |
+| --- | --- | --- |
+| Conversations and messages | Wide-column or sharded relational (Cassandra, ScyllaDB, DynamoDB, Vitess, CockroachDB) | Partition by `user_id`, cluster by conversation and time: "list my chats" and "load this chat" are single-partition reads |
+| Files | Object storage plus metadata table | Large blobs, presigned uploads |
+| Extracted file chunks | Vector index per user or per conversation | Retrieval over long documents |
+| Memories | Small table plus embeddings per user | Few hundred items per user, loaded or searched per request |
+| Rate-limit counters | Redis cluster | Sub-millisecond atomic increments |
+| Conversation search | Search index (OpenSearch) per user shard | Full-text search over own history |
+| Usage events | Kafka to a warehouse | Billing, analytics, abuse detection |
+
+Messages are append-only. A partially streamed assistant message is written with status `streaming`, updated in chunks, and finalised with `complete` or `stopped`, so a crash never leaves a message the user saw but history lacks.
+
+## Step 5: Context assembly
+
+Every turn, the orchestrator builds the prompt from many sources and must fit it in the model's context window and the cost budget.
+
+```mermaid
+%% Building the prompt for one turn
+flowchart LR
+  SYS["System prompt · versioned"] --> ASM["Context assembler"]
+  MEM["Relevant memories"] --> ASM
+  HIST["Conversation history · active branch"] --> ASM
+  SUM["Rolling summary of old turns"] --> ASM
+  FILES["File chunks · retrieved"] --> ASM
+  TOOLS["Tool schemas · enabled tools"] --> ASM
+  ASM --> BUDGET{"Fits token budget?"}
+  BUDGET -- yes --> OUT["Final prompt"]
+  BUDGET -- no --> TRIM["Trim: summarise, drop old turns, fewer chunks"]
+  TRIM --> ASM
+```
+
+Rules of thumb:
+
+- **Order for cache reuse**: stable parts first (system prompt, tool schemas, memory), then history, then the new message. Inference engines and providers reuse the **KV cache for a shared prefix**, so keeping the prefix stable across turns cuts time to first token and cost substantially. See [Tokens, Context and Sampling](#/ai-llm/tokens-context-sampling).
+- **History**: walk the active branch from leaf to root, include recent turns verbatim, and replace older ones with a **rolling summary** generated asynchronously after each turn.
+- **Files**: small files go in whole; large ones are chunked, embedded and retrieved per question, as in [RAG](#/ai-llm/rag).
+- **Reserve output budget**: context window minus max output tokens is the input budget.
+- **Tokenize once** with the target model's tokenizer; different models count differently.
+
+## Step 6: Model routing
+
+Not every message needs the biggest model. A **router** chooses per request:
+
+- **Tier entitlements**: which models this user may use and how much of each.
+- **Request difficulty**: a lightweight classifier (or heuristics: length, attachments, code, math) picks a fast small model, a large model, or a slower reasoning model.
+- **Capacity**: current queue depth and GPU availability per model pool and region; under pressure, free-tier "auto" traffic is downgraded first.
+- **Features**: vision inputs need a multimodal model; long files need a long-context model.
+- **Experiments**: a share of traffic goes to a candidate model version, with sticky bucketing.
+
+Routing lives in an internal [LLM Gateway](#/agentic-ai/llm-gateway) that also handles fallbacks, retries and token accounting.
+
+## Step 7: GPU capacity, batching and queueing
+
+This is the deep-dive interviewers push hardest on.
+
+### How inference servers use GPUs
+
+- **Prefill** processes all input tokens in parallel (compute-bound); **decode** generates one token at a time per sequence (memory-bandwidth-bound).
+- **Continuous batching** (vLLM, TensorRT-LLM, SGLang, TGI) adds and removes sequences from the running batch every step, so the GPU stays busy and short requests are not stuck behind long ones.
+- **KV cache** memory per sequence grows with context length; it, not compute, usually limits how many concurrent sequences a GPU holds. Paged KV memory (PagedAttention in vLLM) reduces fragmentation.
+- **Prefix caching** reuses KV for repeated system prompts and earlier turns.
+- **Disaggregated prefill and decode** on separate GPU pools is used at large scale so long prompts do not stall token streaming.
+- **Speculative decoding** and quantization raise tokens per second per GPU.
+
+### Admission control and queues
+
+```mermaid
+%% Priority admission in front of GPU pools
+flowchart TB
+  REQ["Incoming generation"] --> RL{"Tier rate limit OK?"}
+  RL -- no --> R429["429 with retry-after or downgrade"]
+  RL -- yes --> Q{"Priority queue per model pool"}
+  Q --> P0["P0 · enterprise and paid"]
+  Q --> P1["P1 · free interactive"]
+  Q --> P2["P2 · batch and background"]
+  P0 --> SCHED["Scheduler · KV-cache aware"]
+  P1 --> SCHED
+  P2 --> SCHED
+  SCHED --> POOL1["GPU pool · model-large"]
+  SCHED --> POOL2["GPU pool · model-small"]
+  SCHED -.->|"queue too long"| DEG["Degrade · smaller model or wait message"]
+```
+
+- **Per-pool queues with priorities**: paid and enterprise first, free interactive next, background work (summaries, memory extraction, title generation) last and preemptible.
+- **Queue-time SLO**: if estimated wait exceeds a threshold, degrade (route to a smaller model), show "high demand" messaging, or reject with `Retry-After`.
+- **KV-aware scheduling**: send follow-up turns to a replica that already has this conversation's prefix cached (session affinity by conversation ID with consistent hashing), falling back to any replica.
+- **Autoscaling is slow**: loading weights onto new GPUs takes minutes and GPUs are scarce, so capacity is provisioned for forecast peaks plus headroom, with spare capacity lent to batch workloads off-peak.
+
+## Step 8: Rate limits per tier
+
+Limits are measured in **tokens and model-weighted units**, not just requests, because a 100K-token request costs far more than a short one.
+
+| Tier | Example policy | Enforcement |
+| --- | --- | --- |
+| Free | Small budget on the large model per rolling window, then fallback to small model | Token bucket in Redis keyed by user and model class |
+| Paid | Larger budgets, access to more models, priority P0 | Same, larger buckets |
+| Enterprise | Per-seat and per-org pooled limits, admin controls | Org-level bucket plus per-user bucket |
+| Abuse | Per-IP and per-device limits, anomaly detection | Edge WAF plus rate limiter |
+
+```python
+def admit(user, model_class, est_input_tokens, max_output_tokens, redis):
+    cost = weight[model_class] * (est_input_tokens + max_output_tokens)
+    key = f"rl:{user.id}:{model_class}"
+    # Atomic token bucket in a Lua script; returns remaining tokens or -1
+    remaining = redis.evalsha(TOKEN_BUCKET_SHA, 1, key,
+                              capacity[user.tier], refill_per_sec[user.tier], cost)
+    if remaining < 0:
+        return Decision.DOWNGRADE if user.tier == "free" else Decision.REJECT
+    return Decision.ADMIT
+
+# After generation, refund unused output tokens so limits reflect actual usage
+def settle(user, model_class, reserved_output, actual_output, redis):
+    refund = weight[model_class] * (reserved_output - actual_output)
+    redis.incrbyfloat(f"rl:{user.id}:{model_class}", refund)
+```
+
+Reserve on admission, **settle** on completion. Details of algorithms are in [Rate Limiting](#/traffic-edge/rate-limiting).
+
+## Step 9: The streaming path
+
+```mermaid
+%% One turn with streaming and persistence
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant E as Edge and API gateway
+  participant O as Chat orchestrator
+  participant S as Conversation store
+  participant M as Safety service
+  participant G as LLM gateway
+  participant I as Inference pool
+  C->>E: POST message, Accept event-stream
+  E->>O: forward, authenticated user
+  O->>O: rate limit reserve
+  O->>S: load branch, summary, memories
+  O->>M: moderate input
+  M-->>O: allowed
+  O->>G: generate, routed model, priority
+  G->>I: enqueue then schedule
+  I-->>G: token stream
+  G-->>O: token stream
+  O-->>C: SSE delta events
+  O->>S: append chunks, status streaming
+  O->>M: scan output windows
+  I-->>G: finish stop
+  O->>S: finalise message, usage
+  O-->>C: SSE done
+  O--)O: async title, summary, memory extraction
+```
+
+Engineering details:
+
+- **Connection tier**: the edge and gateway must hold hundreds of thousands of idle-ish long-lived HTTP connections. Use event-driven proxies (Envoy, NGINX) with long timeouts, HTTP/2 or HTTP/3 to the client, and disable response buffering so tokens flush immediately.
+- **Decouple generation from the connection**: the orchestrator writes tokens to a per-message stream buffer (Redis Streams or an in-memory ring with replication). If the client drops, generation can continue and the client reconnects with `Last-Event-ID`; if the user presses stop, a cancel signal frees the GPU slot immediately.
+- **Batch writes**: persist every N tokens or every few hundred milliseconds, not per token.
+- **Backpressure**: if a client reads slowly, buffer server-side rather than slowing the GPU batch.
+
+### Walkthrough: a message with a web search tool call
+
+<Walkthrough
+  title="One turn: route, queue, tool call, stream, persist"
+  height={420}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'web or mobile', x: 7, y: 50, kind: 'client' },
+    { id: 'edge', label: 'Edge gateway', sub: 'auth, SSE', x: 24, y: 50, kind: 'edge' },
+    { id: 'orch', label: 'Orchestrator', sub: 'context + tools', x: 45, y: 50, kind: 'service' },
+    { id: 'store', label: 'Conversation DB', sub: 'by user_id', x: 45, y: 88, kind: 'db' },
+    { id: 'rl', label: 'Rate limiter', sub: 'Redis buckets', x: 45, y: 12, kind: 'cache' },
+    { id: 'gw', label: 'LLM gateway', sub: 'route, queue', x: 68, y: 30, kind: 'lb' },
+    { id: 'gpu', label: 'GPU pool', sub: 'continuous batching', x: 90, y: 30, kind: 'worker' },
+    { id: 'search', label: 'Search tool', sub: 'web index', x: 80, y: 78, kind: 'external' },
+  ]}
+  steps={[
+    { from: 'client', to: 'edge', label: 'POST message (SSE)', detail: 'The user asks about today\u2019s news. The edge terminates TLS, validates the session and keeps the connection open for streaming.' },
+    { from: 'orch', to: 'rl', label: 'reserve 4K weighted tokens', tone: 'ok', detail: 'The paid user has budget left. Tokens are reserved now and settled after generation.' },
+    { from: 'orch', to: 'store', label: 'load branch + memories', detail: 'One partition read by user ID returns the active branch, rolling summary and a handful of memories.' },
+    { from: 'orch', to: 'gw', label: 'generate: model auto, P0', detail: 'The router picks the default large model. The gateway places the request in the P0 queue for that pool, preferring the replica holding this conversation\u2019s cached prefix.' },
+    { from: 'gpu', to: 'orch', label: 'tool call: web_search', tone: 'warn', detail: 'The model emits a structured tool call instead of text. The client receives a tool.call event so the UI shows Searching.' },
+    { from: 'orch', to: 'search', label: 'query, top results', detail: 'The orchestrator runs the search, fetches and cleans a few pages, and appends them with source URLs to the context.' },
+    { from: 'gw', to: 'gpu', label: 'continue with results', detail: 'The second model call reuses the KV cache for the shared prefix, so only the new tokens need prefill.' },
+    { from: 'orch', to: 'client', label: 'SSE deltas with citations', tone: 'ok', detail: 'Tokens stream to the client as they are produced, while an output scanner checks windows of text in parallel.' },
+    { from: 'orch', to: 'store', label: 'finalise message, usage', tone: 'ok', detail: 'The full message, citations, model and token usage are stored. Background jobs then update the title, summary and memory.' },
+  ]}
+/>
+
+## Step 10: Tools
+
+- **Tool calling**: the model returns a structured call; the orchestrator executes it and loops (see [Tool Calling and MCP](#/agentic-ai/tool-calling-mcp)). Cap iterations per turn.
+- **Web search**: query rewriting, a search backend, page fetch and cleaning, then citations in the answer. Cache popular results.
+- **Code execution**: each conversation gets an isolated sandbox (gVisor or Firecracker microVM style isolation), with no network or restricted egress, CPU and memory limits, a wall-clock timeout, and files mounted from the conversation. Pre-warmed pools keep startup fast; idle sandboxes are reclaimed after minutes.
+- **Image generation**: a separate GPU pool and queue, usually asynchronous with a progress event.
+- Tool outputs are **untrusted input** to the model: web pages can contain prompt injections, so they are delimited, filtered and never granted authority (see [Agent Security](#/agentic-ai/agent-security)).
+
+## Step 11: File uploads
+
+1. Client requests a **presigned URL** and uploads directly to object storage.
+2. An upload event triggers a pipeline: malware scan, type detection, text extraction (PDF parsing, OCR for scans), chunking, embedding into a per-user index.
+3. File status goes `uploaded`, `processing`, `ready`; the message waits for `ready` or proceeds with partial content.
+4. Images go straight to multimodal models (resized), no extraction needed.
+5. Retention follows the user's data policy; deleting a conversation deletes its derived chunks too.
+
+## Step 12: Memory
+
+- **Extraction**: after a turn, a background job asks a small model whether anything is worth remembering ("user is vegetarian", "prefers Python"). Candidates are deduplicated against existing memories.
+- **Storage**: a few hundred short facts per user, with embeddings.
+- **Use**: at context time, include all memories if few, or retrieve the top relevant ones.
+- **Control**: users can view, edit, delete and disable memory; temporary chats skip it. Enterprise admins can turn it off.
+- Patterns are covered in [Agent Memory](#/agentic-ai/agent-memory).
+
+## Step 13: Safety layer
+
+- **Input moderation**: fast classifiers on the prompt for clear policy violations, run in parallel with context loading to hide latency.
+- **Output moderation**: stream-time scanning over windows of generated text; on a violation, stop the stream and replace the message. A small delay buffer trades a little latency for the ability to stop before showing bad text.
+- **Abuse**: account-level signals, rate limits, device fingerprinting, detection of automated scraping.
+- **Privacy**: enterprise and opted-out data excluded from training; PII-safe logging as in [LLMOps and Observability](#/agentic-ai/llmops-observability).
+
+More in [LLM Guardrails](#/ai-llm/llm-guardrails).
+
+## Step 14: High-level architecture
+
+```mermaid
+%% Global view: stateless app tier per region, GPU pools as the scarce resource
+flowchart LR
+  subgraph Clients
+    WEB([Web])
+    MOB([Mobile])
+  end
+  subgraph Edge
+    CDN["CDN and WAF"]
+    GWY["API gateway · SSE"]
+  end
+  subgraph AppRegion["App region"]
+    ORCH["Chat orchestrator"]
+    TOOLS["Tool runners"]
+    SBX["Code sandboxes"]
+    SAFE["Safety service"]
+    RLIM[("Redis · rate limits")]
+    BUF[("Stream buffers")]
+  end
+  subgraph Data
+    CONV[("Conversation store")]
+    OBJ[("Object storage · files")]
+    VEC[("Vector index · files, memory")]
+    BUS[["Kafka · usage events"]]
+  end
+  subgraph Inference
+    LGW["LLM gateway · router"]
+    GPU1["GPU pool A · large"]
+    GPU2["GPU pool B · small"]
+    GPU3["GPU pool C · image"]
+  end
+  WEB --> CDN
+  MOB --> CDN
+  CDN --> GWY --> ORCH
+  ORCH --> RLIM
+  ORCH --> BUF
+  ORCH --> SAFE
+  ORCH --> CONV
+  ORCH --> VEC
+  ORCH --> TOOLS --> SBX
+  ORCH --> LGW
+  LGW --> GPU1
+  LGW --> GPU2
+  LGW --> GPU3
+  ORCH --> BUS
+  TOOLS --> OBJ
+```
+
+## Step 15: Multi-region
+
+- **User data has a home region** (residency, latency): conversations are stored there and replicated to a secondary region for disaster recovery. See [Multi-Region Architecture](#/architecture-ops/multi-region).
+- **GPU pools are global**: GPU capacity is scarcer than data-center locations, so inference may run in a different region from the app tier. The gateway routes to the region with capacity, constrained by residency rules for enterprise tenants.
+- **Failover**: if a GPU region fails, traffic shifts to others; queues grow and the router degrades free traffic first.
+- **Edge**: anycast or geo-DNS to the nearest edge; stream connections terminate close to users.
+
+## Scaling and caching
+
+- **App tier**: stateless orchestrators scale horizontally on connection count and CPU.
+- **Conversation store**: shard by `user_id`; hot users are not a problem because each user is bounded.
+- **Prefix and KV cache**: the biggest cache in the system; affinity routing raises hit rates.
+- **Background work** (titles, summaries, memory, embeddings) goes to cheap models and off-peak capacity.
+
+## Failure modes
+
+| Failure | Impact | Mitigation |
+| --- | --- | --- |
+| GPU capacity exhausted | Long queues, timeouts | Priority queues, downgrade to smaller model, high-demand message, preempt background work |
+| Inference replica crashes mid-stream | Partial reply | Resume from stream buffer on a new replica with the partial output as prefix, or mark message incomplete with retry |
+| Client disconnects | Wasted GPU or lost reply | Continue and persist, resumable SSE, cancel on explicit stop |
+| Conversation store slow | Slow time to first token | Cache recent branch in Redis, timeouts, read replicas |
+| Safety service down | Unsafe output risk | Fail closed for high-risk categories, cached lightweight classifier in-process |
+| Region outage | Users in region affected | DR replica promotion, global inference routing |
+| Runaway tool loop | Cost and latency | Iteration caps and per-turn token ceilings |
+
+## Trade-offs
+
+| Decision | Choice | Alternative and why not |
+| --- | --- | --- |
+| Streaming transport | SSE | WebSockets add complexity for one-way streams; long polling is wasteful |
+| Rate limit unit | Weighted tokens | Requests ignore the huge cost variance between prompts |
+| Conversation storage | Partition by user | Partition by conversation spreads one user's list query |
+| Model selection | Router with tier and capacity | Single model is simpler but far more expensive |
+| Generation lifecycle | Decoupled from client connection | Tying to the socket wastes GPU work on reconnects |
+| Output safety | Streaming scan with small buffer | Full post-hoc check kills streaming; no check is unsafe |
+| History | Recent turns plus rolling summary | Full history hits context limits and cost |
+
+## Advantages and disadvantages of this design
+
+<ProsCons
+  pros={[
+    'Priority queues and routing protect paid users and GPU budgets under load',
+    'Stable prompt prefixes and affinity routing make KV caching effective',
+    'Resumable streams survive flaky mobile networks without regenerating',
+    'Per-user partitioning keeps every chat read a single-partition lookup',
+    'Global GPU pools use scarce hardware efficiently across regions',
+  ]}
+  cons={[
+    'GPU capacity cannot autoscale quickly, so forecasting errors hurt',
+    'Cross-region inference adds latency and complicates residency',
+    'Many moving parts: router, queues, sandboxes, safety, memory jobs',
+    'Downgrading models under load can surprise users with lower quality',
+    'Streaming safety checks are inherently imperfect',
+  ]}
+/>
+
+## Real-world examples
+
+<Callout type="example">
+- **OpenAI's API** streams responses with server-sent events and offers different rate limits by usage tier, measured in requests and tokens per minute.
+- **ChatGPT** shows "high demand" style degradation, offers different models by plan, and has a user-controlled **memory** feature that can be viewed and deleted.
+- **vLLM** popularised PagedAttention and continuous batching; it, TensorRT-LLM and SGLang are widely used open-source serving engines.
+- Major providers offer **prompt caching** with discounted pricing for reused prefixes, which rewards stable context ordering.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Reasoning models** spend many hidden tokens before answering, making latency and cost far more variable; routers decide when deep reasoning is worth it.
+- **Disaggregated serving**, with prefill and decode on separate GPU pools and KV cache transfer between them, is a common pattern at large scale.
+- **Agentic modes** inside chat (browsing, long research tasks) turn some turns into minutes-long background jobs with progress updates, closer to [Durable Agents](#/agentic-ai/durable-agents).
+- **Connectors and MCP** let assistants reach user apps (mail, drive, calendars), adding permission and security concerns.
+</Callout>
+
+## Analogy
+
+<Callout type="analogy">
+A **busy restaurant with a small number of very expensive chefs**. The host (gateway) seats guests and checks reservations (tier limits). The waiter (orchestrator) collects the order history and allergies (context and memory) and writes a clear ticket. Tickets queue by priority; VIP tables go first and the kitchen can suggest a simpler dish (smaller model) when slammed. Chefs cook many dishes at once (batching), and dishes go out course by course as soon as each is ready (streaming). Nobody hires extra chefs in five minutes, so the manager plans capacity for Friday night.
+</Callout>
+
+## Interview questions
+
+<QA q="Why use SSE for streaming and how do you handle disconnects?">
+SSE is a simple, one-directional stream over plain HTTP: easy through proxies and load balancers, supported natively in browsers, and enough for token streaming because the client only sends one request per turn. Disconnects are handled by **decoupling generation from the connection**: tokens go to a per-message buffer with event IDs; the client reconnects with `Last-Event-ID` and resumes. Generation continues and the message is persisted, so the reply is not lost. An explicit stop sends a cancel that frees the GPU slot. Proxies must disable buffering and allow long idle timeouts.
+</QA>
+
+<QA q="How do you estimate GPU capacity for 100M daily users?">
+Start from messages per second (1B per day is about 12K per second, 35K peak), multiply by average output tokens (500) to get about 6M output tokens per second average and 17M at peak, then divide by an assumed decode throughput per GPU for your model and batch size. At 1,500 tokens per second per GPU that is about 12K GPUs at peak, before prefill, headroom, redundancy and tools. Then discuss levers: smaller models via routing, quantization, speculative decoding, prefix caching, and shaving average output length. Always state the per-GPU throughput as an assumption.
+</QA>
+
+<QA q="How do you keep free users from starving paid users during a spike?">
+Rate limits per tier in weighted tokens, enforced before queuing. **Separate priority queues** per model pool, with paid and enterprise first. Under pressure, **downgrade** free "auto" traffic to a smaller model, then delay with a high-demand message, then reject with `Retry-After`. Background work is preemptible and runs last. Some capacity can be reserved for enterprise contracts. Monitor queue time per priority as an SLO.
+</QA>
+
+<QA q="How do you assemble context for a long conversation?">
+Walk the active branch, keep recent turns verbatim, and replace older turns with an asynchronously maintained rolling summary. Add system prompt, tool schemas and relevant memories first so the prefix is stable and cacheable. Retrieve only relevant chunks from large files. Count tokens with the target model's tokenizer and reserve space for output. If over budget, trim retrieval results, then older turns, then shorten the summary. Store the exact assembled context version for debugging.
+</QA>
+
+<QA q="How would you store conversations, and what is the partition key?">
+Partition by `user_id`, cluster by conversation and message time, in a horizontally scalable store (Cassandra, DynamoDB, or sharded SQL). The two hot queries, list my conversations and load this conversation, then hit one partition. Messages form a tree via `parent_id` so edits and regenerations branch. Messages are append-only with a status field for streaming. Files go to object storage; search uses a separate index. Deletion cascades to files, chunks and memories.
+</QA>
+
+<QA q="How does the safety layer avoid adding too much latency?">
+Input classifiers run **in parallel** with loading history and memory, so they rarely add to time to first token. Output is scanned in **windows while streaming**, with a short buffer so a violation can stop the stream early. Fast small classifiers handle the common path; heavier checks run asynchronously for review and account action. Rules about which categories fail closed if the safety service is down are decided in advance.
+</QA>
+
+<QA q="How do you run code execution tools safely for millions of users?">
+Each session gets an isolated sandbox with strong isolation (microVMs like Firecracker or a user-space kernel like gVisor), no or tightly allowlisted network egress, CPU, memory, disk and time limits, and no access to internal credentials. Pre-warmed pools hide cold starts; sandboxes are reclaimed after idle time. Files are mounted from the user's storage and outputs copied back. Treat outputs as untrusted text to the model. Monitor for crypto mining and abuse.
+</QA>
+
+<QA q="What happens if an inference replica dies halfway through a reply?">
+The gateway detects the broken stream. Options: re-schedule on another replica, passing the already-streamed text as part of the prompt so the model continues, which the user sees as a short pause; or mark the message incomplete and offer a retry. Already-streamed tokens are in the stream buffer and partially persisted, so nothing the user saw is lost. Rate-limit settlement charges only generated tokens.
+</QA>
+
+<QA q="How would you design memory across conversations?">
+After a turn, a background job with a small model extracts candidate facts, deduplicates and stores them as short text with embeddings per user. At context time, include all if few or retrieve the top relevant ones. Users can see, edit, delete and disable memories, and temporary chats skip them. Guard against storing sensitive data without consent and against prompt-injected memories coming from web content or files.
+</QA>
+
+<Callout type="key">
+A ChatGPT-style assistant is a **chat product wrapped around a scarce GPU fleet**. Do the estimates (about 12K messages per second, millions of output tokens per second, hundreds of thousands of concurrent streams, thousands of GPUs), stream over **SSE** with generation decoupled from the connection, partition conversations by user, assemble a **cache-friendly context**, **route** by tier, difficulty and capacity, admit through **token-based limits and priority queues**, sandbox tools, and keep safety streaming-aware.
+</Callout>
