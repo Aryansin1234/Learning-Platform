@@ -61,8 +61,14 @@ See [CONTENT_GUIDE.md](CONTENT_GUIDE.md) for the frontmatter, the components you
 
 ## Deployment
 
-Every push to `main` builds the site and publishes it to GitHub Pages through `.github/workflows/deploy.yml`.
-One-time setup: in the repository go to **Settings > Pages** and set **Source** to **GitHub Actions**.
+```bash
+npm run deploy
+```
+
+This builds locally and force-pushes `dist/` to the `gh-pages` branch (see `scripts/deploy.sh`).
+One-time setup: **Settings > Pages > Source: Deploy from a branch**, branch **gh-pages**, folder **/ (root)**.
+
+A GitHub Actions workflow (`.github/workflows/deploy.yml`) is also included and can be run manually from the Actions tab.
 
 ## Tech
 
