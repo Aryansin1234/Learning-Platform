@@ -128,16 +128,16 @@ Here is a checkout saga by choreography where inventory fails after the card was
     { id: 'inv', label: 'Inventory service', sub: 'stock DB', x: 84, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'order', label: 'POST /checkout', detail: 'The order service saves order 981 as PENDING and writes an OrderCreated row to its outbox in the same local transaction. It answers 202 Accepted.' },
+    { phase: 'Happy path', from: 'client', to: 'order', label: 'POST /checkout', state: { order: '#981 PENDING' }, detail: 'The order service saves order 981 as PENDING and writes an OrderCreated row to its outbox in the same local transaction. It answers 202 Accepted.' },
     { from: 'order', to: 'bus', label: 'OrderCreated #981', detail: 'An outbox relay (for example Debezium) publishes the event, so the DB write and the event can never disagree.' },
     { from: 'bus', to: 'pay', label: 'OrderCreated #981', detail: 'The payment service consumes the event and charges the card with an idempotency key of the order ID, so a redelivered event does not charge twice.' },
-    { from: 'pay', to: 'bus', label: 'PaymentCompleted #981', tone: 'ok', detail: 'The local payment transaction commits and the next event is published.' },
+    { from: 'pay', to: 'bus', label: 'PaymentCompleted #981', tone: 'ok', state: { pay: '#981 charged' }, detail: 'The local payment transaction commits and the next event is published.' },
     { from: 'bus', to: 'inv', label: 'PaymentCompleted #981', detail: 'Inventory reacts by trying to reserve the items for this order.' },
-    { from: 'inv', to: 'inv', label: 'reserve SKU-7 x2: 0 in stock', tone: 'bad', detail: 'The local transaction fails. There is no global rollback, so the saga must undo the earlier steps itself.' },
+    { phase: 'Failure', from: 'inv', to: 'inv', label: 'reserve SKU-7 x2: 0 in stock', tone: 'bad', state: { inv: 'SKU-7: 0 in stock' }, detail: 'The local transaction fails. There is no global rollback, so the saga must undo the earlier steps itself.' },
     { from: 'inv', to: 'bus', label: 'StockReservationFailed #981', tone: 'warn', detail: 'Inventory publishes a failure event instead of throwing an error at anyone.' },
-    { from: 'bus', to: 'pay', label: 'StockReservationFailed #981', detail: 'Payment runs its compensating transaction: refund the charge. Compensation is a new business action, not an undo of the old row.' },
-    { from: 'pay', to: 'bus', label: 'PaymentRefunded #981', tone: 'warn', detail: 'The refund is published so the order service can finish the saga.' },
-    { from: 'bus', to: 'order', label: 'PaymentRefunded #981', tone: 'ok', detail: 'The order moves to CANCELLED and the customer is notified. Every service is consistent again, eventually.' },
+    { phase: 'Compensation', from: 'bus', to: 'pay', label: 'StockReservationFailed #981', detail: 'Payment runs its compensating transaction: refund the charge. Compensation is a new business action, not an undo of the old row.' },
+    { from: 'pay', to: 'bus', label: 'PaymentRefunded #981', tone: 'warn', state: { pay: '#981 refunded' }, detail: 'The refund is published so the order service can finish the saga.' },
+    { from: 'bus', to: 'order', label: 'PaymentRefunded #981', tone: 'ok', state: { order: '#981 CANCELLED' }, detail: 'The order moves to CANCELLED and the customer is notified. Every service is consistent again, eventually.' },
   ]}
 />
 
@@ -255,6 +255,22 @@ flowchart LR
 <Callout type="analogy">
 A **restaurant kitchen**: instead of one cook doing everything (monolith), there are specialist chefs for grill, pastry and salads (services). Each has their own station and ingredients (own database), works independently, and coordinates through order tickets (messages). If the pastry chef is out, mains still go out. But the head chef now needs a good ticket system and communication, or orders get lost (distributed complexity).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The order service saves the order and then publishes the event to Kafka in application code. The process crashes between the two calls. What happens?"
+  options={['Kafka rolls the order back', 'The order exists but no event is ever published, so the saga never starts', 'The event is published twice', 'Nothing, the two writes are atomic']}
+  answer={1}
+  explain="A database write and a broker publish cannot share one transaction. The transactional outbox writes the event in the same local transaction and a relay publishes it later."
+/>
+
+<Quiz
+  q="A request synchronously passes through services A, B and C, each 99.9% available and failing independently. What is the best-case availability of the whole call?"
+  options={['About 99.7%', '99.9%', '99.99%', 'About 99.0%']}
+  answer={0}
+  explain="Serial dependencies multiply: 0.999 cubed is about 0.997. Long synchronous chains erode availability, which is why async messaging, caching and fallbacks matter."
+/>
 
 ## Interview questions
 

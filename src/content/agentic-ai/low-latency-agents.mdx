@@ -272,14 +272,14 @@ Note that adding the p95 of each component gives an **upper bound** for the p95 
     { id: 'cache', label: 'Session cache', sub: 'prefetched orders', x: 90, y: 50, kind: 'cache' },
   ]}
   steps={[
-    { from: 'orch', to: 'cache', label: 'prefetch orders on chat open', detail: 'When the chat window opens, the orchestrator loads recent orders into the session cache before the user has typed anything.' },
-    { from: 'user', to: 'orch', label: 'where is my order', detail: 'The message arrives over a warm HTTP/2 connection. The orchestrator immediately streams an acknowledgement event.' },
-    { from: 'orch', to: 'guard', label: 'check input in parallel', detail: 'The guardrail runs concurrently with the planner. If it blocks, the planner call is cancelled.' },
-    { from: 'orch', to: 'model', label: 'plan, low effort, JSON', detail: 'A mid-size model with a cached system prompt returns a 60-token plan: three tool calls, all independent.' },
-    { from: 'orch', to: 'tools', label: '3 calls in parallel, hedged', detail: 'Orders comes from the prefetch. The shipping API is hedged after its p90 delay. Policy retrieval runs in parallel.' },
-    { from: 'orch', to: 'user', label: 'step events and order card', tone: 'ok', detail: 'The user sees progress steps and a structured order card before any prose is generated.' },
-    { from: 'orch', to: 'model', label: 'respond with tool results', detail: 'The responder call reuses the cached prefix, so TTFT is about half a second.' },
-    { from: 'model', to: 'user', label: 'tokens streamed, checked per sentence', tone: 'ok', detail: 'The output guardrail checks each sentence as it streams, adding a small lag instead of holding the whole answer.' },
+    { phase: 'Prefetch', from: 'orch', to: 'cache', label: 'prefetch orders on chat open', ms: 80, state: { cache: 'orders prefetched' }, detail: 'When the chat window opens, the orchestrator loads recent orders into the session cache before the user has typed anything.' },
+    { phase: 'Plan', from: 'user', to: 'orch', label: 'where is my order', ms: 30, detail: 'The message arrives over a warm HTTP/2 connection. The orchestrator immediately streams an acknowledgement event.' },
+    { from: 'orch', to: 'guard', label: 'check input in parallel', ms: 40, state: { guard: 'input OK' }, detail: 'The guardrail runs concurrently with the planner. If it blocks, the planner call is cancelled.' },
+    { from: 'orch', to: 'model', label: 'plan, low effort, JSON', ms: 600, state: { model: 'plan: 3 tool calls' }, detail: 'A mid-size model with a cached system prompt returns a 60-token plan: three tool calls, all independent.' },
+    { phase: 'Tools', from: 'orch', to: 'tools', label: '3 calls in parallel, hedged', ms: 250, state: { tools: 'shipping hedged' }, detail: 'Orders comes from the prefetch. The shipping API is hedged after its p90 delay. Policy retrieval runs in parallel.' },
+    { from: 'orch', to: 'user', label: 'step events and order card', tone: 'ok', ms: 10, state: { user: 'order card shown' }, detail: 'The user sees progress steps and a structured order card before any prose is generated.' },
+    { phase: 'Respond', from: 'orch', to: 'model', label: 'respond with tool results', ms: 500, detail: 'The responder call reuses the cached prefix, so TTFT is about half a second.' },
+    { from: 'model', to: 'user', label: 'tokens streamed, checked per sentence', tone: 'ok', ms: 1500, state: { user: 'answer streamed' }, detail: 'The output guardrail checks each sentence as it streams, adding a small lag instead of holding the whole answer.' },
   ]}
 />
 
@@ -410,6 +410,22 @@ sequenceDiagram
 <Callout type="analogy">
 A **good restaurant kitchen**. The waiter brings bread and water immediately (acknowledgement). The chef starts the sauce before the order is final because most guests order it (speculation). Starters, mains and drinks are prepared by different cooks at the same time (parallel tools). Simple dishes go to the line cook, complex ones to the head chef (fast model on the hot path). Large catering orders are not cooked while the customer stands at the counter; they get a pickup time and a call (background agent).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A turn makes 4 sequential model calls. Each has 300 ms time to first token and produces 150 output tokens at 50 tokens per second. Roughly how long is the turn, ignoring tools?"
+  options={['About 1.2 s', 'About 3.3 s', 'About 6.6 s', 'About 13 s']}
+  answer={3}
+  explain="Each call is 0.3 s plus 150 / 50 = 3 s of decoding, so about 3.3 s, and four in sequence add up to about 13 s. Output tokens and sequential calls dominate, not TTFT."
+/>
+
+<Quiz
+  q="Which change most reduces perceived latency without reducing the total work done in a turn?"
+  options={['Streaming progress events and a structured result card while the model is still generating', 'Raising max_tokens on the responder call', 'Moving the orchestrator to a different region from the model', 'Disabling the prompt cache to avoid stale prefixes']}
+  answer={0}
+  explain="Users judge speed by when something useful appears. Early, meaningful feedback cuts perceived wait even when end-to-end time is unchanged."
+/>
 
 ## Interview questions
 

@@ -220,14 +220,14 @@ See [CI/CD Pipelines](#/delivery/ci-cd-pipelines).
     { id: 'prod', label: 'Production', sub: 'canary 5 percent', x: 88, y: 50, kind: 'service' },
   ]}
   steps={[
-    { from: 'dev', to: 'ci', label: 'PR: shorten system prompt', detail: 'The engineer shortens the system prompt to cut tokens. The PR touches prompts, so the eval workflow triggers.' },
+    { phase: 'Trigger', from: 'dev', to: 'ci', label: 'PR: shorten system prompt', detail: 'The engineer shortens the system prompt to cut tokens. The PR touches prompts, so the eval workflow triggers.' },
     { from: 'ci', to: 'gold', label: 'load smoke + full suites', detail: 'The CI job loads a pinned version of the golden dataset with tags for slicing.' },
-    { from: 'ci', to: 'app', label: 'run 400 cases', detail: 'Each case runs through the real pipeline with the new prompt at temperature 0. Outputs are cached by input and config hash.' },
-    { from: 'ci', to: 'ci', label: 'code checks', detail: 'Deterministic scorers check schema validity, required phrases and tool selection. All pass.' },
+    { phase: 'Scoring', from: 'ci', to: 'app', label: 'run 400 cases', state: { ci: '400 outputs' }, detail: 'Each case runs through the real pipeline with the new prompt at temperature 0. Outputs are cached by input and config hash.' },
+    { from: 'ci', to: 'ci', label: 'code checks', state: { ci: 'code checks: pass' }, detail: 'Deterministic scorers check schema validity, required phrases and tool selection. All pass.' },
     { from: 'ci', to: 'judge', label: 'grade faithfulness', detail: 'The judge grades each answer against its retrieved context with binary criteria.' },
-    { from: 'judge', to: 'ci', label: 'refunds slice -6 percent', tone: 'warn', detail: 'Overall pass rate is flat, but the refunds category dropped because a removed sentence told the model to mention regional rules.' },
-    { from: 'dev', to: 'ci', label: 'restore rule, re-run', tone: 'ok', detail: 'The engineer restores the rule in fewer words. All slices are within tolerance and token use is still lower.' },
-    { from: 'ci', to: 'prod', label: 'merge, canary', tone: 'ok', detail: 'The change ships to a small slice of traffic. Online judges and user feedback are compared with the control before full rollout.' },
+    { from: 'judge', to: 'ci', label: 'refunds slice -6 percent', tone: 'warn', state: { ci: 'gate failed: refunds' }, detail: 'Overall pass rate is flat, but the refunds category dropped because a removed sentence told the model to mention regional rules.' },
+    { phase: 'Fix and ship', from: 'dev', to: 'ci', label: 'restore rule, re-run', tone: 'ok', state: { ci: 'all slices pass' }, detail: 'The engineer restores the rule in fewer words. All slices are within tolerance and token use is still lower.' },
+    { from: 'ci', to: 'prod', label: 'merge, canary', tone: 'ok', state: { prod: 'canary on new prompt' }, detail: 'The change ships to a small slice of traffic. Online judges and user feedback are compared with the control before full rollout.' },
   ]}
 />
 
@@ -395,6 +395,22 @@ Over time the golden set mirrors the real distribution and the hardest cases, an
 <Callout type="analogy">
 Evals are a **driving test** for your AI. A written test (code checks) covers the rules with clear right answers. A road test with an examiner (LLM judge or human) judges behaviour where many choices are acceptable, and examiners must be trained to be consistent. After the licence, the dashcam footage (production traces) shows new mistakes, and those situations get added to the next test.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In pairwise comparisons your LLM judge picks whichever answer is shown first 65 percent of the time. What is the standard mitigation?"
+  options={['Switch to a larger judge model and trust it', 'Judge each pair in both orders and count only consistent wins as wins', 'Set the judge temperature to 0', 'Ask the judge for longer explanations']}
+  answer={1}
+  explain="Position bias is a known judge failure. Swapping order and treating disagreement as a tie removes most of it; temperature 0 just makes the bias deterministic."
+/>
+
+<Quiz
+  q="After a prompt change the overall pass rate is flat, but the refunds slice dropped 6 points. What should the CI gate do?"
+  options={['Block or require a fix, because gates should check per-slice regressions, not only the average', 'Pass, because the overall score is unchanged', 'Pass, and rerun next week to see if it recovers', 'Drop the refunds slice from the golden set']}
+  answer={0}
+  explain="Averages hide regressions in important categories. Per-slice thresholds catch a change that helps easy cases while breaking a business-critical one."
+/>
 
 ## Interview questions
 

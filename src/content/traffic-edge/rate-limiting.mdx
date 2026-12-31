@@ -214,16 +214,16 @@ Here is the script above in action, with a bucket of capacity 10 refilling at 5 
     { id: 'svc', label: 'Order service', sub: 'backend', x: 86, y: 76, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'gw', label: 'POST /orders · X-API-Key: abc', detail: 'The gateway maps the request to the limit key rl:apikey:abc and loads the plan rule (10 burst, 5 per second).' },
-    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:apikey:abc', detail: 'One round trip runs the Lua script atomically with capacity, rate, current time in ms and cost 1.' },
-    { from: 'redis', to: 'gw', label: '[1, 0] allowed, 0 tokens left', tone: 'ok', detail: 'The refilled bucket had exactly one token. The script spent it and saved the new state.' },
-    { from: 'gw', to: 'svc', label: 'POST /orders', detail: 'Allowed requests are forwarded as normal.' },
-    { from: 'svc', to: 'gw', label: '201 Created', detail: 'The service never knew a limiter was involved.' },
-    { from: 'gw', to: 'client', label: '201 Created · RateLimit-Remaining: 0', tone: 'ok', detail: 'The headers warn the client that its burst allowance is used up.' },
-    { from: 'client', to: 'gw', label: 'POST /orders (50 ms later)', detail: 'The client ignores the hint. This request may land on any gateway node; they all share the Redis key.' },
-    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:apikey:abc', detail: 'Only 0.25 tokens refilled in 50 ms, which is less than the cost of 1.' },
-    { from: 'redis', to: 'gw', label: '[0, 0] denied', tone: 'bad', detail: 'The script returns allowed = 0. The backend is never called.' },
-    { from: 'gw', to: 'client', label: '429 Too Many Requests · Retry-After: 1', tone: 'bad', detail: 'The next token arrives in about 150 ms; Retry-After takes whole seconds, so the gateway rounds up to 1.' },
+    { phase: 'Allowed', from: 'client', to: 'gw', label: 'POST /orders · X-API-Key: abc', ms: 20, detail: 'The gateway maps the request to the limit key rl:apikey:abc and loads the plan rule (10 burst, 5 per second).' },
+    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:apikey:abc', ms: 1, detail: 'One round trip runs the Lua script atomically with capacity, rate, current time in ms and cost 1.' },
+    { from: 'redis', to: 'gw', label: '[1, 0] allowed, 0 tokens left', tone: 'ok', ms: 1, state: { redis: 'abc: 0 tokens' }, detail: 'The refilled bucket had exactly one token. The script spent it and saved the new state.' },
+    { phase: 'Forward', from: 'gw', to: 'svc', label: 'POST /orders', ms: 1, detail: 'Allowed requests are forwarded as normal.' },
+    { from: 'svc', to: 'gw', label: '201 Created', ms: 15, detail: 'The service never knew a limiter was involved.' },
+    { from: 'gw', to: 'client', label: '201 Created · RateLimit-Remaining: 0', tone: 'ok', ms: 20, state: { client: 'Remaining: 0' }, detail: 'The headers warn the client that its burst allowance is used up.' },
+    { phase: 'Denied', from: 'client', to: 'gw', label: 'POST /orders (50 ms later)', ms: 20, detail: 'The client ignores the hint. This request may land on any gateway node; they all share the Redis key.' },
+    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:apikey:abc', ms: 1, detail: 'Only 0.25 tokens refilled in 50 ms, which is less than the cost of 1.' },
+    { from: 'redis', to: 'gw', label: '[0, 0] denied', tone: 'bad', ms: 1, state: { redis: 'abc: 0.25 tokens' }, detail: 'The script returns allowed = 0. The backend is never called.' },
+    { from: 'gw', to: 'client', label: '429 Too Many Requests · Retry-After: 1', tone: 'bad', ms: 20, state: { client: '429, retry in 1 s' }, detail: 'The next token arrives in about 150 ms; Retry-After takes whole seconds, so the gateway rounds up to 1.' },
   ]}
 />
 
@@ -327,6 +327,22 @@ The terms overlap in practice; many people use "throttling" and "rate limiting" 
 <Callout type="analogy">
 A **toll booth on a highway**. Only so many cars can pass per minute. A token bucket is a booth that lets a short queue of cars through quickly if it has been quiet, then settles to a steady pace. A leaky bucket is a ramp meter that releases one car every few seconds no matter how many are waiting. Cars that arrive when the waiting area is full are turned away (429).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A token bucket has capacity 10 and refills 5 tokens per second. A client has been idle for a minute and then fires 30 requests at once. How many pass immediately?"
+  options={['5', '10', '30', '300']}
+  answer={1}
+  explain="Tokens stop accumulating at the capacity, so an idle minute still leaves only 10. The other 20 are rejected, and after that the client gets about 5 per second."
+/>
+
+<Quiz
+  q="A sliding window counter allows 100 requests per minute. The previous minute had 80 requests, the current one has 30 so far, and we are 25% into the current minute. Is the next request allowed?"
+  options={['No, the estimate is 110', 'Yes, the estimate is 50', 'No, the estimate is 100', 'Yes, the estimate is 90']}
+  answer={3}
+  explain="The previous window is weighted by its remaining overlap of 75%: 30 + 80 × 0.75 = 90, which is under 100. This smooths out the fixed-window boundary burst with only two counters."
+/>
 
 ## Interview questions
 

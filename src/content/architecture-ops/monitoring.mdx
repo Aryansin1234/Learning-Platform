@@ -119,14 +119,14 @@ Below, one request is traced across three services. The W3C `traceparent` header
     { id: 'be', label: 'Tempo + Prometheus', sub: 'traces + metrics', x: 80, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'gw', to: 'gw', label: 'new trace 4bf92f…, root span', detail: 'No traceparent arrived with the request, so the gateway SDK creates a 16-byte trace ID and a root span.' },
+    { phase: 'Propagation', from: 'gw', to: 'gw', label: 'new trace 4bf92f…, root span', state: { gw: 'trace 4bf92f…' }, detail: 'No traceparent arrived with the request, so the gateway SDK creates a 16-byte trace ID and a root span.' },
     { from: 'gw', to: 'ord', label: 'traceparent: 00-4bf92f…-00f067…-01', detail: 'Format is version, trace ID, parent span ID, flags. The 01 flag means sampled.' },
     { from: 'ord', to: 'pay', label: 'traceparent: 00-4bf92f…-b7ad6b…-01', detail: 'Same trace ID, but the parent ID is now the orders span. That is how the backend rebuilds the tree.' },
-    { from: 'pay', to: 'col', label: 'OTLP/gRPC ExportTraceRequest', detail: 'Each SDK batches finished spans and exports them asynchronously, so the request path is not slowed down.' },
-    { from: 'col', to: 'col', label: 'tail sampling: keep errors, slow', detail: 'The collector waits for the whole trace, keeps all errors and slow traces, and samples a small share of the rest.' },
-    { from: 'col', to: 'be', label: 'spans + spanmetrics (RED)', detail: 'Traces go to Tempo. The spanmetrics connector turns spans into rate, error and duration metrics for Prometheus, with exemplars pointing at trace IDs.' },
-    { from: 'be', to: 'alert', label: 'burn rate 14.4x over 1 h', tone: 'bad', detail: 'The payments error rate is eating the 30-day error budget fast. The burn-rate rule fires.' },
-    { from: 'alert', to: 'alert', label: 'page on-call + exemplar link', tone: 'warn', detail: 'The page includes a link to an example failing trace, so the engineer starts from the exact slow span instead of a dashboard.' },
+    { phase: 'Collection', from: 'pay', to: 'col', label: 'OTLP/gRPC ExportTraceRequest', detail: 'Each SDK batches finished spans and exports them asynchronously, so the request path is not slowed down.' },
+    { from: 'col', to: 'col', label: 'tail sampling: keep errors, slow', state: { col: 'kept: error trace' }, detail: 'The collector waits for the whole trace, keeps all errors and slow traces, and samples a small share of the rest.' },
+    { from: 'col', to: 'be', label: 'spans + spanmetrics (RED)', state: { be: 'spans + RED metrics' }, detail: 'Traces go to Tempo. The spanmetrics connector turns spans into rate, error and duration metrics for Prometheus, with exemplars pointing at trace IDs.' },
+    { phase: 'Alerting', from: 'be', to: 'alert', label: 'burn rate 14.4x over 1 h', tone: 'bad', state: { alert: 'firing' }, detail: 'The payments error rate is eating the 30-day error budget fast. The burn-rate rule fires.' },
+    { from: 'alert', to: 'alert', label: 'page on-call + exemplar link', tone: 'warn', state: { alert: 'paged + exemplar' }, detail: 'The page includes a link to an example failing trace, so the engineer starts from the exact slow span instead of a dashboard.' },
   ]}
 />
 
@@ -238,6 +238,22 @@ The short window makes the alert stop quickly once the problem is fixed. This ca
 <Callout type="analogy">
 A **car dashboard**: the speedometer, fuel gauge and engine temperature are metrics, and warning lights are alerts. That is monitoring: it tells you something is wrong. Observability is the mechanic plugging in a diagnostic tool, reading the event log (logs) and tracing exactly which part failed and when (traces).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A service receives a `traceparent` header whose flags are `00` and uses a parent-based sampler. What does it do?"
+  options={['Starts a new trace with a new trace ID', 'Records the span and exports it anyway', 'Does not record the span, but still propagates the same trace ID downstream', 'Drops the header and stops propagation']}
+  answer={2}
+  explain="The flag carries the upstream sampling decision so every service agrees. Propagation continues so logs can still be correlated by trace ID."
+/>
+
+<Quiz
+  q="Why is adding `user_id` as a Prometheus metric label a bad idea?"
+  options={['It creates one time series per user, exploding cardinality, memory and cost', 'Labels cannot hold string values', 'Prometheus hides labels from queries', 'It breaks traceparent propagation']}
+  answer={0}
+  explain="Every unique label combination is a separate series. Unbounded values such as user or request IDs belong in logs or traces, not metric labels."
+/>
 
 ## Interview questions
 

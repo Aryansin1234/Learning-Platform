@@ -170,15 +170,15 @@ Placing an order must decrement stock and create the order together, or not at a
     { id: 'pg', label: 'PostgreSQL', sub: 'primary', x: 84, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST /orders', detail: 'The user buys two units of SKU-7.' },
-    { from: 'api', to: 'pg', label: 'BEGIN', detail: 'The service opens a transaction. Everything until COMMIT is all or nothing.' },
-    { from: 'api', to: 'pg', label: 'UPDATE inventory SET stock=stock-2 ...', detail: 'The full statement adds WHERE sku = SKU-7 AND stock >= 2. The row is now locked against other buyers until this transaction ends.' },
-    { from: 'pg', to: 'api', label: 'UPDATE 1', tone: 'ok', detail: 'One row changed, so there was enough stock. UPDATE 0 would mean sold out, and the service would ROLLBACK.' },
-    { from: 'api', to: 'pg', label: 'INSERT INTO orders ... RETURNING id', detail: 'The order row is created with user_id = 42, and the database returns the new id 9001.' },
-    { from: 'api', to: 'pg', label: 'INSERT INTO order_items (9001, SKU-7, 2)', detail: 'The foreign key to orders is checked inside the same transaction.' },
-    { from: 'api', to: 'pg', label: 'COMMIT', detail: 'The commit record is written to the WAL and flushed. Other sessions now see the order and the lower stock at the same moment.' },
-    { from: 'pg', to: 'api', label: 'COMMIT ok', tone: 'ok', detail: 'If the service crashed before this point, Postgres would roll everything back automatically.' },
-    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', detail: 'Later, any new report (orders by city, by hour) is just another SQL query with joins.' },
+    { phase: 'Request', from: 'client', to: 'api', label: 'POST /orders', ms: 30, detail: 'The user buys two units of SKU-7.' },
+    { phase: 'Transaction', from: 'api', to: 'pg', label: 'BEGIN', ms: 0.5, detail: 'The service opens a transaction. Everything until COMMIT is all or nothing.' },
+    { from: 'api', to: 'pg', label: 'UPDATE inventory SET stock=stock-2 ...', ms: 1, state: { pg: 'SKU-7 row locked' }, detail: 'The full statement adds WHERE sku = SKU-7 AND stock >= 2. The row is now locked against other buyers until this transaction ends.' },
+    { from: 'pg', to: 'api', label: 'UPDATE 1', tone: 'ok', ms: 0.5, state: { api: 'stock reserved' }, detail: 'One row changed, so there was enough stock. UPDATE 0 would mean sold out, and the service would ROLLBACK.' },
+    { from: 'api', to: 'pg', label: 'INSERT INTO orders ... RETURNING id', ms: 1, state: { api: 'order id 9001' }, detail: 'The order row is created with user_id = 42, and the database returns the new id 9001.' },
+    { from: 'api', to: 'pg', label: 'INSERT INTO order_items (9001, SKU-7, 2)', ms: 1, detail: 'The foreign key to orders is checked inside the same transaction.' },
+    { phase: 'Commit', from: 'api', to: 'pg', label: 'COMMIT', ms: 2, state: { pg: 'WAL flushed' }, detail: 'The commit record is written to the WAL and flushed. Other sessions now see the order and the lower stock at the same moment.' },
+    { from: 'pg', to: 'api', label: 'COMMIT ok', tone: 'ok', ms: 0.5, state: { pg: 'stock -2 · order 9001' }, detail: 'If the service crashed before this point, Postgres would roll everything back automatically.' },
+    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', ms: 30, state: { client: 'order 9001 placed', api: null }, detail: 'Later, any new report (orders by city, by hour) is just another SQL query with joins.' },
   ]}
 />
 
@@ -193,15 +193,15 @@ In DynamoDB with **single-table design**, every entity lives in one table with g
     { id: 'ddb', label: 'DynamoDB', sub: 'table: shop', x: 84, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST /orders', detail: 'Same purchase: two units of SKU-7 for user 42.' },
-    { from: 'api', to: 'api', label: 'build 3 items for table shop', detail: 'Order: PK USER#42, SK ORDER#9001. Line item: PK ORDER#9001, SK ITEM#SKU-7. Stock: PK PRODUCT#SKU-7, SK STOCK. Keys are designed so each later read is one Query.' },
-    { from: 'api', to: 'ddb', label: 'TransactWriteItems (3 actions)', detail: 'An Update on the stock item with ConditionExpression stock >= 2, plus two Puts with attribute_not_exists(PK). A ClientRequestToken makes retries idempotent.' },
-    { from: 'ddb', to: 'ddb', label: 'check conditions, commit all', detail: 'DynamoDB coordinates the items, which may live on different partitions. Either all three writes apply or none do. Transactional writes cost twice the normal write capacity.' },
-    { from: 'ddb', to: 'api', label: '200 OK', tone: 'ok', detail: 'Had stock been below 2, the call would fail with TransactionCanceledException and reason ConditionalCheckFailed.' },
-    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', detail: 'The write path is done, with no joins and no single primary to outgrow.' },
-    { from: 'client', to: 'api', label: 'GET /users/42/orders', detail: 'Order history is a planned access pattern, so it was built into the keys.' },
-    { from: 'api', to: 'ddb', label: 'Query PK=USER#42, SK begins_with ORDER#', detail: 'One Query reads a contiguous, sorted range in a single partition. A question nobody planned for, like orders by city, would need a new GSI or a full Scan.' },
-    { from: 'ddb', to: 'api', label: 'Items: [ORDER#9001, ...]', tone: 'ok', detail: 'Single-digit millisecond reads at any scale, in exchange for designing access patterns up front.' },
+    { phase: 'Write', from: 'client', to: 'api', label: 'POST /orders', ms: 30, detail: 'Same purchase: two units of SKU-7 for user 42.' },
+    { from: 'api', to: 'api', label: 'build 3 items for table shop', ms: 0.1, state: { api: '3 items built' }, detail: 'Order: PK USER#42, SK ORDER#9001. Line item: PK ORDER#9001, SK ITEM#SKU-7. Stock: PK PRODUCT#SKU-7, SK STOCK. Keys are designed so each later read is one Query.' },
+    { phase: 'Transaction', from: 'api', to: 'ddb', label: 'TransactWriteItems (3 actions)', ms: 2, detail: 'An Update on the stock item with ConditionExpression stock >= 2, plus two Puts with attribute_not_exists(PK). A ClientRequestToken makes retries idempotent.' },
+    { from: 'ddb', to: 'ddb', label: 'check conditions, commit all', ms: 12, state: { ddb: 'stock -2 · 2 items put' }, detail: 'DynamoDB coordinates the items, which may live on different partitions. Either all three writes apply or none do. Transactional writes cost twice the normal write capacity.' },
+    { from: 'ddb', to: 'api', label: '200 OK', tone: 'ok', ms: 2, state: { api: null }, detail: 'Had stock been below 2, the call would fail with TransactionCanceledException and reason ConditionalCheckFailed.' },
+    { from: 'api', to: 'client', label: '201 Created', tone: 'ok', ms: 30, state: { client: 'order 9001 placed' }, detail: 'The write path is done, with no joins and no single primary to outgrow.' },
+    { phase: 'Read', from: 'client', to: 'api', label: 'GET /users/42/orders', ms: 30, detail: 'Order history is a planned access pattern, so it was built into the keys.' },
+    { from: 'api', to: 'ddb', label: 'Query PK=USER#42, SK begins_with ORDER#', ms: 2, detail: 'One Query reads a contiguous, sorted range in a single partition. A question nobody planned for, like orders by city, would need a new GSI or a full Scan.' },
+    { from: 'ddb', to: 'api', label: 'Items: [ORDER#9001, ...]', tone: 'ok', ms: 3, state: { api: 'orders of USER#42' }, detail: 'Single-digit millisecond reads at any scale, in exchange for designing access patterns up front.' },
   ]}
 />
 
@@ -340,6 +340,22 @@ The cost is operational: more systems to run, monitor, secure and keep consisten
 <Callout type="analogy">
 A relational database is a **well-run library catalogue**: every book has one card, cross-references point between cards, and a librarian can answer any question by combining them, though it takes a moment. A NoSQL store is a set of **pre-packed lunch boxes**: each box holds exactly what one person needs, so handing it out is instant, but if the menu changes you must repack every box, and asking "which boxes contain cheese?" means opening all of them.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Two PostgreSQL transactions at READ COMMITTED both run `UPDATE inventory SET stock = stock - 2 WHERE sku = 'SKU-7' AND stock >= 2` while stock is 3. What happens to the second one?"
+  options={['It waits for the row lock, re-checks the condition against the new value and updates 0 rows', 'Both succeed and stock ends at -1', 'It fails with a serialization error', 'The two deadlock and one is aborted']}
+  answer={0}
+  explain="Postgres re-evaluates the WHERE clause on the latest committed row version after the lock is released. Stock is then 1, so the condition fails and the order is rejected safely."
+/>
+
+<Quiz
+  q="In the single-table design, stock lives in one item, PK PRODUCT#SKU-7. During a flash sale 5,000 buyers per second update it. What happens?"
+  options={['DynamoDB splits the single item across partitions automatically', 'Requests queue inside DynamoDB and all succeed a little later', 'Writes get throttled, because one partition key handles about 1,000 write units per second', 'The item moves to a global secondary index to absorb load']}
+  answer={2}
+  explain="All writes to one key land on one partition, capped at about 1,000 WCU per second (transactions cost double). Hot counters need sharded stock items or a reservation queue."
+/>
 
 ## Interview questions
 

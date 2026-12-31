@@ -1,0 +1,309 @@
+export const meta = {
+  title: 'Memory & Virtual Memory',
+  summary: 'How programs see memory versus what the hardware has: pages, the TLB, page faults, swap, the OOM killer, garbage collection and container memory limits.',
+  level: 'Intermediate',
+  tags: ['virtual memory', 'paging', 'TLB', 'page fault', 'OOM killer', 'GC', 'NUMA', 'huge pages', 'Kubernetes'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Every process gets its own huge, private **virtual address space**. The CPU's MMU translates virtual addresses to physical RAM in fixed-size **pages** (usually 4 KiB), caching translations in the **TLB**. Pages are allocated lazily on **page faults**, can be evicted to disk or swap, and when nothing can be freed the **OOM killer** ends a process. In containers, the memory limit is a hard wall: cross it and you get `OOMKilled`.
+</Callout>
+
+## Definition
+
+**Virtual memory** is an abstraction where each process addresses memory through virtual addresses that the hardware (the MMU) and the kernel map to physical RAM, to files on disk, or to nothing yet.
+
+It gives you:
+
+- **Isolation**: process A cannot read process B's memory; the mappings simply do not exist.
+- **Overcommit and laziness**: a process can reserve far more than it uses; physical pages are assigned only when touched.
+- **Sharing**: the same physical page (a shared library, the page cache, a forked child's memory with copy-on-write) can appear in many address spaces.
+- **Simplicity**: every program sees a clean, contiguous layout regardless of physical fragmentation.
+
+```mermaid
+%% Typical layout of a 64-bit Linux process, high addresses at the top
+flowchart TB
+  K["Kernel space (not accessible from user mode)"]
+  S["Stack: grows down, one per thread, 8 MB limit by default"]
+  M["Memory-mapped region: shared libraries, mmap files, large malloc"]
+  H["Heap: grows up via brk / mmap, managed by malloc or the GC"]
+  B["BSS and data: global variables"]
+  T["Text: program code, read-only, shared"]
+  K --- S --- M --- H --- B --- T
+```
+
+## Why it matters
+
+- **Latency.** A DRAM access is about 100 ns, a TLB miss adds a page walk, a minor page fault costs around a microsecond, and a major fault that reads from NVMe costs 100 µs or more (10 ms on a spinning disk). Memory behaviour shows up straight in p99.
+- **Reliability.** The most common container crash is `OOMKilled` (exit code 137). Understanding RSS, page cache and limits separates "memory leak" from "limit set too low".
+- **Cost.** Memory is often the binding resource that decides instance size and pod density.
+- **GC pauses** in Java, Go, .NET and Node directly add tail latency, and they are tuned through memory settings.
+
+## How it works
+
+### Pages and address translation
+
+Memory is managed in **pages**: 4 KiB on x86-64 and most ARM servers (16 KiB or 64 KiB on some ARM systems, and Apple Silicon uses 16 KiB). The kernel keeps a **page table** per process; x86-64 uses a 4-level tree covering 48 bits (256 TiB) of virtual space, or 5 levels (57 bits, 128 PiB) on newer CPUs.
+
+<Steps items={[
+  { title: 'CPU issues a virtual address', detail: 'Every load, store and instruction fetch uses a virtual address.' },
+  { title: 'TLB lookup', detail: 'The translation lookaside buffer caches recent translations. A hit costs about a cycle.' },
+  { title: 'Page table walk on a miss', detail: 'Hardware walks up to 4 or 5 levels of page tables in memory, often hitting CPU caches. Tens to hundreds of cycles.' },
+  { title: 'Page fault if no valid entry', detail: 'The CPU traps to the kernel, which allocates a page, reads it from a file or swap, or kills the process with SIGSEGV.' },
+  { title: 'Retry the instruction', detail: 'With the mapping installed, the access completes and the TLB is filled.' },
+]} />
+
+<Walkthrough
+  title="A load that triggers a major page fault"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Process', sub: 'reads mmap’d file', x: 10, y: 50, kind: 'service' },
+    { id: 'tlb', label: 'TLB', sub: '~1.5k entries', x: 40, y: 14, kind: 'cache' },
+    { id: 'pt', label: 'Page tables', sub: '4-level walk', x: 40, y: 86, kind: 'worker' },
+    { id: 'kernel', label: 'Kernel', sub: 'fault handler', x: 68, y: 50, kind: 'worker' },
+    { id: 'disk', label: 'NVMe SSD', sub: 'backing file', x: 91, y: 14, kind: 'db' },
+  ]}
+  steps={[
+    { phase: 'Translation', from: 'app', to: 'tlb', label: 'load 0x7f3a2c104a10', tone: 'warn', state: { tlb: 'miss' }, detail: 'The CPU looks up the page number in the TLB and misses.' },
+    { from: 'tlb', to: 'pt', label: 'walk PGD → PUD → PMD → PTE', state: { pt: 'PTE not present' }, detail: 'The MMU walks the page tables in hardware. The final entry is marked not present.' },
+    { phase: 'Page fault', from: 'pt', to: 'kernel', label: 'page fault (not present)', tone: 'warn', detail: 'The CPU traps into the kernel with the faulting address.' },
+    { from: 'kernel', to: 'kernel', label: 'check VMA: file-backed, valid', state: { kernel: 'valid VMA, not cached' }, detail: 'The address is inside a valid mapping, so this is a legitimate fault, not a segfault. The page is not in the page cache.' },
+    { phase: 'Disk read', from: 'kernel', to: 'disk', label: 'read 4 KiB (+ readahead)', state: { app: 'thread sleeping' }, detail: 'A major fault: the thread sleeps while the block is read. About 100 µs on NVMe, 10 ms on an HDD.' },
+    { from: 'disk', to: 'kernel', label: 'data in page cache', state: { kernel: 'page in page cache' }, detail: 'The page lands in the page cache, where other processes can share it.' },
+    { phase: 'Resume', from: 'kernel', to: 'pt', label: 'install PTE → frame 0x1a2b3', state: { pt: 'PTE → 0x1a2b3' }, detail: 'The kernel maps the physical frame into this process’s page table.' },
+    { from: 'pt', to: 'tlb', label: 'fill TLB entry', state: { tlb: 'translation cached' }, detail: 'The instruction restarts, the walk succeeds and the translation is cached.' },
+    { from: 'tlb', to: 'app', label: 'load completes', tone: 'ok', state: { app: null }, detail: 'From the program’s point of view, one memory read just took 100 µs instead of 100 ns.' },
+  ]}
+/>
+
+### Page faults: minor vs major
+
+- **Minor fault**: the page is already in RAM (page cache, a zero page, copy-on-write) and only needs mapping. About a microsecond. Very common at startup and after `malloc` of large blocks.
+- **Major fault**: the data must be read from disk or swap. Hundreds of microseconds to milliseconds. Many major faults mean the working set does not fit in RAM.
+- **Invalid fault**: the address is not mapped at all, so the kernel sends **SIGSEGV** (segmentation fault).
+
+```bash
+ps -o pid,min_flt,maj_flt,rss,vsz,cmd -p 1234   # faults and memory per process
+perf stat -e page-faults,major-faults -p 1234 sleep 10
+grep -E 'MemAvailable|Cached|SwapTotal|AnonPages' /proc/meminfo
+```
+
+### RSS, VSZ and what actually uses RAM
+
+| Metric | Meaning | Gotcha |
+| --- | --- | --- |
+| VSZ / virtual size | All mapped virtual memory | Can be terabytes (Go, JVM reservations); mostly harmless |
+| RSS | Physical pages currently mapped | Counts shared libraries in every process that maps them |
+| PSS | RSS with shared pages divided among sharers | Best per-process estimate of real cost |
+| Anonymous memory | Heap, stacks, private mappings | Can only go to swap, never just dropped |
+| Page cache | File contents cached by the kernel | Reclaimable, but counts toward cgroup usage |
+| `working_set` (cAdvisor) | Usage minus inactive file cache | What Kubernetes uses for eviction decisions |
+
+### Swap, reclaim and the OOM killer
+
+When free memory runs low, the kernel **reclaims**: it drops clean page-cache pages, writes back dirty ones, and swaps out cold anonymous pages if swap exists. Since 6.1, **MGLRU** (multi-generational LRU) makes these choices smarter, and many distros enable it.
+
+If reclaim cannot keep up, the **OOM killer** picks a victim by `oom_score` (mostly proportional to memory used, adjusted by `oom_score_adj` from -1000, never kill, to 1000, kill first) and sends SIGKILL. In a cgroup, crossing `memory.max` triggers the OOM killer **inside that cgroup only**. User-space daemons like `systemd-oomd` act earlier, using pressure stall information (PSI).
+
+```mermaid
+%% What happens as a container approaches its memory limit
+flowchart LR
+  A["Usage rises"] --> B{"Above memory.high?"}
+  B -- no --> A
+  B -- yes --> C["Throttle and reclaim (drop cache, swap if allowed)"]
+  C --> D{"Above memory.max?"}
+  D -- no --> A
+  D -- yes --> E["cgroup OOM killer: SIGKILL largest process"]
+  E --> F["Pod status OOMKilled, exit code 137, restart"]
+```
+
+### Heap, stack and garbage collection
+
+- **Stack**: per-thread, automatic allocation by moving a pointer; freed on function return. Very fast; limited size; overflow crashes the thread.
+- **Heap**: dynamic allocation for objects that outlive a call. Managed manually (`malloc` / `free`, Rust ownership) or by a **garbage collector**.
+
+Allocators matter: glibc malloc can fragment under many threads; **jemalloc**, **tcmalloc** and **mimalloc** reduce fragmentation and contention and are used by Redis, Rust services and many C++ servers.
+
+Garbage collectors trace reachable objects from roots and reclaim the rest:
+
+- **Generational** collectors exploit that most objects die young (JVM G1, .NET, V8).
+- **Concurrent** collectors do most work alongside the application. Java's **ZGC** and **Shenandoah** keep pauses under a millisecond even on multi-terabyte heaps; generational ZGC is the default ZGC mode since JDK 23.
+- **Go** uses a concurrent, non-generational mark-sweep collector tuned by `GOGC` (default 100) and `GOMEMLIMIT` (soft limit, Go 1.19+). Set `GOMEMLIMIT` to roughly 90% of the container limit.
+- **JVM in containers**: the default max heap is 25% of the container limit (`MaxRAMPercentage`); most teams set 60–75%, leaving room for metaspace, thread stacks, direct buffers and code cache.
+
+### NUMA and huge pages
+
+On multi-socket servers (and large single-socket AMD EPYC), memory is split into **NUMA nodes**. Accessing a remote node's RAM costs roughly 1.5–2× local latency and less bandwidth. Databases and JVMs benefit from NUMA-aware allocation (`numactl`, `-XX:+UseNUMA`) or pinning a process to one node.
+
+**Huge pages** (2 MiB or 1 GiB on x86-64) cover more memory per TLB entry: 1,536 entries × 4 KiB covers 6 MiB, while the same entries with 2 MiB pages cover 3 GiB. That cuts TLB misses for large heaps and databases.
+
+- **Explicit huge pages** (`hugetlbfs`, `vm.nr_hugepages`): reserved up front, predictable. Used by Oracle, PostgreSQL `huge_pages=on`, DPDK.
+- **Transparent huge pages (THP)**: the kernel promotes automatically. `always` can cause latency spikes from compaction and memory bloat, so Redis and many databases recommend `madvise` or `never`.
+
+<KeyNumbers items={[
+  { value: '4 KiB', label: 'Standard page size on x86-64' },
+  { value: '2 MiB / 1 GiB', label: 'Huge page sizes on x86-64' },
+  { value: '~100 ns', label: 'DRAM access latency' },
+  { value: '~1 µs', label: 'Minor page fault' },
+  { value: '~100 µs', label: 'Major fault served from NVMe' },
+  { value: '137', label: 'Exit code of an OOM-killed container (128 + SIGKILL 9)' },
+  { value: '25%', label: 'Default JVM max heap as share of container memory' },
+  { value: '1.5–2×', label: 'Remote vs local NUMA access latency' },
+]} />
+
+### Memory limits in Kubernetes
+
+| Setting | Becomes | Effect |
+| --- | --- | --- |
+| `requests.memory` | Scheduler input, eviction ranking | Node must have this much allocatable; pods using more than requested are evicted first under node pressure |
+| `limits.memory` | cgroup `memory.max` | Hard cap; exceeding it OOM-kills the container |
+| Requests equal limits (all containers) | QoS class Guaranteed | Last to be evicted |
+| Requests below limits | QoS class Burstable | Evicted after BestEffort |
+| None set | QoS class BestEffort | First to be evicted |
+
+Two different failures look similar: an **OOMKill** (container exceeded its own limit, restarts in place) and an **eviction** (node under memory pressure, pod is deleted and rescheduled). Check `kubectl describe pod` for `OOMKilled` vs `Evicted`.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'MMU', def: 'Memory management unit: CPU hardware that translates virtual to physical addresses.' },
+  { term: 'Page table', def: 'Per-process tree mapping virtual pages to physical frames, with permission bits.' },
+  { term: 'TLB', def: 'Small cache of recent translations. A TLB miss costs a page walk.' },
+  { term: 'Page fault', def: 'Trap when a page is not mapped or not permitted. Minor, major or invalid.' },
+  { term: 'Copy-on-write', def: 'Pages shared after fork until one side writes, then copied. Makes fork cheap.' },
+  { term: 'Overcommit', def: 'Linux lets processes reserve more than RAM plus swap, betting they will not touch it all.' },
+  { term: 'Swap', def: 'Disk space holding evicted anonymous pages. Slower, but avoids immediate OOM.' },
+  { term: 'OOM killer', def: 'Kernel mechanism that kills a process when memory cannot be reclaimed.' },
+  { term: 'PSI', def: 'Pressure stall information: share of time tasks stall on memory, CPU or I/O.' },
+  { term: 'NUMA', def: 'Non-uniform memory access: RAM attached to different sockets or dies at different distances.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Isolation between processes without any cooperation from programs',
+    'Lazy allocation and overcommit let programs reserve generously at almost no cost',
+    'Shared pages (libraries, page cache, copy-on-write) save large amounts of RAM',
+    'Memory-mapped files make file I/O look like memory access',
+  ]}
+  cons={[
+    'Translation costs: TLB misses and page walks on large, scattered working sets',
+    'Overcommit means failure arrives late, as an OOM kill rather than a malloc error',
+    'Major faults and swapping cause unpredictable latency spikes',
+    'GC and allocator overhead add CPU and pause time in managed runtimes',
+  ]}
+/>
+
+## Best practices
+
+- **Set memory requests equal to limits** for critical services (Guaranteed QoS) and size limits from measured peak plus headroom.
+- **Tell the runtime about the limit**: `-XX:MaxRAMPercentage=70` for the JVM, `GOMEMLIMIT` for Go, `--max-old-space-size` for Node.
+- **Alert before the kill**: watch working set vs limit, PSI memory, and major faults; restart counts with reason OOMKilled.
+- **Prefer `madvise` THP** for latency-sensitive servers; use explicit huge pages for large databases.
+- **Avoid swap for latency-critical tiers**, or allow only a small amount as a safety buffer; Kubernetes node swap support lets you choose per node.
+- **Use a modern allocator** (jemalloc, mimalloc) for C/C++/Rust services with fragmentation problems.
+- **Profile allocation**, not just heap size: allocation rate drives GC CPU and pauses.
+
+## Real-world examples
+
+<Callout type="example">
+- **Redis** forks for RDB snapshots and relies on copy-on-write; heavy writes during a snapshot can nearly double memory, which is why Redis warns about overcommit and THP.
+- **Discord** moved a latency-critical service from Go to Rust partly to escape GC-induced latency spikes on a large in-memory cache.
+- **Netflix and LinkedIn** run large JVM fleets with ZGC or G1 tuned for low pause times.
+- **PostgreSQL** relies on the OS page cache plus its own `shared_buffers`, and recommends explicit huge pages for big `shared_buffers`.
+- **Kubernetes** clusters everywhere see the classic incident: a JVM with default heap settings plus off-heap buffers exceeds its pod limit and is OOMKilled under load.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2017', title: '5-level paging', detail: 'Linux support for 57-bit addresses on Intel Ice Lake and later.' },
+  { when: '2019', title: 'PSI', detail: 'Pressure stall information in Linux 4.20 enables systemd-oomd and smarter autoscaling.' },
+  { when: '2022', title: 'MGLRU and GOMEMLIMIT', detail: 'Multi-generational LRU in Linux 6.1; Go 1.19 adds a soft memory limit.' },
+  { when: '2023–24', title: 'Generational ZGC', detail: 'JDK 21 adds it, JDK 23 makes it the default ZGC mode.' },
+  { when: '2025', title: 'Kubernetes node swap', detail: 'Swap support for Linux nodes reaches general availability, with LimitedSwap for Burstable pods.' },
+]} />
+
+<Callout type="trend">
+- **CXL memory expansion** attaches extra DRAM over PCIe-like links, adding a new slower memory tier; kernels now do memory tiering to place hot pages in local DRAM.
+- **Folios and large folios** in the Linux kernel manage memory in bigger chunks than 4 KiB, cutting overhead for file systems and anonymous memory.
+- **Memory tagging** (ARM MTE) and hardware pointer checks help catch use-after-free bugs in production at low cost.
+- **In-place pod resize** in Kubernetes lets you grow a pod's memory limit without a restart.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Stack', tagline: 'Fast, automatic, scoped', points: ['Allocation is a pointer bump', 'Freed when the function returns', 'Per thread, small and fixed limit', 'Escape analysis moves objects here in Go and the JVM'] },
+  { title: 'Heap', tagline: 'Flexible, shared, managed', points: ['Objects outlive the call that made them', 'Needs malloc/free or a GC', 'Fragmentation and GC pauses', 'Shared between threads'] },
+  { title: 'Memory-mapped file', tagline: 'Files as memory', points: ['Pages come from the page cache on demand', 'Zero-copy reads, shared across processes', 'Faults and I/O errors become signals', 'Used by LMDB, Kafka indexes, model weights'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+Virtual memory is a **hotel with room numbers on key cards**. Each guest (process) thinks they own rooms 1 to 1,000, but the front desk (MMU and page tables) maps those numbers to real rooms. The desk clerk's sticky notes are the TLB. A room is only prepared when you first open the door (page fault). Rarely used luggage goes to the basement storage (swap). When the hotel is truly full, security (the OOM killer) escorts the guest using the most space out of the building.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A TLB has 1,536 entries and the process uses 4 KiB pages. How much memory can it map without a TLB miss?"
+  options={['About 6 MiB', 'About 64 MiB', 'About 1.5 GiB', 'About 6 GiB']}
+  answer={0}
+  explain="1,536 × 4 KiB is 6 MiB. With 2 MiB huge pages the same entries would cover about 3 GiB, which is why huge pages help large working sets."
+/>
+
+<Quiz
+  q="Redis with a 10 GB dataset forks a child for BGSAVE. During the save, memory usage on the host climbs by several GB. Why?"
+  options={['fork copies the full 10 GB before the child starts', 'The child reloads the RDB file into memory', 'The kernel disables page sharing while a snapshot runs', 'Copy-on-write: every page the parent modifies after the fork gets duplicated']}
+  answer={3}
+  explain="fork shares pages read-only. Each write by the parent copies the touched page, so a write-heavy workload can nearly double memory during the save."
+/>
+
+## Interview questions
+
+<QA q="What is virtual memory and why do operating systems use it?">
+Virtual memory gives each process its own private address space that the MMU and kernel map to physical RAM page by page. It provides **isolation** (no process can address another's memory), **lazy allocation** (pages are assigned on first touch), **sharing** (libraries, page cache, copy-on-write after fork), memory-mapped files and the ability to use swap. The cost is translation overhead, mitigated by the TLB and huge pages.
+</QA>
+
+<QA q="What is the difference between a minor and a major page fault?">
+A **minor** fault happens when the page is already in physical memory (in the page cache, a fresh zero page, or a copy-on-write page) and the kernel only needs to update the page table: about a microsecond. A **major** fault requires reading the page from disk or swap: 100 µs on NVMe, milliseconds on HDD. A spike in major faults means the working set no longer fits in RAM.
+</QA>
+
+<QA q="A pod keeps getting OOMKilled but the heap graph looks fine. What do you check?">
+
+- The container limit counts **all** memory in the cgroup, not just the heap: JVM metaspace, thread stacks (threads × stack size), direct and mapped buffers, native libraries, and page cache that cannot be reclaimed fast enough.
+- Compare `container_memory_working_set_bytes` with the limit, and use JVM Native Memory Tracking or `pmap` to find non-heap usage.
+- Check heap settings: `MaxRAMPercentage` too high leaves no room for non-heap memory.
+- Check if a sidecar in the same pod is the one being killed.
+
+Then fix by right-sizing the heap, capping direct memory and thread counts, or raising the limit.
+
+</QA>
+
+<QA q="How does the Linux OOM killer choose which process to kill?">
+It computes an `oom_score` for each process, mostly proportional to its memory footprint (RSS plus swap plus page tables) relative to available memory, then adds `oom_score_adj` (-1000 to 1000). The highest score is killed with SIGKILL. In containers, the cgroup OOM killer only considers processes inside the cgroup that hit its limit. Kubernetes sets `oom_score_adj` by QoS class so BestEffort pods die first and Guaranteed last.
+</QA>
+
+<QA q="What is the TLB and why do huge pages help?">
+The TLB is a small CPU cache of virtual-to-physical translations, typically around 64 entries in L1 and 1,500–2,000 in the second level. A miss forces a multi-level page table walk. With 4 KiB pages, the TLB covers only a few megabytes; a database with a 100 GB buffer pool misses constantly. 2 MiB pages make each entry cover 512 times more memory, so TLB misses drop sharply and throughput rises, often by several percent to tens of percent.
+</QA>
+
+<QA q="Why do Redis and many databases recommend disabling transparent huge pages?">
+With THP set to `always`, the kernel may stall allocations to compact memory into 2 MiB chunks, causing latency spikes. After a fork, copy-on-write duplicates a whole 2 MiB page when a single byte changes, inflating memory during snapshots. And sparse access patterns waste RAM. Setting THP to `madvise` lets applications opt in only where it helps.
+</QA>
+
+<QA q="How do you size the JVM heap inside a 4 GB container?">
+Leave room for non-heap memory. A common start is `-XX:MaxRAMPercentage=70`, giving about 2.8 GB of heap and about 1.2 GB for metaspace, code cache, thread stacks, GC structures and direct buffers. Set initial and max heap equal for predictable behaviour, use G1 or ZGC depending on latency goals, then load test and watch working set vs limit and GC pause times. Adjust if many threads or Netty direct buffers are in use.
+</QA>
+
+<QA q="What is NUMA and how can it hurt performance?">
+On NUMA systems each CPU socket (or chiplet group) has its own local memory; accessing another node's memory is about 1.5–2× slower with lower bandwidth. If a process's threads run on one node while its memory sits on another, every cache miss pays the remote penalty. Fixes include NUMA-aware runtimes, `numactl --cpunodebind --membind`, Kubernetes Topology Manager, or running one instance per node.
+</QA>
+
+<Callout type="key">
+Programs see **virtual** memory; the MMU, page tables and TLB translate it to physical **pages** on demand. Know minor vs major faults, RSS vs working set, how the **OOM killer** and **cgroup limits** behave, and how to size managed heaps so the runtime and the container agree. Huge pages help big heaps; THP `always` often hurts.
+</Callout>

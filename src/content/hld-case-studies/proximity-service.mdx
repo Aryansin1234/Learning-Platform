@@ -279,15 +279,15 @@ sequenceDiagram
     { id: 'db', label: 'Read replica', sub: 'business table', x: 80, y: 85, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'gw', label: 'GET /search/nearby r=2000', detail: 'The app sends its rounded location, a radius of 2 km and the category coffee. The gateway authenticates and applies a per-user rate limit.' },
-    { from: 'gw', to: 'lbs', label: 'forward', detail: 'Any search replica can answer because the index is read-only and identical on every instance.' },
-    { from: 'lbs', to: 'lbs', label: 'cells = 9q8yy + 8 neighbours', detail: 'For a 2 km radius, geohash length 5 (about 4.9 km cells) is large enough that the circle lies inside the 3x3 block around the user cell.' },
-    { from: 'lbs', to: 'redis', label: 'MGET 9 cell lists', detail: 'Each key holds the business IDs in that cell. Hot downtown cells are almost always cached.' },
-    { from: 'redis', to: 'lbs', label: '~900 IDs', tone: 'ok', detail: 'Candidates include businesses outside the 2 km circle because cells are squares. They are filtered next.' },
-    { from: 'lbs', to: 'biz', label: 'batch summaries(900)', detail: 'Summaries hold lat, lng, category, hours and rating, which is enough to filter and rank without full details.' },
-    { from: 'biz', to: 'db', label: 'misses only', tone: 'warn', detail: 'Most summaries come from a cache in front of the business service. Misses fall through to a read replica and are cached.' },
-    { from: 'lbs', to: 'lbs', label: 'haversine filter, rank', detail: 'Exact great-circle distance drops points outside the radius. Category and open-now filters apply, then rank by distance, rating or a relevance model.' },
-    { from: 'lbs', to: 'app', label: '20 results + cursor', tone: 'ok', detail: 'The response is compact. The app fetches full details and photos only when the user taps a result.' },
+    { phase: 'Request', from: 'app', to: 'gw', label: 'GET /search/nearby r=2000', ms: 30, detail: 'The app sends its rounded location, a radius of 2 km and the category coffee. The gateway authenticates and applies a per-user rate limit.' },
+    { from: 'gw', to: 'lbs', label: 'forward', ms: 1, detail: 'Any search replica can answer because the index is read-only and identical on every instance.' },
+    { phase: 'Candidates', from: 'lbs', to: 'lbs', label: 'cells = 9q8yy + 8 neighbours', ms: 0.05, state: { lbs: '9 cells to read' }, detail: 'For a 2 km radius, geohash length 5 (about 4.9 km cells) is large enough that the circle lies inside the 3x3 block around the user cell.' },
+    { from: 'lbs', to: 'redis', label: 'MGET 9 cell lists', ms: 0.5, detail: 'Each key holds the business IDs in that cell. Hot downtown cells are almost always cached.' },
+    { from: 'redis', to: 'lbs', label: '~900 IDs', tone: 'ok', ms: 0.5, state: { lbs: '~900 candidates' }, detail: 'Candidates include businesses outside the 2 km circle because cells are squares. They are filtered next.' },
+    { phase: 'Filter and rank', from: 'lbs', to: 'biz', label: 'batch summaries(900)', ms: 2, detail: 'Summaries hold lat, lng, category, hours and rating, which is enough to filter and rank without full details.' },
+    { from: 'biz', to: 'db', label: 'misses only', tone: 'warn', ms: 3, detail: 'Most summaries come from a cache in front of the business service. Misses fall through to a read replica and are cached.' },
+    { from: 'lbs', to: 'lbs', label: 'haversine filter, rank', ms: 1, state: { lbs: 'top 20 within 2 km' }, detail: 'Exact great-circle distance drops points outside the radius. Category and open-now filters apply, then rank by distance, rating or a relevance model.' },
+    { from: 'lbs', to: 'app', label: '20 results + cursor', tone: 'ok', ms: 30, state: { app: '20 coffee shops' }, detail: 'The response is compact. The app fetches full details and photos only when the user taps a result.' },
   ]}
 />
 
@@ -428,6 +428,22 @@ Two caches, keyed so that **many users share entries**:
 <Callout type="analogy">
 A **city map divided into numbered squares**, like an old street atlas. To find pizza near you, you look at your square and the eight squares around it, list every pizzeria printed there, then use a ruler to drop the ones too far away. Busy downtown squares are drawn at a larger zoom (quadtree), and the shop keeps a pre-printed list for each square on the counter (cache) so nobody redraws the map for every customer.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The index covers 200 million businesses at about 20 bytes per entry (cell plus business id). Roughly how much memory does it need per replica?"
+  options={['About 4 GB', 'About 400 MB', 'About 40 GB', 'About 400 GB']}
+  answer={0}
+  explain="200M × 20 bytes is about 4 GB, small enough to replicate whole on every search node, which is why read scaling is just adding replicas."
+/>
+
+<Quiz
+  q="After reading the 9 geohash cells, why must the service still compute haversine distance for each candidate?"
+  options={['Geohash strings may collide between cities', 'Redis returns ids in random order', 'To convert miles to kilometres', 'The square cells cover far more area than the 2 km circle, so many candidates lie outside the radius']}
+  answer={3}
+  explain="A 3x3 block of about 4.9 km cells spans roughly 15 km per side. The cells only shortlist candidates; exact distance decides what is inside the radius."
+/>
 
 ## Interview questions
 

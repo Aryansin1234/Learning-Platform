@@ -83,15 +83,15 @@ Step through one authenticated call to see what the gateway actually sends and c
     { id: 'svc', label: 'Order service', sub: 'internal', x: 89, y: 50, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'gw', label: 'GET /orders · Bearer eyJhbGci...', detail: 'The app sends the access token it got from the identity provider in the Authorization header.' },
-    { from: 'gw', to: 'idp', label: 'GET /.well-known/jwks.json', detail: 'Only when the token’s key id (kid) is not in the gateway’s key cache. Normally the keys are already cached for hours.' },
-    { from: 'idp', to: 'gw', label: 'JWKS: kid k1, RSA public key', detail: 'The gateway caches the public keys. It never needs the IdP on the hot path.' },
-    { from: 'gw', to: 'gw', label: 'verify RS256 sig, exp, iss, aud', detail: 'Signature checked locally with the public key, then expiry, issuer and audience. Any failure returns 401 here.' },
-    { from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:user:42', detail: 'One atomic Lua call checks and spends a token for user 42, shared by all gateway instances.' },
-    { from: 'redis', to: 'gw', label: 'allowed=1, remaining=99', tone: 'ok', detail: 'Under quota. Had it been 0, the gateway would answer 429 with Retry-After and stop.' },
-    { from: 'gw', to: 'svc', label: 'GET /orders + X-User-Id: 42', detail: 'Route matched on path. The gateway strips the external token or passes verified claims as headers.' },
-    { from: 'svc', to: 'gw', label: '200 OK · application/json', detail: 'The service only does business logic: it trusts the identity the gateway forwarded.' },
-    { from: 'gw', to: 'client', label: '200 OK + RateLimit headers', tone: 'ok', detail: 'The gateway adds rate-limit headers, compresses, logs the call and closes the trace span.' },
+    { phase: 'Authentication', from: 'client', to: 'gw', label: 'GET /orders · Bearer eyJhbGci...', ms: 40, detail: 'The app sends the access token it got from the identity provider in the Authorization header.' },
+    { from: 'gw', to: 'idp', label: 'GET /.well-known/jwks.json', ms: 20, detail: 'Only when the token’s key id (kid) is not in the gateway’s key cache. Normally the keys are already cached for hours.' },
+    { from: 'idp', to: 'gw', label: 'JWKS: kid k1, RSA public key', ms: 20, state: { gw: 'JWKS k1 cached' }, detail: 'The gateway caches the public keys. It never needs the IdP on the hot path.' },
+    { from: 'gw', to: 'gw', label: 'verify RS256 sig, exp, iss, aud', ms: 1, state: { client: 'user 42 verified' }, detail: 'Signature checked locally with the public key, then expiry, issuer and audience. Any failure returns 401 here.' },
+    { phase: 'Rate limit', from: 'gw', to: 'redis', label: 'EVALSHA token_bucket rl:user:42', ms: 1, detail: 'One atomic Lua call checks and spends a token for user 42, shared by all gateway instances.' },
+    { from: 'redis', to: 'gw', label: 'allowed=1, remaining=99', tone: 'ok', ms: 1, state: { redis: 'rl:user:42 = 99' }, detail: 'Under quota. Had it been 0, the gateway would answer 429 with Retry-After and stop.' },
+    { phase: 'Routing', from: 'gw', to: 'svc', label: 'GET /orders + X-User-Id: 42', ms: 1, detail: 'Route matched on path. The gateway strips the external token or passes verified claims as headers.' },
+    { from: 'svc', to: 'gw', label: '200 OK · application/json', ms: 15, detail: 'The service only does business logic: it trusts the identity the gateway forwarded.' },
+    { from: 'gw', to: 'client', label: '200 OK + RateLimit headers', tone: 'ok', ms: 40, state: { client: '200, 99 left' }, detail: 'The gateway adds rate-limit headers, compresses, logs the call and closes the trace span.' },
   ]}
 />
 
@@ -221,6 +221,22 @@ Many systems run both: the gateway at the edge, the mesh behind it.
 <Callout type="analogy">
 An **office receptionist**. Visitors (requests) never wander the building looking for the right desk. The receptionist checks their ID (authentication), confirms they have an appointment (authorization), turns people away when too many arrive at once (rate limiting), and sends each visitor to the right department (routing). The departments can move floors without visitors noticing.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The gateway validates JWTs locally with cached JWKS keys. A user’s 15-minute access token is revoked at the IdP after 2 minutes. What happens by default?"
+  options={['The gateway keeps accepting it until it expires, unless you add short lifetimes, introspection or a deny list', 'The gateway rejects it at once because the IdP pushes revocations', 'The signature stops verifying as soon as the token is revoked', 'The gateway refetches JWKS on every request, so it notices the revocation']}
+  answer={0}
+  explain="Local JWT validation only checks signature and claims, so a revoked token stays valid until exp. That is the price of not calling the IdP on the hot path."
+/>
+
+<Quiz
+  q="You run 6 gateway instances behind a round-robin load balancer. Each keeps an in-memory counter with a limit of 100 requests per minute per user. What is the worst-case effective limit for one user?"
+  options={['100 per minute', 'About 17 per minute', 'About 600 per minute', 'Unbounded']}
+  answer={2}
+  explain="Each instance allows 100 independently and the user’s requests are spread over all six. A shared store such as Redis, or a per-instance limit of 100/6, fixes it."
+/>
 
 ## Interview questions
 

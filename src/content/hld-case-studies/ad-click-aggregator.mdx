@@ -274,14 +274,14 @@ sequenceDiagram
     { id: 'batch', label: 'Batch job', sub: 'daily recompute', x: 72, y: 82, kind: 'worker' },
   ]}
   steps={[
-    { from: 'u', to: 'cs', label: 'GET /c ad_123 at 10:14:50', detail: 'The user taps an ad. The click service verifies the signed impression, assigns clk_7a91 with event time 10:14:50 and redirects.' },
-    { from: 'cs', to: 'k', label: 'produce clk_7a91', tone: 'warn', detail: 'The broker acknowledgement is slow, so the idempotent producer retries. The broker may receive the record twice, or a local spool ships it 40 seconds later.' },
-    { from: 'k', to: 'dd', label: 'two copies of clk_7a91', detail: 'Both copies reach the dedup operator, partitioned by click_id so they land on the same task.' },
-    { from: 'dd', to: 'dd', label: 'first seen, second dropped', tone: 'ok', detail: 'Keyed state remembers clk_7a91 for 24 hours. The second copy is counted as a duplicate metric and discarded.' },
-    { from: 'dd', to: 'win', label: 'clk_7a91 event 10:14:50', tone: 'warn', detail: 'It arrives after the watermark passed 10:15:00, so the 10:14 window already fired with 1,829 clicks. It is within the 10 minute allowed lateness.' },
-    { from: 'win', to: 'olap', label: 'upsert 10:14 = 1,830 v2', tone: 'ok', detail: 'The window re-fires with a higher version. The OLAP table keeps the latest version per key, so the minute now shows 1,830, not 3,659.' },
-    { from: 'batch', to: 'batch', label: 'recount day from lake', detail: 'Overnight, the batch job recounts all deduplicated, valid clicks from the raw log, including any beyond allowed lateness.' },
-    { from: 'batch', to: 'olap', label: 'reconcile, mark final', tone: 'ok', detail: 'Stream and batch agree for ad_123, so the day is marked final and billing reads the batch figure.' },
+    { phase: 'Ingest', from: 'u', to: 'cs', label: 'GET /c ad_123 at 10:14:50', detail: 'The user taps an ad. The click service verifies the signed impression, assigns clk_7a91 with event time 10:14:50 and redirects.' },
+    { from: 'cs', to: 'k', label: 'produce clk_7a91', tone: 'warn', state: { k: 'clk_7a91 ×2' }, detail: 'The broker acknowledgement is slow, so the idempotent producer retries. The broker may receive the record twice, or a local spool ships it 40 seconds later.' },
+    { phase: 'Dedup', from: 'k', to: 'dd', label: 'two copies of clk_7a91', detail: 'Both copies reach the dedup operator, partitioned by click_id so they land on the same task.' },
+    { from: 'dd', to: 'dd', label: 'first seen, second dropped', tone: 'ok', state: { dd: 'seen clk_7a91 · 24h' }, detail: 'Keyed state remembers clk_7a91 for 24 hours. The second copy is counted as a duplicate metric and discarded.' },
+    { phase: 'Windowing', from: 'dd', to: 'win', label: 'clk_7a91 event 10:14:50', tone: 'warn', state: { win: '10:14 fired · 1,829' }, detail: 'It arrives after the watermark passed 10:15:00, so the 10:14 window already fired with 1,829 clicks. It is within the 10 minute allowed lateness.' },
+    { from: 'win', to: 'olap', label: 'upsert 10:14 = 1,830 v2', tone: 'ok', state: { win: '10:14 = 1,830', olap: '10:14 = 1,830 v2' }, detail: 'The window re-fires with a higher version. The OLAP table keeps the latest version per key, so the minute now shows 1,830, not 3,659.' },
+    { phase: 'Reconcile', from: 'batch', to: 'batch', label: 'recount day from lake', detail: 'Overnight, the batch job recounts all deduplicated, valid clicks from the raw log, including any beyond allowed lateness.' },
+    { from: 'batch', to: 'olap', label: 'reconcile, mark final', tone: 'ok', state: { olap: 'day final' }, detail: 'Stream and batch agree for ad_123, so the day is marked final and billing reads the batch figure.' },
   ]}
 />
 
@@ -396,6 +396,22 @@ Pacing needs spend per campaign within seconds to stop serving ads when the budg
 <Callout type="analogy">
 A **toll plaza on a highway**. Every car passing a gate is photographed with a unique ticket number (click ID) before the barrier opens, and the barrier never waits for the accounting office (fast redirect). Clerks tally cars per minute (tumbling windows); if a photo arrives late from a jammed camera, they amend that minute's tally (late events). Duplicate photos of the same ticket are ignored (dedup), and cars with fake plates are flagged (fraud). Each night the full photo archive is recounted and compared with the live tallies, and only the recounted number goes on the monthly bill (batch reconciliation).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Clicks average 10,000 per second and each raw event is about 1 KB. Roughly how much raw click log lands per day?"
+  options={['About 86 GB', 'About 0.86 TB', 'About 8.6 TB', 'About 86 TB']}
+  answer={1}
+  explain="10,000 × 1 KB is 10 MB/s, and 86,400 seconds per day gives about 864 GB. Peaks of several times the average push the provisioning target higher."
+/>
+
+<Quiz
+  q="A late click makes the 10:14 window fire a second time. Why does the sink upsert a versioned row instead of appending the new count?"
+  options={['Appends are slower in columnar stores', 'OLAP engines cannot sum rows at query time', 'Versioned rows compress better', 'Appending would add 1,830 to the earlier 1,829, while an upsert by key and version replaces it idempotently']}
+  answer={3}
+  explain="A re-fired window emits the full new total, not a delta. Keeping only the latest version per key makes retries and re-fires safe."
+/>
 
 ## Interview questions
 

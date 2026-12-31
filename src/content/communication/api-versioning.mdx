@@ -72,16 +72,16 @@ Stripe is the classic reference for versioning done well:
     { id: 'core', label: 'Charges API', sub: 'latest only', x: 88, y: 40, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'gw', label: 'POST /v1/charges + Acme-Version', detail: 'The partner sends `Acme-Version: 2023-10-16`, the date it integrated against. Without the header, the gateway would use the version pinned on the account.' },
-    { from: 'gw', to: 'reg', label: 'lookup 2023-10-16', detail: 'The gateway checks that this version still exists and reads its lifecycle: deprecated, with a sunset date set.' },
-    { from: 'reg', to: 'gw', label: 'supported, sunset 2027-03-31', tone: 'warn', detail: 'Still served, but scheduled for removal. The gateway remembers to add deprecation headers to the response.' },
-    { from: 'gw', to: 'ver', label: 'request + version=2023-10-16', detail: 'The request moves to the transformation layer along with the version it must look like.' },
-    { from: 'ver', to: 'ver', label: 'upgrade request: card -> payment_method', detail: 'Request changes are applied oldest to newest. Here an old `card` parameter is mapped to the newer `payment_method` field.' },
-    { from: 'ver', to: 'core', label: 'POST /charges (current schema)', detail: 'The core service only knows the latest contract. It has no if-version branches in its business logic.' },
-    { from: 'core', to: 'ver', label: '200 Charge (latest shape)', tone: 'ok', detail: 'The response uses today’s field names and structure.' },
-    { from: 'ver', to: 'ver', label: 'downgrade: newest -> 2023-10-16', detail: 'Each version change module since 2023-10-16 is reversed in turn, for example re-adding a removed field and renaming `amount_details` back.' },
-    { from: 'ver', to: 'gw', label: '200 Charge (2023-10-16 shape)', tone: 'ok', detail: 'The body is now exactly what this client was built to parse.' },
-    { from: 'gw', to: 'client', label: '200 + Deprecation + Sunset', tone: 'ok', detail: 'The client gets a working response plus machine-readable notice that this version will be turned off, with a link to the migration guide.' },
+    { phase: 'Gateway', from: 'client', to: 'gw', label: 'POST /v1/charges + Acme-Version', ms: 40, detail: 'The partner sends `Acme-Version: 2023-10-16`, the date it integrated against. Without the header, the gateway would use the version pinned on the account.' },
+    { from: 'gw', to: 'reg', label: 'lookup 2023-10-16', ms: 1, detail: 'The gateway checks that this version still exists and reads its lifecycle: deprecated, with a sunset date set.' },
+    { from: 'reg', to: 'gw', label: 'supported, sunset 2027-03-31', tone: 'warn', ms: 1, state: { gw: 'deprecated version' }, detail: 'Still served, but scheduled for removal. The gateway remembers to add deprecation headers to the response.' },
+    { phase: 'Upgrade', from: 'gw', to: 'ver', label: 'request + version=2023-10-16', ms: 1, detail: 'The request moves to the transformation layer along with the version it must look like.' },
+    { from: 'ver', to: 'ver', label: 'upgrade request: card -> payment_method', ms: 1, state: { ver: 'request: latest shape' }, detail: 'Request changes are applied oldest to newest. Here an old `card` parameter is mapped to the newer `payment_method` field.' },
+    { from: 'ver', to: 'core', label: 'POST /charges (current schema)', ms: 1, detail: 'The core service only knows the latest contract. It has no if-version branches in its business logic.' },
+    { from: 'core', to: 'ver', label: '200 Charge (latest shape)', tone: 'ok', ms: 30, detail: 'The response uses today’s field names and structure.' },
+    { phase: 'Downgrade', from: 'ver', to: 'ver', label: 'downgrade: newest -> 2023-10-16', ms: 1, state: { ver: 'response: 2023-10-16' }, detail: 'Each version change module since 2023-10-16 is reversed in turn, for example re-adding a removed field and renaming `amount_details` back.' },
+    { from: 'ver', to: 'gw', label: '200 Charge (2023-10-16 shape)', tone: 'ok', ms: 1, detail: 'The body is now exactly what this client was built to parse.' },
+    { from: 'gw', to: 'client', label: '200 + Deprecation + Sunset', tone: 'ok', ms: 40, state: { client: 'sunset 2027-03-31' }, detail: 'The client gets a working response plus machine-readable notice that this version will be turned off, with a link to the migration guide.' },
   ]}
 />
 
@@ -273,6 +273,22 @@ sequenceDiagram
 <Callout type="analogy">
 An API is like a **power socket**. You can make the power station bigger, greener and cheaper without anyone noticing, as long as the socket shape stays the same (additive changes). If you must change the plug, you sell adapters (version transformation layer), announce the date the old sockets will be removed (Sunset), and keep both kinds in the wall for a long time.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="With Stripe-style date versioning, an account is pinned to 2023-10-16. Three newer versions have shipped since. A request arrives from that account with no version header. Which response shape does it get?"
+  options={['The 2023-10-16 shape pinned on the account', 'The latest version', 'The oldest version still supported', 'An error asking the client to send a version header']}
+  answer={0}
+  explain="The account pin is the default, so existing integrations never change behaviour by surprise. A header can override it per request, which is how clients test an upgrade."
+/>
+
+<Quiz
+  q="The version layer holds one change module per version. A client is 5 versions behind the latest. How is its response produced?"
+  options={['Only the single module for its own version runs', 'Every module ever written runs, in creation order', 'The 5 newer modules are applied in reverse, newest first, to downgrade the latest response', 'No modules run; the core service branches on the version']}
+  answer={2}
+  explain="Requests are upgraded oldest to newest and responses are downgraded newest to oldest, one step per version change. The core service only ever speaks the latest contract."
+/>
 
 ## Interview questions
 

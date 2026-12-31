@@ -137,16 +137,16 @@ Step through the full flow below, from the first redirect to the RBAC check insi
     { id: 'api', label: 'Orders API', sub: 'resource server', x: 64, y: 84, kind: 'service' },
   ]}
   steps={[
-    { from: 'app', to: 'browser', label: '302 /authorize?code_challenge=…', detail: 'The user clicks Log in. The app creates a random `code_verifier`, keeps it, and sends only `code_challenge = BASE64URL(SHA256(verifier))` plus `state` in the redirect.' },
-    { from: 'browser', to: 'as', label: 'GET /authorize + login, MFA', detail: 'The browser lands on the authorization server. The user signs in with password and MFA (or a passkey) and approves the requested scopes. The app never sees the password.' },
-    { from: 'as', to: 'browser', label: '302 /callback?code=…&state=…', detail: 'The server stores the challenge with a one-time, short-lived authorization code and redirects back to the registered redirect URI.' },
-    { from: 'browser', to: 'app', label: 'GET /callback?code=…&state=…', detail: 'The app checks that `state` matches what it sent, which blocks CSRF on the login flow.' },
-    { from: 'app', to: 'as', label: 'POST /token code + code_verifier', detail: 'Back-channel call. The server hashes the verifier and compares it to the stored challenge. A thief holding only the code fails here.' },
-    { from: 'as', to: 'app', label: 'access_token (JWT) + id_token', tone: 'ok', detail: 'The app receives a short-lived access token, an ID token describing the user, and usually a refresh token.' },
-    { from: 'app', to: 'api', label: 'GET /orders · Bearer eyJhbGci…', detail: 'The app calls the API with the access token in the `Authorization` header.' },
-    { from: 'api', to: 'api', label: 'verify sig (JWKS), iss, aud, exp', detail: 'The API checks the signature with the authorization server’s cached public keys (JWKS), then issuer, audience and expiry. This is authentication of the request.' },
-    { from: 'api', to: 'api', label: 'RBAC: role viewer → orders:read', detail: 'Now authorization: the token’s roles or scopes are mapped to permissions. Viewer may read orders, so the request is allowed.' },
-    { from: 'api', to: 'app', label: '200 OK [orders]', tone: 'ok', detail: 'Data returns. Had the role lacked the permission, the API would answer `403 Forbidden`; an invalid token would get `401`.' },
+    { phase: 'Login', from: 'app', to: 'browser', label: '302 /authorize?code_challenge=…', ms: 30, state: { app: 'verifier + state saved' }, detail: 'The user clicks Log in. The app creates a random `code_verifier`, keeps it, and sends only `code_challenge = BASE64URL(SHA256(verifier))` plus `state` in the redirect.' },
+    { from: 'browser', to: 'as', label: 'GET /authorize + login, MFA', ms: 60, state: { browser: 'signed in at AS' }, detail: 'The browser lands on the authorization server. The user signs in with password and MFA (or a passkey) and approves the requested scopes. The app never sees the password.' },
+    { from: 'as', to: 'browser', label: '302 /callback?code=…&state=…', ms: 30, state: { as: 'code + challenge stored' }, detail: 'The server stores the challenge with a one-time, short-lived authorization code and redirects back to the registered redirect URI.' },
+    { from: 'browser', to: 'app', label: 'GET /callback?code=…&state=…', ms: 30, detail: 'The app checks that `state` matches what it sent, which blocks CSRF on the login flow.' },
+    { phase: 'Token exchange', from: 'app', to: 'as', label: 'POST /token code + code_verifier', ms: 40, detail: 'Back-channel call. The server hashes the verifier and compares it to the stored challenge. A thief holding only the code fails here.' },
+    { from: 'as', to: 'app', label: 'access_token (JWT) + id_token', tone: 'ok', ms: 40, state: { as: 'code consumed', app: 'access + ID token' }, detail: 'The app receives a short-lived access token, an ID token describing the user, and usually a refresh token.' },
+    { phase: 'API call', from: 'app', to: 'api', label: 'GET /orders · Bearer eyJhbGci…', ms: 2, detail: 'The app calls the API with the access token in the `Authorization` header.' },
+    { from: 'api', to: 'api', label: 'verify sig (JWKS), iss, aud, exp', ms: 1, state: { api: 'token valid · Asha' }, detail: 'The API checks the signature with the authorization server’s cached public keys (JWKS), then issuer, audience and expiry. This is authentication of the request.' },
+    { from: 'api', to: 'api', label: 'RBAC: role viewer → orders:read', ms: 1, state: { api: 'viewer: read allowed' }, detail: 'Now authorization: the token’s roles or scopes are mapped to permissions. Viewer may read orders, so the request is allowed.' },
+    { from: 'api', to: 'app', label: '200 OK [orders]', tone: 'ok', ms: 10, detail: 'Data returns. Had the role lacked the permission, the API would answer `403 Forbidden`; an invalid token would get `401`.' },
   ]}
 />
 
@@ -222,6 +222,22 @@ flowchart LR
 <Callout type="analogy">
 At the **airport**, the **passport check** is authentication: it proves you are who you say you are. The **boarding pass** is authorization: it decides which flight, which seat and whether you can enter the business lounge. A valid passport does not get you onto any plane you like, and a boarding pass without a matching passport gets you nowhere.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An attacker intercepts the authorization code on the redirect in a PKCE flow. Why can they not redeem it?"
+  options={['The code is encrypted with the user’s password', 'The token endpoint also requires the original `code_verifier`, which never left the app', 'Codes are only valid from the user’s IP address', 'The authorization server checks the `state` parameter on the token call']}
+  answer={1}
+  explain="The server stored only the hash of the verifier. Without the verifier itself the token exchange fails, so a stolen code is useless."
+/>
+
+<Quiz
+  q="A user with a valid, unexpired token calls an endpoint that their role does not permit. Which status code fits?"
+  options={['401 Unauthorized', '400 Bad Request', '302 redirect to the login page', '403 Forbidden']}
+  answer={3}
+  explain="Authentication succeeded, so 401 is wrong. 403 means the caller is known but not allowed, which is an authorization failure."
+/>
 
 ## Interview questions
 

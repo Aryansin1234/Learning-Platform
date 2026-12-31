@@ -160,16 +160,16 @@ env.enableCheckpointing(30_000);              // checkpoint every 30 s
     { id: 'ch', label: 'ClickHouse', sub: 'ReplacingMergeTree', x: 86, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'web', to: 'kafka', label: 'produce page=/home ts=12:00:58', detail: 'The collector writes each click to Kafka, keyed by user so one user stays in order on one partition. The event carries its own event time.' },
+    { phase: 'Ingest', from: 'web', to: 'kafka', label: 'produce page=/home ts=12:00:58', detail: 'The collector writes each click to Kafka, keyed by user so one user stays in order on one partition. The event carries its own event time.' },
     { from: 'kafka', to: 'flink', label: 'poll partition 3, offset 88120', detail: 'The Flink Kafka source pulls records and assigns timestamps from the event, not from the clock.' },
-    { from: 'flink', to: 'flink', label: 'add to window 12:00 to 12:01', detail: 'The click is keyed by page and counted in the 12:00 tumbling window state, held in RocksDB.' },
-    { from: 'flink', to: 'flink', label: 'event 12:01:05, watermark 12:01:00', detail: 'With a 5 second out-of-orderness bound, the watermark now passes the end of the 12:00 window, so the window fires.' },
-    { from: 'flink', to: 'redis', label: 'HSET dash:1200 /home 4120', tone: 'ok', detail: 'The dashboard key is overwritten, not incremented, so a replay after a failure writes the same value again.' },
+    { from: 'flink', to: 'flink', label: 'add to window 12:00 to 12:01', state: { flink: 'window 12:00 open' }, detail: 'The click is keyed by page and counted in the 12:00 tumbling window state, held in RocksDB.' },
+    { phase: 'Window fires', from: 'flink', to: 'flink', label: 'event 12:01:05, watermark 12:01:00', state: { flink: 'watermark 12:01:00' }, detail: 'With a 5 second out-of-orderness bound, the watermark now passes the end of the 12:00 window, so the window fires.' },
+    { from: 'flink', to: 'redis', label: 'HSET dash:1200 /home 4120', tone: 'ok', state: { redis: '/home = 4120' }, detail: 'The dashboard key is overwritten, not incremented, so a replay after a failure writes the same value again.' },
     { from: 'flink', to: 'ch', label: 'INSERT page_counts (1200, /home, 4120)', tone: 'ok', detail: 'Rows for history and ad-hoc queries. ReplacingMergeTree keyed by window and page collapses re-fired rows.' },
-    { from: 'flink', to: 's3', label: 'checkpoint 42: offsets + state', detail: 'Barriers flow through the job. Kafka offsets and window state are saved together, so a restart resumes from one consistent point.' },
-    { from: 'web', to: 'kafka', label: 'late click ts=12:00:59 at 12:01:30', tone: 'warn', detail: 'A phone reconnects and sends a click that is behind the watermark.' },
+    { phase: 'Checkpoint', from: 'flink', to: 's3', label: 'checkpoint 42: offsets + state', state: { s3: 'checkpoint 42' }, detail: 'Barriers flow through the job. Kafka offsets and window state are saved together, so a restart resumes from one consistent point.' },
+    { phase: 'Late data', from: 'web', to: 'kafka', label: 'late click ts=12:00:59 at 12:01:30', tone: 'warn', detail: 'A phone reconnects and sends a click that is behind the watermark.' },
     { from: 'flink', to: 'flink', label: 'within allowed lateness: re-fire', tone: 'warn', detail: 'The window state is still kept for one more minute, so Flink updates the count instead of dropping the event.' },
-    { from: 'flink', to: 'redis', label: 'HSET dash:1200 /home 4121', tone: 'ok', detail: 'The corrected value replaces the old one. The dashboard now matches what a batch recount would give.' },
+    { from: 'flink', to: 'redis', label: 'HSET dash:1200 /home 4121', tone: 'ok', state: { redis: '/home = 4121' }, detail: 'The corrected value replaces the old one. The dashboard now matches what a batch recount would give.' },
   ]}
 />
 
@@ -267,6 +267,22 @@ Many teams today run a practical hybrid: streaming for fresh results, plus the s
 <Callout type="analogy">
 **Batch** is the postal service collecting all letters during the day and sorting them overnight: efficient, complete, but you only see results tomorrow. **Stream** is a live news ticker: every event shows up within seconds. A watermark is the editor saying "we will wait five more seconds for reporters to call in, then publish the minute's headline", and a late call becomes a correction.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A 1-minute tumbling window has allowed lateness of 60 s. A click with event time 12:00:30 arrives when the watermark is already 12:02:10. What happens?"
+  options={['It is added to the 12:00 window and the window re-fires', 'It is dropped or sent to a late-data side output, because the 12:00 window state was purged at watermark 12:02:00', 'It is counted in the 12:02 window instead', 'The job fails with an out-of-order exception']}
+  answer={1}
+  explain="The window ends at 12:01:00 and its state is kept for 60 s more of event time. Once the watermark passes 12:02:00 the state is gone, so a side output is the only way to keep the event."
+/>
+
+<Quiz
+  q="A sliding window is 10 minutes long and slides every 1 minute. How many windows does each event belong to?"
+  options={['1', '60', '600', '10']}
+  answer={3}
+  explain="Window size divided by slide gives the overlap: 10 / 1 = 10. That is also why sliding windows cost more state and output than tumbling ones."
+/>
 
 ## Interview questions
 

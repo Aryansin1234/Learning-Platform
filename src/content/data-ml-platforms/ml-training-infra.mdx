@@ -1,0 +1,362 @@
+export const meta = {
+  title: 'ML Training Infrastructure & GPU Clusters',
+  summary: 'How large models are trained across thousands of GPUs: data, tensor and pipeline parallelism, FSDP and ZeRO, NCCL collectives, InfiniBand and RoCE networks, checkpointing, failure handling, scheduling and MFU.',
+  level: 'Advanced',
+  tags: ['GPU', 'distributed training', 'FSDP', 'ZeRO', 'tensor parallelism', 'pipeline parallelism', 'NCCL', 'InfiniBand', 'RoCE', 'Slurm', 'Kueue', 'MFU'],
+  order: 6,
+};
+
+<Callout type="tldr">
+Large models do not fit on one GPU and would take years to train on one, so training is split across thousands of GPUs. **Data parallelism** splits the batch, **FSDP / ZeRO** shard weights and optimizer state, **tensor** and **pipeline parallelism** split the model itself. GPUs sync every step through **NCCL collectives** over **NVLink** inside a node and **InfiniBand or RoCE** between nodes. At scale something fails every few hours, so **fast checkpointing**, automatic restart and good scheduling matter as much as raw FLOPs. The headline efficiency metric is **MFU**.
+</Callout>
+
+## Definition
+
+**ML training infrastructure** is the hardware and software stack that runs model training jobs: GPU or accelerator servers, the high-bandwidth network between them, storage for data and checkpoints, the scheduler that allocates them, and the distributed training frameworks (PyTorch FSDP, DeepSpeed, Megatron-Core, JAX) that split the work.
+
+The core problem: training cost is roughly `6 × parameters × tokens` FLOPs. A 70B-parameter model on 15T tokens needs about 6.3 × 10^24 FLOPs. One H100 at a realistic 400 TFLOPS would take about 500 years; 16,000 of them take about 11 days.
+
+```mermaid
+%% A typical GPU cluster: NVLink inside nodes, a rail-optimised fabric between them
+flowchart TB
+  subgraph N1 ["Node 1: 8 GPUs"]
+    G1["GPU 0..7"] ---|"NVLink / NVSwitch 900 GB/s per GPU"| NV1(("NVSwitch"))
+  end
+  subgraph N2 ["Node 2: 8 GPUs"]
+    G2["GPU 0..7"] ---|"NVLink"| NV2(("NVSwitch"))
+  end
+  N1 -->|"8 × 400 Gb/s NICs (one per GPU)"| LEAF["Leaf switches (one per rail)"]
+  N2 -->|"8 × 400 Gb/s NICs"| LEAF
+  LEAF --> SPINE["Spine switches: non-blocking fat tree"]
+  SPINE --> STORE[("Parallel file system / object store: data + checkpoints")]
+  SCHED["Scheduler: Slurm or Kubernetes + Kueue"] -.-> N1
+  SCHED -.-> N2
+```
+
+## Why it matters
+
+- **Cost.** Frontier training runs cost tens to hundreds of millions of dollars in compute. A 10-point MFU improvement on a 16k-GPU cluster saves millions.
+- **Reliability is a scaling limit.** With 16,000 GPUs, even a 0.1% daily failure rate per component means multiple interruptions per day. Without fast recovery, the cluster spends its time restarting.
+- **Communication, not compute, is often the bottleneck.** Every step synchronises gradients or parameters across all GPUs; a slow link or a single straggler slows everyone.
+- **It shapes model design.** Model sizes, context lengths and MoE architectures are chosen around what fits in HBM and what the network can sync.
+
+<KeyNumbers items={[
+  { value: '16 B/param', label: 'Memory for mixed-precision Adam: weights, grads, fp32 master + 2 moments' },
+  { value: '80 / 192 GB', label: 'HBM per H100 / B200 GPU' },
+  { value: '900 GB/s', label: 'NVLink 4 bandwidth per H100 (1.8 TB/s on Blackwell)' },
+  { value: '400 Gb/s', label: 'Per-GPU InfiniBand NDR or RoCE link; 800 Gb/s with XDR' },
+  { value: '38–43%', label: 'MFU reported for Llama 3 405B on 16k H100s' },
+  { value: '419', label: 'Unexpected interruptions in 54 days of Llama 3 405B training' },
+  { value: '~989 TFLOPS', label: 'H100 SXM dense BF16 peak' },
+  { value: '72 GPUs', label: 'One NVLink domain in a GB200 NVL72 rack' },
+]} />
+
+## How it works
+
+### Where the memory goes
+
+For a model with Ψ parameters trained with Adam in mixed precision, each GPU in plain data parallelism holds:
+
+| Item | Bytes per parameter | 7B model | 70B model |
+| --- | --- | --- | --- |
+| BF16 weights | 2 | 14 GB | 140 GB |
+| BF16 gradients | 2 | 14 GB | 140 GB |
+| FP32 master weights | 4 | 28 GB | 280 GB |
+| Adam momentum + variance (FP32) | 8 | 56 GB | 560 GB |
+| **Total (before activations)** | **16** | **112 GB** | **1.12 TB** |
+
+Activations add more, scaling with batch size, sequence length and layers; **activation checkpointing** (recompute in backward) trades about 30% extra compute for most of that memory. Even a 7B model does not fit on one 80 GB GPU without sharding.
+
+### The parallelism strategies
+
+<Layers title="Dimensions of parallelism (combined as 3D, 4D or 5D)" items={[
+  { title: 'Data parallelism (DP)', detail: 'Each GPU holds the full model and processes a different slice of the batch; gradients are averaged with all-reduce.', tags: ['DDP', 'all-reduce'] },
+  { title: 'Sharded data parallelism', detail: 'Like DP, but weights, gradients and optimizer state are split across GPUs and gathered just in time per layer.', tags: ['FSDP2', 'ZeRO-1/2/3'] },
+  { title: 'Tensor parallelism (TP)', detail: 'Individual matrix multiplications are split across GPUs; needs very fast links, so it stays inside an NVLink domain.', tags: ['Megatron', '8-way', 'NVLink'] },
+  { title: 'Pipeline parallelism (PP)', detail: 'Layers are split into stages on different GPUs; micro-batches flow through like an assembly line.', tags: ['1F1B', 'interleaved', 'bubble'] },
+  { title: 'Context / sequence parallelism (CP)', detail: 'Long sequences are split across GPUs, with ring attention exchanging keys and values.', tags: ['long context'] },
+  { title: 'Expert parallelism (EP)', detail: 'Mixture-of-experts layers place different experts on different GPUs, routing tokens with all-to-all.', tags: ['MoE', 'all-to-all'] },
+]} />
+
+**ZeRO stages** (DeepSpeed) and their PyTorch equivalent:
+
+- **ZeRO-1**: shard optimizer state. Memory per GPU drops from 16Ψ to about 4Ψ + 12Ψ/N.
+- **ZeRO-2**: also shard gradients (reduce-scatter instead of all-reduce).
+- **ZeRO-3 / FSDP full shard**: also shard parameters; each layer is all-gathered just before use and freed after. Memory is about 16Ψ/N, at roughly 1.5× the communication of plain DP.
+
+```python
+# PyTorch FSDP2 (fully_shard) with mixed precision, launched by torchrun
+import torch
+from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+from torch.distributed.device_mesh import init_device_mesh
+
+mesh = init_device_mesh("cuda", (num_nodes, 8), mesh_dim_names=("replicate", "shard"))
+mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+
+model = build_transformer(cfg)
+for block in model.layers:              # shard each transformer block separately
+    fully_shard(block, mesh=mesh, mp_policy=mp)
+fully_shard(model, mesh=mesh, mp_policy=mp)  # HSDP: shard within node, replicate across
+
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+for batch in loader:
+    loss = model(batch).loss
+    loss.backward()                     # reduce-scatter grads, overlapped with compute
+    opt.step(); opt.zero_grad()
+```
+
+Pipeline parallelism wastes time in the **bubble** while the pipeline fills and drains. With `p` stages and `m` micro-batches the idle fraction is about `(p - 1) / (m + p - 1)`, so use many micro-batches (m at least 4p) and interleaved schedules.
+
+### Collectives and NCCL
+
+**NCCL** (NVIDIA Collective Communications Library; RCCL on AMD) implements the operations GPUs use to sync:
+
+| Collective | What it does | Used for |
+| --- | --- | --- |
+| All-reduce | Everyone ends with the sum of everyone’s buffers | DDP gradient averaging |
+| Reduce-scatter | Sum, but each rank keeps only its shard | FSDP / ZeRO gradients |
+| All-gather | Everyone ends with everyone’s shards | FSDP parameter gathering |
+| All-to-all | Each rank sends a different chunk to every other rank | MoE token routing, context parallelism |
+| Broadcast | One rank sends to all | Initial weights, configs |
+
+A **ring all-reduce** is reduce-scatter followed by all-gather: each GPU sends and receives about `2 × (N - 1) / N × S` bytes for a buffer of size S, nearly independent of N. That is why bandwidth per GPU, not the number of GPUs, sets the sync time. NCCL also uses **tree** algorithms for latency at scale and **NVLink SHARP** / in-network reduction on supported switches.
+
+```mermaid
+%% Ring all-reduce over 4 GPUs: N-1 reduce-scatter steps, then N-1 all-gather steps
+flowchart LR
+  G0["GPU 0: chunk a0 b0 c0 d0"] --> G1["GPU 1: chunk a1 b1 c1 d1"]
+  G1 --> G2["GPU 2: chunk a2 b2 c2 d2"]
+  G2 --> G3["GPU 3: chunk a3 b3 c3 d3"]
+  G3 --> G0
+```
+
+### The network: NVLink, InfiniBand, RoCE
+
+- **Scale-up** (inside a node or rack): NVLink and NVSwitch give each GPU 900 GB/s (H100) to 1.8 TB/s (Blackwell). Tensor parallelism and expert parallelism live here. GB200 NVL72 extends one NVLink domain to 72 GPUs.
+- **Scale-out** (between nodes): one 400 Gb/s NIC per GPU, connected in a **rail-optimised** non-blocking fat tree so GPU k of every node shares a leaf switch. **GPUDirect RDMA** moves data GPU-to-NIC without touching the CPU.
+- **InfiniBand** (NVIDIA Quantum): lossless, credit-based flow control, adaptive routing, SHARP in-network reduction. The traditional choice for AI clusters.
+- **RoCEv2** (RDMA over Converged Ethernet): RDMA on Ethernet, needs careful PFC and ECN tuning to stay lossless. Cheaper and multi-vendor; Meta trained Llama 3 on both a RoCE and an InfiniBand 24k-GPU cluster with similar results.
+- **Ultra Ethernet** (UEC spec 1.0, 2025) and NVIDIA Spectrum-X add packet spraying and better congestion control so Ethernet behaves well for AI traffic.
+
+### One step, one failure
+
+<Walkthrough
+  title="An FSDP training step, then a GPU failure and restart"
+  height={360}
+  nodes={[
+    { id: 'loader', label: 'Data loader', sub: 'tokenized shards', x: 10, y: 50, kind: 'worker' },
+    { id: 'g0', label: 'GPU rank 0', sub: 'node 3', x: 38, y: 16, kind: 'worker' },
+    { id: 'g1', label: 'GPU rank 37', sub: 'node 117', x: 38, y: 84, kind: 'worker' },
+    { id: 'fabric', label: 'NVLink + IB', sub: 'NCCL collectives', x: 64, y: 50, kind: 'lb' },
+    { id: 'ckpt', label: 'Checkpoint store', sub: 'Lustre / S3', x: 90, y: 16, kind: 'external' },
+    { id: 'sched', label: 'Scheduler', sub: 'Slurm / Kueue', x: 90, y: 84, kind: 'service' },
+  ]}
+  steps={[
+    { phase: 'Train step', from: 'loader', to: 'g0', label: 'micro-batch: 8 × 8,192 tokens', detail: 'Each data-parallel rank reads a different, deterministic slice of the dataset so restarts can resume exactly.' },
+    { from: 'g0', to: 'fabric', label: 'all-gather params, block 12', state: { g0: 'block 12 gathered' }, detail: 'Before computing a layer, FSDP gathers its full weights from all shards, overlapped with the previous layer’s compute.' },
+    { from: 'g0', to: 'g0', label: 'forward + backward (BF16)', detail: 'Tensor cores do the math. Gathered weights are freed right after use to save memory.' },
+    { from: 'g1', to: 'fabric', label: 'reduce-scatter gradients', detail: 'Gradients are summed across ranks and each rank keeps only the shard it owns.' },
+    { from: 'g1', to: 'g1', label: 'AdamW on own 1/N shard', state: { g1: 'shard updated' }, detail: 'Each rank updates only its slice of weights and optimizer state.' },
+    { phase: 'Checkpoint', from: 'g0', to: 'ckpt', label: 'async save step 42,000 (sharded)', tone: 'ok', state: { ckpt: 'step 42,000 saved' }, detail: 'Every rank writes its shard in the background; training continues while bytes upload.' },
+    { phase: 'Failure', from: 'g1', to: 'fabric', label: 'all-gather… NCCL timeout', tone: 'bad', state: { g1: 'HBM error', g0: 'blocked in NCCL' }, detail: 'Rank 37’s GPU hits an uncorrectable HBM error. Every other rank blocks in the collective waiting for it.' },
+    { from: 'g1', to: 'sched', label: 'health check fail: XID 79', tone: 'bad', detail: 'Node health checks report the GPU fell off the bus. The whole job is torn down.' },
+    { phase: 'Recovery', from: 'sched', to: 'sched', label: 'cordon node 117, use hot spare', state: { sched: 'node 117 cordoned' }, detail: 'The bad node is drained and a pre-validated spare joins the allocation, so no waiting in the queue.' },
+    { from: 'sched', to: 'g0', label: 'restart from step 42,000', tone: 'ok', state: { g0: 'resumed at 42,000', g1: 'spare node, reloaded' }, detail: 'All ranks reload their shards and the data loader position. Lost work is only the steps since the last checkpoint.' },
+  ]}
+/>
+
+### Checkpointing and failure handling
+
+The cost of failures is `MTBF`-driven: lost work (half a checkpoint interval on average) plus restart time (detection, rescheduling, loading). Ways to shrink both:
+
+<Steps items={[
+  { title: 'Shard and parallelise saves', detail: 'Every rank writes its own piece (torch.distributed.checkpoint), so a TB-scale checkpoint uploads at the aggregate bandwidth of the cluster.' },
+  { title: 'Save asynchronously', detail: 'Copy state to CPU memory in seconds, then upload in the background while training continues.' },
+  { title: 'Checkpoint often', detail: 'With async saves, intervals of 10–30 minutes are affordable; some teams also keep in-memory copies on peer nodes.' },
+  { title: 'Detect fast', detail: 'NCCL timeouts, heartbeat watchdogs and GPU health checks (DCGM, XID errors) catch hangs within minutes, not hours.' },
+  { title: 'Restart fast', detail: 'Keep hot spare nodes, cache container images, pre-warm the data loader, and resume deterministically.' },
+  { title: 'Find stragglers', detail: 'Profile per-rank step time; a slow GPU, throttled by heat or a flaky link, slows the whole job.' },
+]} />
+
+Llama 3 405B training saw 466 interruptions in a 54-day window, about 78% of the unexpected ones hardware-related (faulty GPUs and HBM leading), yet kept over 90% effective training time through this kind of automation. Newer approaches such as **TorchFT** and elastic training let healthy replicas keep going while a failed data-parallel group is replaced.
+
+### Scheduling
+
+| | Slurm | Kubernetes + Kueue / Volcano | Managed (SageMaker HyperPod, Vertex, Azure ML) |
+| --- | --- | --- | --- |
+| Strength | HPC-proven gang scheduling, topology-aware placement, simple batch semantics | Same platform as serving and data jobs, containers, operators | Cluster provisioning, health checks and auto-replacement built in |
+| Gang scheduling | Native (all nodes or none) | Kueue admission or Volcano gangs | Built in |
+| Quotas and fair share | Partitions, QoS, fair-share | Kueue ClusterQueues, cohorts, preemption | Per-team quotas |
+| Typical users | Research labs, national supercomputers | Platform teams running mixed workloads | Teams wanting less operations |
+
+Key scheduling concerns: **gang scheduling** (a 1,024-GPU job must get all GPUs at once), **topology awareness** (place ranks on the same leaf switch or NVLink domain), **preemption and priorities** between research and production jobs, and **quota sharing** so idle GPUs are borrowed rather than wasted.
+
+### Utilization: MFU
+
+**Model FLOPs utilization** = achieved model FLOPs per second ÷ theoretical peak FLOPs of the hardware. For a dense transformer, achieved FLOPs ≈ `6 × params × tokens_per_second` (plus attention). It excludes recomputation, so it measures useful work. **HFU** (hardware FLOPs utilization) includes recomputation and is always higher.
+
+Typical values: 35–55% for well-tuned large dense training in BF16; lower for MoE, long context and small models. GPU "utilization" from `nvidia-smi` only shows that a kernel was running, not how efficiently; do not mistake 100% there for high MFU.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'HBM', def: 'High-bandwidth memory on the GPU package; holds weights, gradients, optimizer state and activations.' },
+  { term: 'All-reduce', def: 'Collective where every rank ends up with the sum of all ranks’ data.' },
+  { term: 'FSDP', def: 'Fully sharded data parallel: PyTorch’s ZeRO-3 style sharding of params, grads and optimizer state.' },
+  { term: 'ZeRO', def: 'DeepSpeed’s staged sharding (1: optimizer, 2: + grads, 3: + params) to remove DP memory redundancy.' },
+  { term: 'Tensor parallelism', def: 'Splitting matrix multiplications across GPUs, kept within NVLink domains.' },
+  { term: 'Pipeline bubble', def: 'Idle GPU time while a pipeline fills and drains.' },
+  { term: 'Gang scheduling', def: 'Starting all pods or processes of a job together, or none at all.' },
+  { term: 'RDMA', def: 'Remote direct memory access: NIC reads and writes remote memory without the CPU.' },
+  { term: 'MFU', def: 'Achieved model FLOPs divided by hardware peak; the standard training efficiency metric.' },
+  { term: 'Straggler', def: 'A slow rank that delays every synchronous collective for the whole job.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Sharding (FSDP / ZeRO) lets models far larger than one GPU’s memory train with simple code',
+    'Combining DP, TP, PP and EP scales to tens of thousands of GPUs',
+    'Ring and tree collectives keep sync time nearly constant as GPUs are added',
+    'Async sharded checkpoints make frequent saves almost free',
+    'Kubernetes-based scheduling unifies training, data and serving on one platform',
+  ]}
+  cons={[
+    'Synchronous training is only as fast as the slowest GPU or link',
+    'Failure rates grow with cluster size; recovery must be fully automated',
+    'Tensor and pipeline parallelism add code complexity and debugging pain',
+    'Lossless networks (IB, tuned RoCE) are expensive and hard to operate',
+    'Power, cooling and GPU supply constrain capacity more than software does',
+  ]}
+/>
+
+## Best practices
+
+- **Start with FSDP / ZeRO data parallelism**; add tensor parallelism only when a layer is too big or per-GPU batch is too small, and keep TP inside one NVLink domain.
+- **Use HSDP** (shard within a node, replicate across nodes) to keep heavy all-gathers on NVLink.
+- **Overlap communication with compute** (prefetch next layer’s all-gather, bucket gradients) and check traces in the PyTorch profiler or Nsight Systems.
+- **Use BF16**, and FP8 where the stack supports it (Transformer Engine, Hopper and Blackwell), with care for numerics.
+- **Measure MFU and step-time per rank** from day one; alert on stragglers.
+- **Run burn-in and health checks** (DCGM diagnostics, NCCL tests) on nodes before they join a job.
+- **Checkpoint asynchronously and often**, test restores regularly, and make data loading resumable and deterministic.
+- **Use gang scheduling and topology-aware placement**; keep hot spares for large runs.
+- **Feed the GPUs**: pre-tokenise, shard and stream data from fast storage so the input pipeline never stalls.
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta** trained Llama 3 405B on 16,384 H100s and documented the failure taxonomy; it runs two 24k-GPU clusters (one RoCE, one InfiniBand) and built larger clusters since.
+- **DeepSeek-V3** (671B MoE) was trained for about 2.8M H800 GPU hours using FP8 mixed precision and the DualPipe pipeline schedule to hide communication.
+- **OpenAI, Anthropic, xAI and Google** operate clusters of 100k+ accelerators; xAI’s Colossus is built on Ethernet (Spectrum-X) at that scale.
+- **Google** trains Gemini on TPU pods with optical circuit switches and JAX / Pathways, a different stack with the same ideas.
+- **Mosaic (Databricks)** and **Together AI** publish MFU and fault-tolerance practices for training on shared, rented clusters.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2017', title: 'Ring all-reduce goes mainstream', detail: 'Baidu and Horovod bring HPC collectives to deep learning; NCCL 2 adds multi-node.' },
+  { when: '2019–2020', title: 'Megatron and ZeRO', detail: 'NVIDIA’s Megatron-LM tensor parallelism and Microsoft’s DeepSpeed ZeRO make billion-parameter training practical.' },
+  { when: '2022', title: 'H100 and FSDP', detail: 'Hopper adds FP8 Transformer Engine; PyTorch FSDP becomes the default sharding approach.' },
+  { when: '2024', title: 'Failures at scale published', detail: 'Llama 3 paper details 16k-GPU reliability; FSDP2 and torchtitan arrive.' },
+  { when: '2025', title: 'Rack-scale NVLink and Ultra Ethernet', detail: 'GB200 NVL72 ships widely; Ultra Ethernet 1.0 spec released; FP8 training becomes common for frontier MoE models.' },
+]} />
+
+<Callout type="trend">
+- **Rack-scale systems** (GB200 / GB300 NVL72, TPU pods, AMD MI350 racks) move more parallelism into the scale-up domain.
+- **Lower precision**: FP8 is standard on new runs; MXFP8 and NVFP4 formats on Blackwell are being used for parts of training.
+- **Multi-datacenter training** spreads a single run across sites with asynchronous or hierarchical sync (DiLoCo-style methods).
+- **Fault tolerance in the framework**: TorchFT, elastic HSDP and in-memory checkpoints aim to make single-GPU failures non-events.
+- **Kubernetes for training**: Kueue, JobSet and topology-aware scheduling have made Kubernetes a serious Slurm alternative; Slinky runs Slurm on Kubernetes.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Data parallel (FSDP / ZeRO)', tagline: 'Split the batch, shard the state', points: ['Easiest to adopt, few code changes', 'Comm: all-gather + reduce-scatter per layer', 'Scales well across nodes', 'Limit: per-GPU batch and huge single layers'] },
+  { title: 'Tensor parallel', tagline: 'Split each matmul', points: ['Reduces per-GPU memory and per-GPU batch need', 'Comm every layer, latency-sensitive', 'Keep within NVLink (8–72 GPUs)', 'Model code must be TP-aware'] },
+  { title: 'Pipeline parallel', tagline: 'Split the layers into stages', points: ['Only activations cross stage boundaries', 'Works over slower inter-node links', 'Pipeline bubble wastes time', 'Load balancing stages is tricky'] },
+]} />
+
+| | Training cluster | Inference serving cluster |
+| --- | --- | --- |
+| Workload | Long synchronous jobs, days to months | Many short independent requests |
+| Bottleneck | Interconnect bandwidth, reliability | Memory bandwidth, KV cache, latency |
+| Network | Lossless RDMA fabric, all-to-all bandwidth | Standard data-centre network is often enough |
+| Failure impact | One GPU can stop the whole job | One replica fails, traffic shifts |
+| Scheduling | Gang, topology-aware, queued | Autoscaling, load balancing |
+
+For serving, see [LLM inference & serving](#/ai-llm/llm-inference-serving).
+
+## Analogy
+
+<Callout type="analogy">
+Building a skyscraper with **thousands of crews**. Data parallelism is many crews building identical floors from different material piles, then comparing notes. Tensor parallelism is several crews lifting one giant beam together, so they must stand close (NVLink). Pipeline parallelism is an assembly line where each crew does one stage. Every evening everyone must agree on the blueprint (all-reduce), so one crew stuck in traffic delays the whole site, and you photograph progress often (checkpoints) because some crew calls in sick every day.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Compared with plain DDP, what does FSDP (ZeRO-3 style) shard across data-parallel ranks?"
+  options={['Parameters, gradients and optimizer state, gathering each layer’s full weights just in time', 'Only the input data, like DDP', 'Only the optimizer state', 'Only activations, via checkpointing']}
+  answer={0}
+  explain="DDP keeps a full replica of everything on every GPU. FSDP shards all three and pays extra all-gather and reduce-scatter traffic, which is why it overlaps communication with compute."
+/>
+
+<Quiz
+  q="A large job checkpoints every 30 minutes and takes 10 minutes to detect a failure, reschedule and reload. Roughly how much time does each failure cost on average?"
+  options={['About 10 minutes', 'About 40 minutes', 'About 25 minutes', 'About 3 hours']}
+  answer={2}
+  explain="On average a failure lands halfway through an interval, losing about 15 minutes of work, plus 10 minutes of restart. Async checkpoints allow shorter intervals, and hot spares shrink the restart part."
+/>
+
+## Interview questions
+
+<QA q="How much GPU memory does training a 7B model with Adam need, and how do you fit it?">
+With mixed-precision Adam it is about **16 bytes per parameter**: 2 (BF16 weights) + 2 (grads) + 4 (FP32 master) + 8 (two Adam moments) = 112 GB, plus activations. That does not fit on an 80 GB GPU. Fixes: **FSDP / ZeRO-3** shards all of it across N GPUs (112/N GB each), **activation checkpointing** cuts activation memory, and optionally **8-bit optimizers** or CPU offload. On 8 GPUs with FSDP that is 14 GB of state per GPU, leaving room for activations.
+</QA>
+
+<QA q="Compare data, tensor and pipeline parallelism.">
+
+- **Data**: replicate (or shard) the model, split the batch; sync gradients each step. Simple, scales across nodes, limited by per-GPU memory and global batch size.
+- **Tensor**: split each layer’s matrices across GPUs; communicate inside every layer. Needs NVLink-class bandwidth; used to fit huge layers and reduce per-GPU memory.
+- **Pipeline**: split layers into stages; send activations between stages. Tolerates slower links, but has a bubble and stage balancing issues.
+
+Large runs combine them: TP inside a node, PP across a few nodes, DP/FSDP across everything, plus EP for MoE and CP for long context.
+</QA>
+
+<QA q="Why is ring all-reduce bandwidth-optimal?">
+Each GPU sends and receives about `2 × (N - 1) / N × S` bytes for a buffer S, approaching 2S regardless of N. Work is spread evenly and every link is used in parallel, so time depends on per-GPU bandwidth, not on GPU count. The weakness is latency: 2(N − 1) sequential steps, which is why NCCL switches to tree algorithms and hierarchical schemes (NVLink inside, network across) at large N.
+</QA>
+
+<QA q="Your 4,096-GPU job is 30% slower than expected. How do you investigate?">
+
+1. **Compute MFU** and compare per-rank step times: is one rank or node a straggler?
+2. **Profile** a few steps (PyTorch profiler, Nsight): is time in compute, exposed communication, or data loading?
+3. **Network**: run NCCL tests (all-reduce bus bandwidth) across nodes; check for bad links, congestion, PFC storms on RoCE, wrong NIC-to-GPU affinity.
+4. **Parallelism config**: TP crossing node boundaries, too few pipeline micro-batches, communication not overlapped.
+5. **Thermals and clocks**: throttled GPUs, ECC errors.
+6. **Input pipeline**: tokenisation or storage reads starving GPUs.
+
+</QA>
+
+<QA q="How do you design checkpointing for a run that loses a node every few hours?">
+Make saves **sharded** (each rank writes its own part) and **asynchronous** (snapshot to CPU memory, upload in the background) so they cost seconds of training time. Then checkpoint every 10–30 minutes; expected lost work is half the interval. Shrink restart time: fast failure detection (NCCL timeouts, health checks), hot spare nodes, cached images, deterministic resumable data loaders. Keep a few recent checkpoints and regularly test restores. Consider in-memory replication to peers for near-instant recovery.
+</QA>
+
+<QA q="What is MFU, and why is nvidia-smi utilization misleading?">
+MFU is achieved model FLOPs (about 6 × parameters × tokens per second for a dense transformer) divided by the hardware’s peak FLOPs. It measures useful work. `nvidia-smi` utilization only reports the fraction of time any kernel was running; a GPU waiting on slow memory-bound kernels or idling inside a collective can show near 100% while MFU is 20%.
+</QA>
+
+<QA q="InfiniBand vs RoCE for an AI training cluster?">
+**InfiniBand** is purpose-built: lossless credit-based flow control, adaptive routing, in-network reductions (SHARP), mature tooling. It is the lower-risk choice but single-vendor and pricier. **RoCEv2** runs RDMA over Ethernet, is cheaper and multi-vendor and fits existing operations, but needs careful PFC / ECN and congestion control tuning to avoid head-of-line blocking and pause storms. Meta showed both can work at 24k-GPU scale; newer Ethernet (Spectrum-X, Ultra Ethernet) narrows the gap.
+</QA>
+
+<QA q="Slurm or Kubernetes for training jobs?">
+**Slurm** offers proven gang scheduling, topology-aware placement and simple semantics researchers know; it is ideal for dedicated training clusters. **Kubernetes with Kueue or Volcano** adds quotas, preemption and gang admission on the same platform as data pipelines and inference, with containers and operators. Many organisations run both, or Slurm on Kubernetes. Choose based on whether the cluster is dedicated to large training runs or shared with mixed workloads.
+</QA>
+
+<Callout type="key">
+Training infrastructure is a **memory, bandwidth and reliability** problem. In interviews, compute the 16 bytes per parameter, explain how FSDP, tensor and pipeline parallelism split that memory, show why all-reduce depends on per-GPU bandwidth, and treat failures as routine: async sharded checkpoints, fast detection, hot spares and MFU as the metric of success.
+</Callout>

@@ -244,7 +244,7 @@
 /* paths */
 .path-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: var(--s4);
 }
 .path-card {
@@ -325,7 +325,7 @@
 /* domains */
 .domain-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: var(--s4);
 }
 .domain-card {

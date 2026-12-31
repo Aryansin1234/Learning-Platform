@@ -185,14 +185,14 @@ qualify row_number() over (partition by order_id order by updated_at desc) = 1
     { id: 'bi', label: 'BI dashboard', sub: 'Superset', x: 10, y: 78, kind: 'client' },
   ]}
   steps={[
-    { from: 'pg', to: 'dbz', label: 'pgoutput: UPDATE orders id=981', detail: 'Debezium reads the WAL through a logical replication slot. The app did not change; the database log is the source.' },
-    { from: 'dbz', to: 'kafka', label: 'event op=u, before, after', detail: 'The change becomes a keyed Kafka record (key = order id), so all changes for one order stay ordered in one partition.' },
-    { from: 'kafka', to: 'sink', label: 'poll batch, offsets 5120-5630', detail: 'The sink connector consumes a batch and buffers it until a commit interval, for example every 5 minutes.' },
-    { from: 'sink', to: 's3', label: 'write Parquet + commit snapshot', detail: 'New Parquet files land in bronze.orders_cdc, then the catalog pointer swaps atomically to the new metadata.json.' },
-    { from: 'dbt', to: 'trino', label: 'dbt run: MERGE INTO silver.orders', tone: 'ok', detail: 'dbt compiles the models in dependency order and sends SQL to Trino: dedupe CDC into silver, then rebuild gold.fact_sales.' },
-    { from: 'trino', to: 's3', label: 'read manifests, write new files', detail: 'Trino uses manifest column stats to read only changed partitions, then commits new silver and gold snapshots.' },
-    { from: 'bi', to: 'trino', label: 'SELECT region, sum(revenue) ...', detail: 'The dashboard queries the gold star schema, joining fact_sales with dim_date and dim_store.' },
-    { from: 'trino', to: 'bi', label: '12 rows in 1.8 s', tone: 'ok', detail: 'Partition pruning and columnar reads mean only a few columns of recent files are scanned, not the whole table.' },
+    { phase: 'Capture', from: 'pg', to: 'dbz', label: 'pgoutput: UPDATE orders id=981', detail: 'Debezium reads the WAL through a logical replication slot. The app did not change; the database log is the source.' },
+    { from: 'dbz', to: 'kafka', label: 'event op=u, before, after', state: { kafka: 'order 981 event' }, detail: 'The change becomes a keyed Kafka record (key = order id), so all changes for one order stay ordered in one partition.' },
+    { phase: 'Ingest', from: 'kafka', to: 'sink', label: 'poll batch, offsets 5120-5630', state: { sink: 'buffering 511 records' }, detail: 'The sink connector consumes a batch and buffers it until a commit interval, for example every 5 minutes.' },
+    { from: 'sink', to: 's3', label: 'write Parquet + commit snapshot', state: { sink: null, s3: 'bronze: new snapshot' }, detail: 'New Parquet files land in bronze.orders_cdc, then the catalog pointer swaps atomically to the new metadata.json.' },
+    { phase: 'Transform', from: 'dbt', to: 'trino', label: 'dbt run: MERGE INTO silver.orders', tone: 'ok', detail: 'dbt compiles the models in dependency order and sends SQL to Trino: dedupe CDC into silver, then rebuild gold.fact_sales.' },
+    { from: 'trino', to: 's3', label: 'read manifests, write new files', state: { s3: 'silver + gold updated' }, detail: 'Trino uses manifest column stats to read only changed partitions, then commits new silver and gold snapshots.' },
+    { phase: 'Query', from: 'bi', to: 'trino', label: 'SELECT region, sum(revenue) ...', detail: 'The dashboard queries the gold star schema, joining fact_sales with dim_date and dim_store.' },
+    { from: 'trino', to: 'bi', label: '12 rows in 1.8 s', tone: 'ok', state: { bi: '12 rows · 1.8 s' }, detail: 'Partition pruning and columnar reads mean only a few columns of recent files are scanned, not the whole table.' },
   ]}
 />
 
@@ -262,6 +262,22 @@ qualify row_number() over (partition by order_id order by updated_at desc) = 1
 <Callout type="analogy">
 A **data lake** is a big storage unit where you throw every box as it arrives. A **data warehouse** is a well-run library: every book is catalogued and shelved, but only the library's staff can put books in and you pay the library to read. A **lakehouse** keeps the cheap storage unit but adds a precise card catalogue (the table format) that any reader can use, so you can find exactly which boxes make up the current edition of each book.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A streaming job commits to an Iceberg table every 30 seconds. After a few weeks, simple queries on it take minutes. What is the most likely cause?"
+  options={['Iceberg locks the table during each commit', 'Parquet files cannot be read while new ones are written', 'Hundreds of thousands of tiny files and snapshots; schedule compaction and snapshot expiry', 'S3 throttles reads of recently written objects']}
+  answer={2}
+  explain="Frequent commits create many small files and manifests, so planning and opening files dominates. Compaction rewrites them into large files and expiring snapshots trims metadata."
+/>
+
+<Quiz
+  q="An hour ago a buggy MERGE corrupted the Iceberg table gold.fact_sales. What is the fastest safe recovery?"
+  options={['Roll the table back to the snapshot committed just before the MERGE', 'Restore the whole S3 bucket from object versioning', 'Replay every CDC event from the start of the Kafka topic', 'Drop the table and rebuild it from the bronze layer']}
+  answer={0}
+  explain="Table formats keep previous snapshots, so a rollback is a metadata pointer swap. The old data files still exist until snapshots are expired."
+/>
 
 ## Interview questions
 

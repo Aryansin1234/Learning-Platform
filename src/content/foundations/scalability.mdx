@@ -104,16 +104,16 @@ Here is what one read request looks like once stages 4 to 6 are in place: a load
     { id: 'primary', label: 'PostgreSQL', sub: 'primary', x: 84, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'lb', label: 'GET /products/42', detail: 'The browser only knows one address: the load balancer. It has no idea how many app servers exist behind it.' },
-    { from: 'lb', to: 'app2', label: 'GET /products/42', detail: 'Round robin picks app server 2. Because no session lives in server memory, any server can take any request.' },
-    { from: 'app2', to: 'redis', label: 'GET product:42', detail: 'Check the cache first. Most popular products are served from here in under a millisecond.' },
-    { from: 'redis', to: 'app2', label: 'nil (miss)', tone: 'warn', detail: 'This product is not cached yet, or its TTL expired.' },
-    { from: 'primary', to: 'replica', label: 'WAL stream (async)', detail: 'In the background, the primary streams every change to the replica. Writes only ever go to the primary.' },
-    { from: 'app2', to: 'replica', label: 'SELECT … WHERE id = 42', detail: 'Reads go to a replica so the primary keeps its capacity for writes. The replica may lag by a few milliseconds.' },
-    { from: 'replica', to: 'app2', label: 'row (id 42)', tone: 'ok', detail: 'The replica returns the product row.' },
-    { from: 'app2', to: 'redis', label: 'SET product:42 … EX 300', detail: 'Store the result for five minutes so the next thousand readers skip the database entirely.' },
-    { from: 'app2', to: 'lb', label: '200 OK', tone: 'ok', detail: 'App server 2 answers. App server 1 could have handled it just as well.' },
-    { from: 'lb', to: 'client', label: '200 OK', tone: 'ok', detail: 'To add capacity you add more app servers or replicas; nothing in this path has to change.' },
+    { phase: 'Routing', from: 'client', to: 'lb', label: 'GET /products/42', ms: 20, detail: 'The browser only knows one address: the load balancer. It has no idea how many app servers exist behind it.' },
+    { from: 'lb', to: 'app2', label: 'GET /products/42', ms: 0.5, state: { app2: 'in-flight: 1' }, detail: 'Round robin picks app server 2. Because no session lives in server memory, any server can take any request.' },
+    { phase: 'Cache miss', from: 'app2', to: 'redis', label: 'GET product:42', ms: 0.3, detail: 'Check the cache first. Most popular products are served from here in under a millisecond.' },
+    { from: 'redis', to: 'app2', label: 'nil (miss)', tone: 'warn', ms: 0.3, detail: 'This product is not cached yet, or its TTL expired.' },
+    { phase: 'Database read', from: 'primary', to: 'replica', label: 'WAL stream (async)', state: { replica: 'lag ~5 ms' }, detail: 'In the background, the primary streams every change to the replica. Writes only ever go to the primary.' },
+    { from: 'app2', to: 'replica', label: 'SELECT … WHERE id = 42', ms: 0.5, detail: 'Reads go to a replica so the primary keeps its capacity for writes. The replica may lag by a few milliseconds.' },
+    { from: 'replica', to: 'app2', label: 'row (id 42)', tone: 'ok', ms: 2, detail: 'The replica returns the product row after an indexed lookup.' },
+    { phase: 'Populate and reply', from: 'app2', to: 'redis', label: 'SET product:42 … EX 300', ms: 0.3, state: { redis: 'product:42 · TTL 300s' }, detail: 'Store the result for five minutes so the next thousand readers skip the database entirely.' },
+    { from: 'app2', to: 'lb', label: '200 OK', tone: 'ok', ms: 0.5, state: { app2: null }, detail: 'App server 2 answers. App server 1 could have handled it just as well.' },
+    { from: 'lb', to: 'client', label: '200 OK', tone: 'ok', ms: 20, detail: 'To add capacity you add more app servers or replicas; nothing in this path has to change. The next reader of product 42 skips the database and the whole server-side path takes about 1 ms.' },
   ]}
 />
 
@@ -231,6 +231,22 @@ A system can be fast but not scalable (great on one server, falls over at 10x), 
 <Callout type="analogy">
 A **restaurant**. When more customers arrive, you can hire a faster chef with a bigger stove (vertical scaling) or hire more chefs and open more kitchens (horizontal scaling). Prepping sauces in advance is caching, a ticket rail between waiters and cooks is a message queue, and opening branches in other cities is geographical scaling. Past a point one faster chef cannot help: the single oven everyone shares is your bottleneck.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your API servers keep user sessions in local memory. What breaks first when you add a second server behind a round-robin load balancer?"
+  options={['Database writes start to conflict', 'Users get logged out or lose carts when requests land on the other server', 'The load balancer runs out of connections', 'Nothing, sessions replicate automatically']}
+  answer={1}
+  explain="Local session state makes servers non-interchangeable. Move sessions to Redis or a signed token so any server can handle any request, or you are forced into sticky sessions."
+/>
+
+<Quiz
+  q="Reads are 95% of traffic and the primary database CPU is at 85%. Which step usually buys the most headroom for the least effort?"
+  options={['Shard the database by user id', 'Add a cache and read replicas in front of the primary', 'Rewrite the service in a faster language', 'Move to multi-region active-active']}
+  answer={1}
+  explain="Caching plus read replicas moves most reads off the primary with no schema or routing changes. Sharding and multi-region are much bigger steps saved for when writes or geography become the limit."
+/>
 
 ## Interview questions
 

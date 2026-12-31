@@ -1,0 +1,368 @@
+export const meta = {
+  title: 'Client State & Data Fetching',
+  summary: 'How a client keeps server data fresh and UI state sane: server vs client state, TanStack Query and SWR, normalized caches in Apollo and Relay, optimistic updates, pagination and infinite scroll, real-time updates and offline queues.',
+  level: 'Intermediate',
+  tags: ['server state', 'TanStack Query', 'SWR', 'Apollo', 'Relay', 'normalized cache', 'optimistic updates', 'infinite scroll', 'WebSocket', 'SSE', 'offline'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Most frontend “state management” pain comes from treating **server state** (a cached copy of data the server owns) like **client state** (UI-only data). Use a server-state library such as **TanStack Query**, **SWR**, **Apollo** or **Relay** to cache, deduplicate, revalidate and paginate server data, keep client state small and local, and layer **optimistic updates**, **real-time pushes** and **offline queues** on top where the product needs them.
+</Callout>
+
+## Definition
+
+**Client state** is data that exists only in the browser: whether a modal is open, the current tab, a form draft, the theme. The client owns it, it is synchronous and always up to date.
+
+**Server state** is data persisted on a server that the client merely displays: posts, orders, user profiles. It is:
+
+- **Remote and asynchronous**: you fetch it over the network.
+- **Shared**: other users and devices can change it without you knowing.
+- **Potentially stale** the moment it arrives.
+
+**Data fetching** is everything involved in getting server state into the UI and keeping it correct: requests, caching, deduplication, revalidation, pagination, mutations, error handling and synchronization.
+
+<Compare items={[
+  { title: 'Server state', tagline: 'A cache of someone else’s truth', points: ['Owned by the backend, shared across users', 'Async, can fail, can go stale', 'Needs caching, dedup, refetch, invalidation', 'Tools: TanStack Query, SWR, Apollo, Relay, RTK Query'] },
+  { title: 'Client state', tagline: 'Truth that lives only in the UI', points: ['Owned by this browser tab', 'Synchronous and always current', 'Needs sharing between components, maybe persistence', 'Tools: `useState`, Context, Zustand, Jotai, Redux, signals, the URL'] },
+]} />
+
+## Why it matters
+
+- **Bugs**: copying API responses into a global store creates duplicated, drifting data and hand-written loading flags in every slice.
+- **Performance**: without deduplication, five components asking for the same user make five requests; without caching, every navigation shows a spinner.
+- **Correctness**: race conditions, stale data after mutations, and lost writes on flaky networks are the most common data bugs in frontends.
+- **UX**: instant navigation from cache, optimistic interactions and offline support are what make apps feel native.
+
+## How it works
+
+### Where state should live
+
+| State | Example | Best home |
+| --- | --- | --- |
+| Shareable or bookmarkable | Search query, filters, page, selected tab | URL (path and query string) |
+| Server data | Products, comments, profile | Server-state cache (TanStack Query, Apollo) |
+| Local UI | Dropdown open, hover, input value | Component state |
+| Shared UI across distant components | Theme, auth session, multi-step wizard | Context, Zustand, Jotai, Redux |
+| Must survive reload or offline | Drafts, offline queue, cached data | `localStorage`, IndexedDB, OPFS |
+| Form state | Field values, validation, dirty flags | Form library (React Hook Form, TanStack Form) |
+
+### Query caches: TanStack Query and SWR
+
+These libraries store responses in a cache keyed by a **query key** and expose them through hooks. Core behaviours:
+
+- **Deduplication**: concurrent requests with the same key share one network call.
+- **Stale-while-revalidate**: show cached data instantly, refetch in the background, update when fresh data arrives.
+- **Automatic refetch** on window focus, network reconnect, interval, or mount.
+- **Garbage collection** of unused entries after a timeout (`gcTime`, 5 minutes by default in TanStack Query).
+- **Retries** with exponential backoff (3 retries by default).
+
+```tsx
+import { useQuery } from '@tanstack/react-query';
+
+function useProduct(id: string) {
+  return useQuery({
+    queryKey: ['product', id],
+    queryFn: ({ signal }) => fetch(`/api/products/${id}`, { signal }).then((r) => r.json()),
+    staleTime: 60_000,          // fresh for 1 min: no refetch on remount
+  });
+}
+
+function ProductPage({ id }: { id: string }) {
+  const { data, isPending, error } = useProduct(id);
+  if (isPending) return <Skeleton />;
+  if (error) return <ErrorState retry />;
+  return <ProductView product={data} />;
+}
+```
+
+The key concept is **staleTime vs gcTime**: `staleTime` (default 0) decides when cached data should be refetched; `gcTime` decides when unused data is deleted. SWR exposes the same idea with `useSWR(key, fetcher)` and options like `dedupingInterval` and `revalidateOnFocus`.
+
+### Normalized caches: Apollo and Relay
+
+GraphQL clients go further: they split responses into entities keyed by type and id, so each object is stored once.
+
+```mermaid
+%% Normalization: two queries, one stored copy of User:7
+flowchart LR
+  Q1["query Feed"] --> R1["Post:1 author → User:7"]
+  Q2["query Profile(id 7)"] --> R2["User:7"]
+  R1 --> C[("Cache: Post:1, Post:2, User:7")]
+  R2 --> C
+  M["mutation updateName(User:7)"] --> C
+  C --> V1["Feed view re-renders"]
+  C --> V2["Profile view re-renders"]
+```
+
+When a mutation returns `User:7` with a new name, every view showing that user updates without a refetch. **Relay** adds compiler-enforced **fragment co-location** (each component declares exactly the fields it needs), data masking, and built-in connection-based pagination. **Apollo Client** is more flexible and needs `typePolicies` for custom keys and pagination merging. **urql** offers a lighter document cache with an optional normalized Graphcache.
+
+Query-key caches like TanStack Query are **not** normalized: after a mutation you **invalidate** affected keys (for example `['product', id]` and `['products']`) or write updates with `setQueryData`. This is simpler and works with any API, at the cost of occasionally refetching more than needed.
+
+### Mutations and optimistic updates
+
+<Steps items={[
+  { title: 'Cancel in-flight queries', detail: 'Stop refetches for the affected key so they cannot overwrite the optimistic value.' },
+  { title: 'Snapshot the previous value', detail: 'Keep a copy so you can roll back.' },
+  { title: 'Write the optimistic value', detail: 'Update the cache as if the server already agreed. The UI updates in the same frame.' },
+  { title: 'Send the mutation', detail: 'Include an idempotency key so a retry cannot apply twice.' },
+  { title: 'Roll back or reconcile', detail: 'On error, restore the snapshot and show a toast. On success or settle, invalidate so the server’s truth wins.' },
+]} />
+
+```tsx
+const qc = useQueryClient();
+
+const like = useMutation({
+  mutationFn: (postId: string) =>
+    fetch(`/api/posts/${postId}/like`, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } }),
+  onMutate: async (postId) => {
+    await qc.cancelQueries({ queryKey: ['post', postId] });
+    const prev = qc.getQueryData<Post>(['post', postId]);
+    qc.setQueryData<Post>(['post', postId], (p) => p && { ...p, likedByMe: true, likeCount: p.likeCount + 1 });
+    return { prev };
+  },
+  onError: (_err, postId, ctx) => qc.setQueryData(['post', postId], ctx?.prev),
+  onSettled: (_d, _e, postId) => qc.invalidateQueries({ queryKey: ['post', postId] }),
+});
+```
+
+React 19 also ships `useOptimistic`, which shows an optimistic value only while an action is pending and drops it automatically when the action settles.
+
+<Walkthrough
+  title="An optimistic like, confirmed and broadcast to other clients"
+  height={340}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'taps heart', x: 9, y: 50, kind: 'user' },
+    { id: 'ui', label: 'PostCard', sub: 'React', x: 32, y: 18, kind: 'client' },
+    { id: 'cache', label: 'Query cache', sub: 'TanStack Query', x: 32, y: 82, kind: 'cache' },
+    { id: 'api', label: 'API', sub: 'POST /like', x: 60, y: 50, kind: 'service' },
+    { id: 'db', label: 'Database', sub: 'likes table', x: 88, y: 18, kind: 'db' },
+    { id: 'hub', label: 'Realtime hub', sub: 'WebSocket', x: 88, y: 82, kind: 'queue' },
+  ]}
+  steps={[
+    { phase: 'Optimistic', from: 'user', to: 'ui', label: 'tap ♥', ms: 1, detail: 'The handler fires. We want feedback in the same frame, not after a round trip.' },
+    { from: 'ui', to: 'cache', label: 'setQueryData(likeCount + 1)', tone: 'ok', ms: 1, state: { cache: 'optimistic +1' }, detail: 'onMutate snapshots the old post and writes the optimistic version. The heart fills instantly.' },
+    { phase: 'Confirm', from: 'ui', to: 'api', label: 'POST /posts/912/like + Idempotency-Key', ms: 40, detail: 'The real request goes out. The key makes retries safe if the network drops mid-request.' },
+    { from: 'api', to: 'db', label: 'INSERT … ON CONFLICT DO NOTHING', ms: 5, state: { db: 'like stored' }, detail: 'The write is idempotent per user and post, so double taps do not double count.' },
+    { from: 'api', to: 'ui', label: '200 likeCount=1,204', tone: 'ok', ms: 40, detail: 'The server answers with the authoritative count, which may differ because others liked too.' },
+    { from: 'ui', to: 'cache', label: 'invalidate [post, 912]', ms: 1, state: { cache: 'server count 1,204' }, detail: 'onSettled marks the entry stale so the server value replaces the optimistic guess.' },
+    { phase: 'Broadcast', from: 'api', to: 'hub', label: 'publish post.912.likes', ms: 5, state: { hub: 'post.912 event' }, detail: 'The API publishes an event so other open sessions can update without polling.' },
+    { from: 'hub', to: 'cache', label: 'WS event: likeCount=1,204', ms: 30, detail: 'Other tabs and devices patch their caches directly from the pushed event.' },
+  ]}
+/>
+
+### Pagination and infinite scroll
+
+| Style | Request | Pros | Cons |
+| --- | --- | --- | --- |
+| Offset | `?offset=40&limit=20` | Jump to page N, simple | Duplicates or gaps on inserts; slow deep pages |
+| Cursor | `?after=eyJpZCI6OTEyfQ&limit=20` | Stable under inserts, fast | No random page jumps |
+| Keyset | `?created_before=2026-05-01T10:00Z&id_lt=912` | Like cursor, transparent | Needs a unique sort key |
+
+```tsx
+const feed = useInfiniteQuery({
+  queryKey: ['feed'],
+  queryFn: ({ pageParam, signal }) => fetch(`/api/feed?after=${pageParam ?? ''}&limit=20`, { signal }).then((r) => r.json()),
+  initialPageParam: null as string | null,
+  getNextPageParam: (last) => last.nextCursor,   // null stops paging
+  maxPages: 10,                                   // cap memory on long sessions
+});
+
+// A sentinel div at the end of the list, watched by IntersectionObserver
+useEffect(() => {
+  const io = new IntersectionObserver(([e]) => e.isIntersecting && feed.hasNextPage && feed.fetchNextPage(),
+    { rootMargin: '800px' });  // start loading ~2 screens early
+  io.observe(sentinelRef.current!);
+  return () => io.disconnect();
+}, [feed.hasNextPage]);
+```
+
+Pair infinite scroll with **virtualization** (TanStack Virtual, react-window, Virtuoso) so the DOM holds only visible rows, **scroll restoration** when the user navigates back, and a visible “Load more” fallback for keyboard and screen-reader users.
+
+### Real-time updates
+
+| Technique | Direction | Good for | Notes |
+| --- | --- | --- | --- |
+| Polling | Client pulls | Dashboards, low change rate | Simple; `refetchInterval: 30_000` |
+| Long polling | Client pulls, server holds | Legacy fallbacks | One request per message |
+| SSE | Server to client | Feeds, notifications, LLM token streams | Plain HTTP, auto-reconnect, text only |
+| WebSocket | Both ways | Chat, multiplayer, collaboration | Needs sticky routing and reconnection logic |
+| WebTransport | Both ways over HTTP/3 | Low-latency streams, games | Newer; check Safari support before relying on it |
+
+A clean pattern is **push to invalidate**: the server sends a small event (`post 912 changed`) and the client either patches the cache or invalidates the key and refetches. On reconnect, refetch everything active, because events may have been missed.
+
+### Offline queues
+
+```mermaid
+%% Offline-capable mutation queue
+sequenceDiagram
+  autonumber
+  participant UI
+  participant Q as Outbox (IndexedDB)
+  participant API
+  UI->>Q: enqueue addComment (id, payload, idempotency key)
+  UI->>UI: show comment as pending
+  Note over Q: navigator.onLine is false
+  Q-->>Q: wait for online event or Background Sync
+  Q->>API: POST /comments (retry with backoff)
+  API-->>Q: 201 Created
+  Q->>UI: mark sent, replace temp id with server id
+```
+
+- Persist the cache (TanStack Query `persistQueryClient`, Apollo `apollo3-cache-persist`) so the app opens with data.
+- Store pending mutations in an **outbox** in IndexedDB with idempotency keys and client-generated ids.
+- Replay in order when back online; use Background Sync in Chromium where available.
+- Decide conflict rules (last write wins, server merge, or prompt the user).
+- For heavily collaborative or offline-first apps, consider a **sync engine** instead: Replicache, Zero, ElectricSQL, PowerSync, or CRDTs like Yjs and Automerge.
+
+<KeyNumbers items={[
+  { value: '0 ms', label: 'Default staleTime in TanStack Query: data is stale immediately' },
+  { value: '5 min', label: 'Default gcTime for unused queries' },
+  { value: '3', label: 'Default query retries with exponential backoff' },
+  { value: '10–50', label: 'Typical page size for feeds and tables' },
+  { value: '~2 screens', label: 'Prefetch distance for infinite scroll' },
+  { value: '100 ms', label: 'Target time for optimistic feedback after a tap' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Query key', def: 'A serializable identifier for cached data, like `[product, 42]`.' },
+  { term: 'staleTime', def: 'How long data counts as fresh before a background refetch is allowed.' },
+  { term: 'Invalidation', def: 'Marking cached data stale so it refetches, usually after a mutation.' },
+  { term: 'Normalized cache', def: 'A store of entities keyed by type and id, shared across queries.' },
+  { term: 'Optimistic update', def: 'Showing a mutation’s result before the server confirms it.' },
+  { term: 'Request deduplication', def: 'Collapsing identical concurrent requests into one.' },
+  { term: 'Cursor', def: 'Opaque pointer to a position in a list used to fetch the next page.' },
+  { term: 'Outbox', def: 'A persisted queue of pending writes replayed when the network returns.' },
+  { term: 'Sync engine', def: 'A library that keeps a local database in sync with the server automatically.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Server-state libraries remove most hand-written loading, error and caching code',
+    'Dedup and stale-while-revalidate make navigation feel instant',
+    'Normalized caches keep every view consistent after a mutation',
+    'Optimistic updates and outboxes make apps feel fast and work offline',
+  ]}
+  cons={[
+    'Caches can show stale data; you must design invalidation',
+    'Normalized caches add configuration and are tied to GraphQL schemas',
+    'Optimistic updates need rollback paths and can briefly show wrong data',
+    'Real-time and offline sync add server infrastructure and conflict handling',
+  ]}
+/>
+
+## Best practices
+
+- **Do not copy server data into Redux or Context.** Read it from the query cache wherever it is needed.
+- **Design query keys like URLs**: hierarchical, so `invalidateQueries(['products'])` hits all product lists.
+- **Set `staleTime` per resource** based on how often it changes, instead of refetching everything on every mount.
+- **Always cancel or ignore stale responses** using the provided `AbortSignal`.
+- **Use idempotency keys** for mutations that may be retried.
+- **Put shareable state in the URL** so reload, back and share work.
+- **Prefetch on intent**: on hover, on route loaders, or with RSC, so data is ready before the click.
+- **Handle every state**: pending, success, empty, error, refetching, offline.
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta**: Relay powers facebook.com, with fragments co-located with every component and a normalized store.
+- **Linear**: a custom local-first sync engine keeps a full IndexedDB copy of the workspace, so the UI reads locally and syncs deltas over WebSocket.
+- **Vercel dashboard**: SWR (built by Vercel) for stale-while-revalidate data fetching.
+- **Shopify Admin and GitHub**: GraphQL APIs consumed through normalized clients with cursor-based connections.
+- **Figma and Notion**: multiplayer state over WebSockets with local caches and offline edits reconciled on reconnect.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **TanStack Query v5** (2023) unified the API, added `useSuspenseQuery`, `maxPages` and a smaller bundle; it is the most used server-state library for React, with adapters for Vue, Solid, Svelte and Angular.
+- **React 19** added `use`, `useOptimistic` and Actions, and **Server Components** move much data fetching to the server, shrinking client caches.
+- **Router-level loaders** (React Router v7, TanStack Router, SvelteKit) fetch data in parallel with code during navigation, avoiding waterfalls.
+- **Local-first sync engines** (Zero by Rocicorp, ElectricSQL, PowerSync, InstantDB, Convex) are becoming a mainstream alternative to request-response fetching.
+- **Streaming responses** for AI features push teams to handle partial data and cancellation as first-class states.
+</Callout>
+
+<Timeline items={[
+  { when: '2015', title: 'Flux and Redux', detail: 'One global store for everything, including server data.' },
+  { when: '2015–16', title: 'Relay and Apollo', detail: 'GraphQL clients introduce normalized caches and co-located data needs.' },
+  { when: '2019–20', title: 'SWR and React Query', detail: 'Server state becomes a separate category with stale-while-revalidate caching.' },
+  { when: '2021', title: 'RTK Query', detail: 'Redux Toolkit adds a query cache, acknowledging the split.' },
+  { when: '2023–26', title: 'Server-first and local-first', detail: 'RSC fetch on the server; sync engines keep a local database on the client.' },
+]} />
+
+## Comparison with related concepts
+
+| | Query cache (TanStack Query, SWR) | Normalized cache (Apollo, Relay) | Global store (Redux, Zustand) | Sync engine (Replicache, Zero) |
+| --- | --- | --- | --- | --- |
+| Primary job | Cache server responses by key | Cache entities by id | Hold client state | Mirror server data locally |
+| API style | Any (REST, GraphQL, RPC) | GraphQL | Any | Engine-specific |
+| After a mutation | Invalidate or set data | Auto-updates by id | Hand-written reducers | Automatic sync |
+| Offline | Plugins | Plugins | Manual | Built in |
+| Complexity | Low | Medium to high | Low to medium | High, with backend changes |
+
+## Analogy
+
+<Callout type="analogy">
+Server state is like a **library book you borrowed**: the library owns it, someone may have returned a newer edition, and you should check now and then. Client state is your **own notebook**: only you write in it and it is always current. A query cache is the shelf by your desk that remembers which books you have and when you got them. An optimistic update is pencilling in the answer before the librarian confirms it, ready to erase if they say no.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A user double-taps the heart on a flaky connection and the client retries the POST after a timeout. Why does the like count not go up twice?"
+  options={['TanStack Query blocks a second mutation automatically', 'The browser deduplicates identical POST requests', 'The WebSocket hub filters duplicate events', 'The Idempotency-Key and the ON CONFLICT DO NOTHING insert make the write idempotent per user and post']}
+  answer={3}
+  explain="Retries are only safe when the server treats repeats as the same operation. Neither the browser nor the client cache can guarantee that."
+/>
+
+<Quiz
+  q="Another open tab receives the WebSocket event likeCount=1,204. Why patch its cache directly instead of refetching the post?"
+  options={['The event already carries the authoritative value, so patching avoids an extra request per client for every event', 'TanStack Query does not allow refetching from event handlers', 'WebSocket messages cannot trigger HTTP requests', 'Patching is required for server-side rendering']}
+  answer={0}
+  explain="With many clients, refetch-on-event multiplies load on the API. When the payload is complete, writing it into the cache is cheaper and just as correct."
+/>
+
+## Interview questions
+
+<QA q="What is the difference between server state and client state, and why does it matter?">
+Server state is a remote, shared, asynchronous copy of data the backend owns; it can be stale or fail to load. Client state lives only in the UI and is always current. They need different tools: server state needs caching, deduplication, revalidation, invalidation and retries (TanStack Query, SWR, Apollo); client state needs simple sharing (component state, Context, Zustand, URL). Mixing them, typically by copying API data into Redux, causes duplicated loading logic and stale, inconsistent data.
+</QA>
+
+<QA q="How would you implement an optimistic update, and what can go wrong?">
+Cancel in-flight fetches for the key, snapshot the current value, write the expected new value into the cache, send the mutation with an idempotency key, roll back to the snapshot on error, and invalidate on settle so server truth wins. What can go wrong: a background refetch overwrites the optimistic value (hence cancelling), concurrent optimistic updates roll back in the wrong order, the server applies different business rules (show the server result), and silent failures (always notify the user on rollback).
+</QA>
+
+<QA q="When would you choose a normalized cache like Apollo or Relay over TanStack Query?">
+Choose normalized caching when you use **GraphQL**, the same entities appear in many views, and you want mutations to update every view automatically without refetching. Relay also enforces fragment co-location at scale. Choose TanStack Query or SWR for REST or RPC APIs, simpler apps, or when you prefer explicit invalidation; it is less configuration and protocol-agnostic. Many teams find invalidation-based caching good enough even with GraphQL.
+</QA>
+
+<QA q="Design infinite scroll for a feed with millions of items.">
+
+- **API**: cursor pagination, 20 items per page, the response includes `nextCursor`.
+- **Fetching**: `useInfiniteQuery`; an `IntersectionObserver` sentinel with a large root margin prefetches about two screens ahead.
+- **Rendering**: virtualize rows so the DOM stays around 30 nodes regardless of scroll depth; reserve media sizes to avoid CLS.
+- **Memory**: cap retained pages (`maxPages`) and refetch earlier pages when scrolling back.
+- **New items**: a “new posts” pill instead of shifting content.
+- **Navigation**: restore scroll position and cached pages on back.
+- **A11y**: feed semantics plus a “Load more” button fallback.
+
+</QA>
+
+<QA q="How do you keep client data in sync with real-time server changes?">
+Choose the transport by direction and rate: polling for slow-changing data, SSE for server-to-client streams, WebSockets for bidirectional or high-frequency updates. Send small change events and either patch the cache (`setQueryData` or a normalized write) or invalidate the affected keys. On reconnect, refetch active queries because events may have been lost. Handle ordering with versions or sequence numbers so an old event never overwrites newer data.
+</QA>
+
+<QA q="How do you avoid request waterfalls?">
+A waterfall happens when a child fetches only after its parent finishes rendering. Fixes: hoist fetching into **route loaders** that run in parallel with code loading; **prefetch** on hover or intent; fetch independent data in parallel (`Promise.all`, parallel queries); use GraphQL or a BFF to get everything a screen needs in one request; and with RSC, start fetches high in the tree and pass promises down. Profile in the DevTools network panel to spot staircase patterns.
+</QA>
+
+<QA q="How would you make writes work offline?">
+Persist the read cache so the app opens with data. Put each write into an **outbox** in IndexedDB with a client-generated id and idempotency key, apply it optimistically to the local cache, and replay the queue in order when connectivity returns (online events or Background Sync), retrying with backoff. Define conflict resolution: last write wins with server timestamps, field-level merges, or CRDTs for collaborative data. Show pending and failed states clearly. For complex cases, adopt a sync engine instead of building one.
+</QA>
+
+<Callout type="key">
+Treat **server state as a cache** and **client state as UI**. Let a query library handle fetching, dedup, staleness and retries; put shareable state in the URL; add optimistic updates, real-time invalidation and offline outboxes deliberately, each with a plan for rollback, ordering and conflicts.
+</Callout>

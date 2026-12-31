@@ -1,0 +1,352 @@
+export const meta = {
+  title: 'Web Performance & Core Web Vitals',
+  summary: 'How to make pages load fast and respond instantly: LCP, INP and CLS, the critical rendering path, code splitting, image and font optimization, caching, HTTP/2 and HTTP/3, service workers, and field vs lab measurement.',
+  level: 'Intermediate',
+  tags: ['Core Web Vitals', 'LCP', 'INP', 'CLS', 'critical rendering path', 'code splitting', 'Cache-Control', 'HTTP/3', 'service worker', 'Lighthouse', 'RUM'],
+  order: 3,
+};
+
+<Callout type="tldr">
+Google’s **Core Web Vitals** measure three things users feel: how fast the main content appears (**LCP**, good at 2.5 s or less), how quickly the page responds to input (**INP**, 200 ms or less; it replaced FID in March 2024) and how stable the layout is (**CLS**, 0.1 or less), all judged at the **75th percentile of real users**. You improve them by shortening the critical rendering path, shipping less JavaScript, optimizing images and fonts, caching aggressively and keeping the main thread free.
+</Callout>
+
+## Definition
+
+**Web performance** is how quickly a page becomes visible, usable and responsive for real users on real devices and networks.
+
+**Core Web Vitals (CWV)** are the three user-centric metrics Google uses to summarize page experience, and that feed into search ranking as a minor signal:
+
+| Metric | Measures | Good | Needs improvement | Poor |
+| --- | --- | --- | --- | --- |
+| **LCP** · Largest Contentful Paint | Loading: when the largest image or text block in the viewport renders | ≤ 2.5 s | 2.5–4 s | over 4 s |
+| **INP** · Interaction to Next Paint | Responsiveness: worst-ish latency from a click, tap or key to the next frame, across the whole visit | ≤ 200 ms | 200–500 ms | over 500 ms |
+| **CLS** · Cumulative Layout Shift | Visual stability: largest burst of unexpected layout movement | ≤ 0.1 | 0.1–0.25 | over 0.25 |
+
+A page passes when **75% of page views** meet the good threshold for all three, per device type. Supporting metrics include **TTFB** (time to first byte, aim for 800 ms or less), **FCP** (first contentful paint, 1.8 s or less) and **TBT** (total blocking time, a lab proxy for INP).
+
+## Why it matters
+
+- **Revenue.** Vodafone saw 8% more sales after a 31% LCP improvement; Deloitte’s “Milliseconds Make Millions” study found a 0.1 s mobile speed gain lifted retail conversions about 8%.
+- **Search.** CWV are part of Google’s page experience signals; they break ties between similarly relevant pages.
+- **Reach.** The median mobile device is far slower than a developer laptop, and many users are on high-latency networks. A heavy page excludes them.
+- **Cost.** Smaller pages mean less CDN egress and less device battery drain.
+
+## How it works
+
+### The critical rendering path
+
+Before the browser can paint anything, it must build the DOM and CSSOM, combine them into a render tree, compute layout and paint. Anything that blocks those steps delays FCP and LCP.
+
+<Steps items={[
+  { title: 'Network: DNS, TCP, TLS, request', detail: 'One to three round trips before the first byte. HTTP/3 and TLS 1.3 cut handshakes; a CDN cuts the distance.' },
+  { title: 'Parse HTML into the DOM', detail: 'The parser streams bytes into nodes. A classic script tag without `defer` or `async` stops parsing until it downloads and runs.' },
+  { title: 'Build the CSSOM', detail: 'CSS is render-blocking: the browser will not paint until all stylesheets in the head are loaded and parsed.' },
+  { title: 'Render tree and layout', detail: 'Visible nodes plus computed styles, then geometry for every box. Layout is expensive when the DOM is large.' },
+  { title: 'Paint and composite', detail: 'Pixels are drawn into layers and composited by the GPU. Animating only `transform` and `opacity` stays on the compositor.' },
+]} />
+
+```mermaid
+%% Render-blocking resources sit on the critical path; deferred ones do not
+flowchart LR
+  HTML["HTML bytes"] --> DOM["DOM"]
+  CSS["CSS (render-blocking)"] --> CSSOM["CSSOM"]
+  JS["sync script (parser-blocking)"] -.-> DOM
+  DOM --> RT["Render tree"]
+  CSSOM --> RT
+  RT --> L["Layout"] --> P["Paint"] --> C["Composite"]
+  DJS["defer / module scripts"] -. run after parse .-> DOM
+```
+
+### Improving LCP
+
+LCP breaks down into four parts: **TTFB**, **resource load delay** (time until the browser starts fetching the LCP image), **resource load duration** and **element render delay**. The biggest win is usually load delay: the browser discovers the hero image late.
+
+In the document head, make the hero discoverable early and fetch it at high priority; lazy-load only below-the-fold images:
+
+```html
+<link rel="preload" as="image" href="/hero.avif" fetchpriority="high">
+<link rel="preconnect" href="https://img.example-cdn.com">
+
+<img src="/hero.avif" width="1200" height="600" alt="Spring sale"
+     fetchpriority="high" decoding="async">
+<img src="/card.avif" width="400" height="300" alt="" loading="lazy">
+```
+
+- Serve HTML from a CDN or cache to cut TTFB; use **103 Early Hints** so the browser fetches CSS and the hero while the server is still rendering.
+- Never lazy-load the LCP image; give it `fetchpriority="high"`.
+- Inline critical CSS (a few KB) and load the rest asynchronously.
+- Avoid client-side rendering of the LCP element; SSR or SSG puts it in the first HTML.
+
+### Improving INP
+
+INP measures input delay plus processing time plus presentation delay for interactions. It is dominated by **long tasks** (over 50 ms) on the main thread.
+
+```ts
+// Break up long work so the browser can handle input and paint between chunks
+const yieldToMain = () =>
+  globalThis.scheduler?.yield ? scheduler.yield() : new Promise((r) => setTimeout(r, 0));
+
+async function processItems(items: Item[]) {
+  let deadline = performance.now() + 40;
+  for (const item of items) {
+    handle(item);
+    if (performance.now() > deadline) {
+      await yieldToMain();
+      deadline = performance.now() + 40;
+    }
+  }
+}
+
+// Update visible UI first, defer the expensive part
+button.addEventListener('click', () => {
+  button.classList.add('pressed');           // instant feedback
+  requestAnimationFrame(() => setTimeout(runHeavyFilter, 0));
+});
+```
+
+- Ship less JS: each kilobyte must be parsed, compiled and often executed.
+- Yield to the main thread with `scheduler.yield()` (Chrome 129+) or `setTimeout`.
+- In React, use `useTransition` or `useDeferredValue` for non-urgent updates.
+- Move heavy computation to a Web Worker.
+- Keep the DOM small (Lighthouse warns above about 1,400 nodes) and use `content-visibility: auto` for off-screen sections.
+- Watch third-party scripts (tag managers, chat widgets, A/B tools); load them late or in a worker (Partytown).
+
+### Improving CLS
+
+- Always set `width` and `height` (or `aspect-ratio`) on images, videos and iframes.
+- Reserve space for ads, embeds and banners with a min-height.
+- Avoid inserting content above existing content unless it responds to user input.
+- Load fonts with `font-display: optional` or `swap` plus `size-adjust` fallback metrics so text does not jump.
+- Animate with `transform`, not `top` or `height`.
+
+### Code splitting and bundle size
+
+Split by **route** (every framework does this), then by **interaction**: load a heavy editor, chart or modal only when needed with dynamic `import()`. Tree-shake unused exports, prefer ESM libraries, and track bundle budgets in CI (size-limit, bundlewatch). Modern bundlers (Vite with Rolldown, Turbopack, Rspack, esbuild) emit ES modules for evergreen browsers, so you can drop most legacy polyfills.
+
+### Images and fonts
+
+- **Formats**: AVIF is typically 30–50% smaller than JPEG; WebP about 25–35%. Both are supported by all modern browsers.
+- **Responsive**: `srcset` and `sizes` so phones do not download desktop images. Image CDNs (Cloudinary, imgix, Cloudflare Images, Next.js `Image`) resize and convert on the fly.
+- **Fonts**: self-host WOFF2, subset to the characters you use, preload the one or two fonts used above the fold, and use variable fonts to replace several files.
+
+### Caching and protocols
+
+```http
+# Fingerprinted static assets: cache for a year, never revalidate
+Cache-Control: public, max-age=31536000, immutable
+
+# HTML: always check, but allow serving stale briefly at the CDN
+Cache-Control: public, max-age=0, s-maxage=60, stale-while-revalidate=300
+
+# Personalized API responses
+Cache-Control: private, no-cache
+ETag: "v42-9f1c"
+```
+
+**HTTP/2** multiplexes many requests on one connection, so bundling everything into one file and domain sharding are no longer needed. **HTTP/3** runs over QUIC (UDP), removing TCP head-of-line blocking and enabling 0-RTT resumption, which helps most on lossy mobile networks. Roughly a third of web traffic uses HTTP/3 today. The **bfcache** (back/forward cache) makes back navigation instant if you avoid `unload` handlers and `Cache-Control: no-store` on HTML.
+
+### Service workers
+
+A service worker is a script that sits between the page and the network, intercepting `fetch` events. Typical strategies: **cache-first** for versioned assets, **network-first** for HTML, **stale-while-revalidate** for API data that can be slightly old. Workbox generates these. Service workers enable offline pages and repeat-visit speed, but a buggy one can serve stale code for weeks, so always ship a kill switch.
+
+<Walkthrough
+  title="A repeat visit: what makes LCP fast"
+  height={340}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'repeat visitor', x: 9, y: 50, kind: 'client' },
+    { id: 'sw', label: 'Service worker', sub: 'Workbox', x: 32, y: 16, kind: 'worker' },
+    { id: 'cdn', label: 'CDN edge', sub: 'HTTP/3', x: 56, y: 52, kind: 'edge' },
+    { id: 'origin', label: 'Origin', sub: 'SSR server', x: 86, y: 20, kind: 'service' },
+    { id: 'img', label: 'Image CDN', sub: 'AVIF resize', x: 86, y: 82, kind: 'cache' },
+  ]}
+  steps={[
+    { phase: 'Navigation', from: 'browser', to: 'sw', label: 'navigate GET /', ms: 2, detail: 'The installed service worker intercepts the navigation. Its strategy for HTML is network-first.' },
+    { from: 'sw', to: 'cdn', label: 'GET / over QUIC (0-RTT)', ms: 25, detail: 'HTTP/3 resumes the previous session without a full handshake, saving a round trip.' },
+    { from: 'cdn', to: 'browser', label: '103 Early Hints: preload hero', tone: 'ok', ms: 25, state: { browser: 'preloading CSS + hero' }, detail: 'Before the HTML is ready, the CDN tells the browser to fetch the CSS and hero image.' },
+    { from: 'cdn', to: 'origin', label: 'stale → revalidate in background', ms: 1, state: { cdn: 'revalidating HTML' }, detail: 'The cached HTML is within its stale-while-revalidate window, so it is served now and refreshed behind the scenes.' },
+    { from: 'cdn', to: 'browser', label: '200 HTML (age 70 s)', tone: 'ok', ms: 8, state: { browser: 'TTFB ~60 ms' }, detail: 'TTFB is about 60 ms because the HTML came from the edge.' },
+    { phase: 'Critical path', from: 'browser', to: 'img', label: 'GET hero 828w (high priority)', ms: 400, detail: 'srcset picks an 828-pixel AVIF for this phone instead of the 2400-pixel original.' },
+    { from: 'browser', to: 'sw', label: 'GET /assets/app.3f9a.js', ms: 5, state: { sw: 'JS from cache' }, detail: 'Fingerprinted JS is served cache-first by the service worker: no network at all.' },
+    { from: 'img', to: 'browser', label: '200 image/avif 48 KB', tone: 'ok', ms: 600, state: { browser: 'LCP ~1.1 s' }, detail: 'The hero paints. LCP is about 1.1 s on 4G.' },
+    { phase: 'Post-load', from: 'browser', to: 'browser', label: 'hydrate, idle-load chat widget', ms: 150, state: { browser: 'interactive', cdn: null }, detail: 'Non-critical third parties load after interaction readiness, protecting INP.' },
+  ]}
+/>
+
+### Measuring: field vs lab
+
+<Compare items={[
+  { title: 'Field data (RUM)', tagline: 'What real users experience', points: ['Collected from real sessions via the `web-vitals` library or a RUM vendor', 'Includes slow devices, bad networks, real interactions', 'Only source for INP; CWV ranking uses field data (CrUX)', 'Tools: CrUX, PageSpeed Insights, Search Console, Datadog RUM, Sentry, SpeedCurve'] },
+  { title: 'Lab data (synthetic)', tagline: 'Controlled, reproducible tests', points: ['Fixed device, CPU throttling and network profile', 'Great for debugging and CI regression checks', 'Cannot measure real INP; uses TBT as a proxy', 'Tools: Lighthouse, WebPageTest, Chrome DevTools Performance panel'] },
+]} />
+
+```ts
+import { onLCP, onINP, onCLS } from 'web-vitals/attribution';
+
+function send(metric) {
+  navigator.sendBeacon('/rum', JSON.stringify({
+    name: metric.name, value: metric.value, rating: metric.rating,
+    page: location.pathname, debug: metric.attribution, // which element or script caused it
+  }));
+}
+onLCP(send); onINP(send); onCLS(send);
+```
+
+<KeyNumbers items={[
+  { value: '2.5 s', label: 'Good LCP at p75' },
+  { value: '200 ms', label: 'Good INP at p75' },
+  { value: '0.1', label: 'Good CLS at p75' },
+  { value: '50 ms', label: 'A task longer than this is a long task' },
+  { value: '75th', label: 'Percentile of page views used to judge CWV' },
+  { value: '28 days', label: 'Rolling window for CrUX field data' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'LCP', def: 'Time until the largest image or text block in the viewport renders.' },
+  { term: 'INP', def: 'Latency of interactions to the next paint, near the worst across the visit. Replaced FID in March 2024.' },
+  { term: 'CLS', def: 'Score for unexpected layout movement, taken from the largest session window of shifts.' },
+  { term: 'Long task', def: 'Main-thread work longer than 50 ms that blocks input handling.' },
+  { term: 'Render-blocking', def: 'A resource (usually CSS or sync JS in the head) that delays first paint.' },
+  { term: 'fetchpriority', def: 'Hint to raise or lower a resource’s download priority.' },
+  { term: '103 Early Hints', def: 'Informational response that lets the browser preload before the final response.' },
+  { term: 'CrUX', def: 'Chrome User Experience Report: Google’s public field data set used for CWV.' },
+  { term: 'bfcache', def: 'Back/forward cache that restores a page from memory instantly.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Faster pages measurably increase conversion, engagement and retention',
+    'Core Web Vitals give a shared, user-centric target across teams',
+    'Most wins (caching, images, less JS) are cheap and compound',
+    'Field data reveals problems lab tests on fast machines miss',
+  ]}
+  cons={[
+    'Third-party scripts owned by other teams often dominate the cost',
+    'Optimizing for Lighthouse scores can diverge from real-user results',
+    'Aggressive caching and service workers risk serving stale or broken code',
+    'Performance regresses silently without budgets and monitoring',
+  ]}
+/>
+
+## Best practices
+
+- **Set budgets** (JS KB, LCP, INP) and enforce them in CI with Lighthouse CI or size-limit.
+- **Measure in the field** with `web-vitals` attribution, segmented by device and page template.
+- **Make the LCP resource discoverable in the initial HTML** and fetch it at high priority.
+- **Ship less JavaScript**: route and interaction splitting, server components, remove unused dependencies.
+- **Audit third parties** quarterly; load non-critical ones after interaction or in a worker.
+- **Cache with fingerprints**: hashed filenames plus `immutable` for assets, short or revalidated caching for HTML.
+- **Reserve space** for every image, ad and embed.
+- **Test on a real mid-range Android** with 4G throttling, not only on a laptop.
+
+## Real-world examples
+
+<Callout type="example">
+- **Vodafone Italy**: a 31% LCP improvement led to 8% more sales in an A/B test.
+- **The Economic Times**: cutting CLS by 250% and LCP by 80% reduced bounce rate by 43%.
+- **redBus**: optimizing INP from about 870 ms to 350 ms increased sales by 7%.
+- **Shopify**: open-sourced performance tooling and tracks CWV across millions of storefronts; most fixes were images and third-party apps.
+- **Wikipedia**: one of the fastest large sites, with server-rendered HTML, minimal JS and a heavily cached CDN layer.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **INP replaced FID** as a Core Web Vital on 12 March 2024. FID measured only the first input’s delay; INP covers every interaction’s full latency.
+- **Long Animation Frames (LoAF) API** (Chrome 123) attributes slow frames to specific scripts, making INP debugging practical.
+- **`scheduler.yield()`** shipped in Chrome 129 for yielding without losing task priority.
+- **Speculation Rules API** lets pages prerender likely next navigations for near-instant loads; WordPress 6.8 enabled it by default in 2025.
+- **Cross-browser CWV**: Firefox and Safari added LCP and INP support in 2025 as part of Interop 2025, so RUM data is no longer Chrome-only.
+</Callout>
+
+<Timeline items={[
+  { when: '2010', title: 'Speed as a ranking signal', detail: 'Google starts using desktop page speed in ranking.' },
+  { when: '2017', title: 'User-centric metrics', detail: 'FCP and TTI appear in Lighthouse; Paint Timing API ships.' },
+  { when: '2020', title: 'Core Web Vitals', detail: 'LCP, FID and CLS announced; ranking impact from 2021.' },
+  { when: '2024', title: 'INP replaces FID', detail: 'Responsiveness across the whole visit becomes the standard.' },
+  { when: '2025', title: 'Cross-browser vitals', detail: 'LCP and INP available beyond Chromium.' },
+]} />
+
+## Comparison with related concepts
+
+| | Core Web Vitals | Lighthouse score | Backend latency (p99) |
+| --- | --- | --- | --- |
+| Source | Real users (field) | Simulated lab run | Server metrics |
+| Measures | Loading, responsiveness, stability as felt | Weighted mix of lab metrics | Time to produce a response |
+| Affects SEO | Yes, as a minor signal | No, directly | Only via TTFB and LCP |
+| Best use | Goals and monitoring | Debugging and CI gates | Capacity and API SLOs |
+
+## Analogy
+
+<Callout type="analogy">
+A page load is like a restaurant meal. **LCP** is how long until the main dish arrives. **INP** is how quickly the waiter responds whenever you raise your hand during the meal. **CLS** is whether the table keeps getting moved while you eat. The critical rendering path is the kitchen’s order of operations, caching is pre-prepared ingredients, and a service worker is a regular’s order already waiting at the table.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="What does the 103 Early Hints response buy on this page load?"
+  options={['It compresses the HTML before it is sent', 'The browser can start fetching critical CSS and the hero image while the HTML is still being prepared', 'It replaces the need for a service worker', 'It reduces layout shift by reserving space for the hero']}
+  answer={1}
+  explain="Early Hints overlap the fetch of critical subresources with server think time, which pulls LCP earlier without changing the HTML itself."
+/>
+
+<Quiz
+  q="Why does the service worker serve the fingerprinted JS cache-first but treat the HTML network-first?"
+  options={['JS files are smaller than HTML', 'HTML responses cannot be stored by a service worker', 'A fingerprinted URL changes whenever its content changes, so a cached copy is never stale, while HTML at a fixed URL must be fresh to point at the latest assets', 'Network-first is always faster than cache-first']}
+  answer={2}
+  explain="Content-hashed assets are immutable, so the cache is always correct. The HTML is the entry point that references them, so serving an old copy would pin users to old code."
+/>
+
+## Interview questions
+
+<QA q="What are the Core Web Vitals and their thresholds?">
+**LCP** (loading) good at 2.5 s or less; **INP** (responsiveness) 200 ms or less; **CLS** (visual stability) 0.1 or less. Each is assessed at the **75th percentile** of real page views, split by mobile and desktop, using field data such as CrUX. INP replaced FID in March 2024 because FID only measured the input delay of the first interaction, which nearly every site passed.
+</QA>
+
+<QA q="The LCP on a product page is 4.2 s. How do you fix it?">
+
+1. **Find the LCP element and break it down** (TTFB, load delay, load duration, render delay) using PageSpeed Insights or `web-vitals` attribution.
+2. **High TTFB**: cache HTML at the CDN, stream SSR, use 103 Early Hints.
+3. **Load delay**: the image is discovered late (CSS background, JS-rendered, lazy-loaded). Put an `img` in the initial HTML, preload it, set `fetchpriority="high"`, remove `loading="lazy"`.
+4. **Load duration**: serve AVIF or WebP at the right size via `srcset` and an image CDN.
+5. **Render delay**: remove render-blocking CSS and JS; inline critical CSS; avoid client-side rendering of the hero.
+
+</QA>
+
+<QA q="What is INP and how do you improve it?">
+INP is the time from a user interaction (click, tap, key press) to the next frame painted, reported near the worst interaction in the visit. It is made of input delay (main thread busy), processing time (your handlers) and presentation delay (rendering). Improve it by shipping less JS, breaking long tasks with `scheduler.yield()`, giving instant visual feedback before heavy work, using `useTransition` for non-urgent updates, moving computation to Web Workers, keeping the DOM small, and taming third-party scripts. Debug with the LoAF API and DevTools.
+</QA>
+
+<QA q="What causes layout shift and how do you prevent it?">
+Images and iframes without dimensions, ads and embeds injected without reserved space, banners inserted above content, web fonts swapping in with different metrics, and animations of layout properties. Prevent with explicit `width` and `height` or `aspect-ratio`, min-height placeholders, inserting new content below or only on user action, font fallbacks with `size-adjust`, and animating `transform`. Shifts within 500 ms of a user input do not count.
+</QA>
+
+<QA q="Lab data says the page is fast but field data says it is slow. Why?">
+Lab tests run on one device, one network and no real interactions, usually with a cold cache and no logged-in state. Field users have slower phones, worse networks, personalized pages, A/B test scripts, consent banners and long sessions with many interactions (which drive INP). Trust field data for goals, segment it by device, country and template, and use lab tools to reproduce and debug the slow segment.
+</QA>
+
+<QA q="How would you set caching headers for a typical web app?">
+
+- **Hashed static assets** (`app.3f9a.js`): `public, max-age=31536000, immutable`. A new deploy changes the filename.
+- **HTML**: `no-cache` (always revalidate with an ETag) or a short `s-maxage` with `stale-while-revalidate` at the CDN.
+- **Public API data**: short `max-age` plus `stale-while-revalidate`.
+- **Personalized responses**: `private, no-cache`, never cached by shared caches.
+- **Sensitive data**: `no-store`, accepting the loss of bfcache.
+
+</QA>
+
+<QA q="What does HTTP/2 or HTTP/3 change about front-end optimization?">
+HTTP/1.1 allowed about six connections per host and one request at a time per connection, so we concatenated files, used sprites and sharded domains. **HTTP/2** multiplexes many streams on one connection with header compression, making those hacks unnecessary or harmful; fine-grained chunks cache better. **HTTP/3** over QUIC removes TCP head-of-line blocking, so one lost packet does not stall every stream, and it supports 0-RTT resumption and connection migration across Wi-Fi and cellular, which helps mobile users the most.
+</QA>
+
+<QA q="When would you add a service worker, and what are the risks?">
+Add one for offline support, faster repeat visits (cache-first for versioned assets), background sync of queued writes, and push notifications. Risks: serving stale HTML or JS after a deploy, cache bloat, hard-to-debug behaviour, and a broken worker that persists across visits. Mitigate with versioned caches, network-first for HTML, `skipWaiting` with a reload prompt, and a kill-switch worker that unregisters itself.
+</QA>
+
+<Callout type="key">
+Performance = **less work on the critical path, less JavaScript on the main thread, and fewer bytes over the network**. Know the thresholds (LCP 2.5 s, INP 200 ms, CLS 0.1 at p75), fix with discovery, priority, caching and splitting, and always verify with real-user data.
+</Callout>

@@ -223,15 +223,15 @@ With 50 orders, a naive `Order.customer` resolver makes **1 call for the list + 
     { id: 'users', label: 'User service', sub: 'REST', x: 84, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'gw', label: 'POST /graphql RecentOrders', detail: 'The app sends one query asking for 3 recent orders with id, total and customer name. Nothing else will come back.' },
-    { from: 'gw', to: 'gw', label: 'parse + validate vs schema', detail: 'The server parses the query, checks every field exists in the schema, and checks depth and cost limits before running anything.' },
-    { from: 'gw', to: 'orders', label: 'ListOrders(limit=3)', detail: 'The `Query.recentOrders` resolver calls the order service once.' },
-    { from: 'orders', to: 'gw', label: '3 orders, customerIds 7, 9, 7', tone: 'ok', detail: 'Each order carries only a customer ID. The customer object lives in another service.' },
-    { from: 'gw', to: 'gw', label: 'userLoader.load(7), (9), (7)', detail: 'The `Order.customer` resolver runs three times. Instead of three calls, DataLoader queues the keys and waits for the end of the tick.' },
-    { from: 'gw', to: 'users', label: 'GET /users?ids=7,9', detail: 'DataLoader deduplicates the keys and sends one batched request. Without it, this would be three separate calls.' },
-    { from: 'users', to: 'gw', label: '200 [user 7, user 9]', tone: 'ok', detail: 'DataLoader maps the results back to each waiting promise, in the order the keys were requested.' },
-    { from: 'gw', to: 'gw', label: 'assemble response tree', detail: 'The engine fills in only the requested fields, dropping email and anything else the services returned.' },
-    { from: 'gw', to: 'client', label: '200 data.recentOrders[3]', tone: 'ok', detail: 'One round trip from the client, two from the server, and a payload shaped exactly like the query.' },
+    { phase: 'Validate', from: 'client', to: 'gw', label: 'POST /graphql RecentOrders', ms: 30, detail: 'The app sends one query asking for 3 recent orders with id, total and customer name. Nothing else will come back.' },
+    { from: 'gw', to: 'gw', label: 'parse + validate vs schema', ms: 1, state: { gw: 'valid, cost ok' }, detail: 'The server parses the query, checks every field exists in the schema, and checks depth and cost limits before running anything.' },
+    { phase: 'Resolve', from: 'gw', to: 'orders', label: 'ListOrders(limit=3)', ms: 1, detail: 'The `Query.recentOrders` resolver calls the order service once.' },
+    { from: 'orders', to: 'gw', label: '3 orders, customerIds 7, 9, 7', tone: 'ok', ms: 8, state: { gw: '3 orders loaded' }, detail: 'Each order carries only a customer ID. The customer object lives in another service.' },
+    { phase: 'Batching', from: 'gw', to: 'gw', label: 'userLoader.load(7), (9), (7)', ms: 1, state: { gw: 'keys queued: 7, 9' }, detail: 'The `Order.customer` resolver runs three times. Instead of three calls, DataLoader queues the keys and waits for the end of the tick.' },
+    { from: 'gw', to: 'users', label: 'GET /users?ids=7,9', ms: 1, detail: 'DataLoader deduplicates the keys and sends one batched request. Without it, this would be three separate calls.' },
+    { from: 'users', to: 'gw', label: '200 [user 7, user 9]', tone: 'ok', ms: 10, state: { gw: 'users 7, 9 loaded' }, detail: 'DataLoader maps the results back to each waiting promise, in the order the keys were requested.' },
+    { phase: 'Response', from: 'gw', to: 'gw', label: 'assemble response tree', ms: 1, detail: 'The engine fills in only the requested fields, dropping email and anything else the services returned.' },
+    { from: 'gw', to: 'client', label: '200 data.recentOrders[3]', tone: 'ok', ms: 30, state: { client: '3 orders rendered' }, detail: 'One round trip from the client, two from the server, and a payload shaped exactly like the query.' },
   ]}
 />
 
@@ -359,6 +359,22 @@ A common layout: **gRPC** between services inside the cluster, a **GraphQL** BFF
 <Callout type="analogy">
 **REST** is a restaurant with a fixed menu: each dish (resource) has a number, and you order dish 42 the same way every time. **GraphQL** is a buffet where you hand the chef a list of exactly what you want on one plate. **gRPC** is the kitchen's internal ticket system: short, coded, fast, and only staff can read it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why do CDNs and browser HTTP caches help a REST API much more than a typical GraphQL API?"
+  options={['GraphQL responses are always too large to cache', 'GraphQL usually sends POST requests to one URL with the query in the body, so URL-based HTTP caching has nothing stable to key on', 'GraphQL forbids Cache-Control headers', 'REST responses are smaller, so they fit in cache']}
+  answer={1}
+  explain="REST exposes each resource at its own GET URL, which HTTP caches understand natively. GraphQL teams use persisted queries sent via GET, or client-side normalised caches, to get some of that back."
+/>
+
+<Quiz
+  q="A trading app makes one gRPC call and then receives a continuous stream of price ticks from the server until it cancels. Which gRPC call type is this?"
+  options={['Unary', 'Client streaming', 'Server streaming', 'Bidirectional streaming']}
+  answer={2}
+  explain="One request and many responses is server streaming. Bidirectional streaming is only needed when the client must also keep sending messages, such as changing its subscriptions."
+/>
 
 ## Interview questions
 

@@ -354,15 +354,15 @@ flowchart LR
     { id: 'kafka', label: 'Kafka', sub: 'order.confirmed', x: 84, y: 82, kind: 'queue' },
   ]}
   steps={[
-    { from: 'fan', to: 'gw', label: 'POST /holds S7, S8', detail: 'The fan picks two seats on the cached seat map. The request carries the signed access token from the waiting room and an idempotency key.' },
-    { from: 'gw', to: 'inv', label: 'token valid, forward', detail: 'The gateway verifies the token signature, event and expiry locally with no database call. Requests without a valid token never reach inventory.' },
-    { from: 'inv', to: 'db', label: 'UPDATE ... WHERE AVAILABLE', detail: 'One transaction attempts to flip both seats to HELD with an 8 minute expiry, and checks the per-user limit.' },
-    { from: 'db', to: 'inv', label: '2 rows updated', tone: 'ok', detail: 'Both seats were free, so the hold succeeds. A competing fan who clicked S8 a millisecond later updates zero rows and gets a 409 with alternatives.' },
-    { from: 'inv', to: 'fan', label: '201 hold h_77, 8:00 left', tone: 'ok', detail: 'The browser shows a countdown. The availability snapshot shows the seats as taken within a second or two.' },
-    { from: 'fan', to: 'co', label: 'POST /checkout', detail: 'The order is created in PAYMENT_PENDING and the hold is extended so a slow card check cannot expire it.' },
-    { from: 'co', to: 'pay', label: 'authorise card', detail: 'The provider call uses the order idempotency key, so a retry after a timeout cannot charge twice.' },
-    { from: 'co', to: 'inv', label: 'confirm h_77: HELD to SOLD', tone: 'ok', detail: 'A conditional update keyed on hold ID converts seats to SOLD. If it failed, the authorisation would be voided.' },
-    { from: 'co', to: 'kafka', label: 'order.confirmed (outbox)', detail: 'The order row and outbox event commit together. Ticket issuing, email and analytics consume it asynchronously.' },
+    { phase: 'Hold', from: 'fan', to: 'gw', label: 'POST /holds S7, S8', ms: 40, detail: 'The fan picks two seats on the cached seat map. The request carries the signed access token from the waiting room and an idempotency key.' },
+    { from: 'gw', to: 'inv', label: 'token valid, forward', ms: 1, detail: 'The gateway verifies the token signature, event and expiry locally with no database call. Requests without a valid token never reach inventory.' },
+    { from: 'inv', to: 'db', label: 'UPDATE ... WHERE AVAILABLE', ms: 3, detail: 'One transaction attempts to flip both seats to HELD with an 8 minute expiry, and checks the per-user limit.' },
+    { from: 'db', to: 'inv', label: '2 rows updated', tone: 'ok', ms: 1, state: { db: 'S7, S8 HELD · 8 min' }, detail: 'Both seats were free, so the hold succeeds. A competing fan who clicked S8 a millisecond later updates zero rows and gets a 409 with alternatives.' },
+    { from: 'inv', to: 'fan', label: '201 hold h_77, 8:00 left', tone: 'ok', ms: 40, state: { fan: 'hold h_77 · 8:00' }, detail: 'The browser shows a countdown. The availability snapshot shows the seats as taken within a second or two.' },
+    { phase: 'Checkout', from: 'fan', to: 'co', label: 'POST /checkout', ms: 40, state: { co: 'PAYMENT_PENDING' }, detail: 'The order is created in PAYMENT_PENDING and the hold is extended so a slow card check cannot expire it.' },
+    { from: 'co', to: 'pay', label: 'authorise card', ms: 400, state: { pay: 'card authorised' }, detail: 'The provider call uses the order idempotency key, so a retry after a timeout cannot charge twice.' },
+    { phase: 'Confirm', from: 'co', to: 'inv', label: 'confirm h_77: HELD to SOLD', tone: 'ok', ms: 3, state: { db: 'S7, S8 SOLD', co: 'CONFIRMED' }, detail: 'A conditional update keyed on hold ID converts seats to SOLD. If it failed, the authorisation would be voided.' },
+    { from: 'co', to: 'kafka', label: 'order.confirmed (outbox)', ms: 5, detail: 'The order row and outbox event commit together. Ticket issuing, email and analytics consume it asynchronously.' },
   ]}
 />
 
@@ -431,6 +431,22 @@ flowchart LR
 <Callout type="analogy">
 A **popular bakery on launch day**. A doorman (waiting room) lets people in a few at a time so the shop does not get crushed. Inside, each pastry has a single name tag holder: putting your tag on it is instant and only works if the holder is empty (conditional hold). You have a few minutes to pay before your tag is removed and the pastry goes back on the shelf (TTL). The board outside showing what is left (seat map snapshot) can be a moment behind, but the name tag holder never lies.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Admitted fans take about 4 minutes to finish, and you cap concurrent shoppers at 5,000 to protect inventory. Roughly how many fans per minute can the waiting room release?"
+  options={['About 125', 'About 1,250', 'About 5,000', 'About 20,000']}
+  answer={1}
+  explain="By Little’s law, throughput is concurrency / time in system: 5,000 / 4 min is about 1,250 per minute. Release rate is the knob, not server count."
+/>
+
+<Quiz
+  q="Why does the gateway verify the waiting-room access token from its signature instead of looking it up in a database?"
+  options={['Tokens are too large to store', 'Databases cannot store expiry times', 'Signature checks also reserve the seats', 'Millions of requests can be checked with no shared lookup, so the check itself never becomes the hot spot']}
+  answer={3}
+  explain="A signed, expiring token is verified with CPU only. Invalid traffic is rejected at the edge before it touches inventory or any shared store."
+/>
 
 ## Interview questions
 

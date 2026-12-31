@@ -151,16 +151,16 @@ flowchart LR
     { id: 'meta', label: 'Metadata DB', sub: 'Vitess / MySQL', x: 91, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'creator', to: 'upload', label: 'POST /v1/uploads (7 GB)', detail: 'The app starts an upload session with the file size and checksum. Nothing heavy goes through this service.' },
+    { phase: 'Upload', from: 'creator', to: 'upload', label: 'POST /v1/uploads (7 GB)', state: { upload: 'session up_51a' }, detail: 'The app starts an upload session with the file size and checksum. Nothing heavy goes through this service.' },
     { from: 'upload', to: 'creator', label: 'uploadId + pre-signed part URLs', detail: 'The file is split into 16 MB parts, each with its own signed URL that expires after a few hours.' },
-    { from: 'creator', to: 's3', label: 'PUT part 1..438 (parallel)', detail: 'Parts upload in parallel straight to object storage. If the network drops, the app asks which parts arrived and resends only the missing ones.' },
-    { from: 'creator', to: 'upload', label: 'POST /v1/uploads/up_51a/complete', detail: 'Object storage stitches the parts into one object. The service creates the video row with status PROCESSING and returns 202.' },
-    { from: 'upload', to: 'kafka', label: 'produce video.uploaded v123', detail: 'One event kicks off processing. Other consumers can react too, for example a copyright scanner.' },
+    { from: 'creator', to: 's3', label: 'PUT part 1..438 (parallel)', state: { s3: '438 parts received' }, detail: 'Parts upload in parallel straight to object storage. If the network drops, the app asks which parts arrived and resends only the missing ones.' },
+    { from: 'creator', to: 'upload', label: 'POST /v1/uploads/up_51a/complete', state: { s3: 'raw v123 object', meta: 'v123 PROCESSING' }, detail: 'Object storage stitches the parts into one object. The service creates the video row with status PROCESSING and returns 202.' },
+    { phase: 'Transcode', from: 'upload', to: 'kafka', label: 'produce video.uploaded v123', detail: 'One event kicks off processing. Other consumers can react too, for example a copyright scanner.' },
     { from: 'kafka', to: 'orch', label: 'consume video.uploaded', detail: 'The orchestrator probes the file (codec, resolution, frame rate, duration) and builds a DAG of tasks for this video.' },
-    { from: 'orch', to: 'workers', label: 'encode 150 chunks x 8 renditions', detail: 'The source is split at keyframes into about 4-second chunks. Each chunk and rendition pair is an independent task, so a 10-minute video is encoded in about the time of one chunk.' },
+    { from: 'orch', to: 'workers', label: 'encode 150 chunks x 8 renditions', state: { workers: '1,200 tasks running' }, detail: 'The source is split at keyframes into about 4-second chunks. Each chunk and rendition pair is an independent task, so a 10-minute video is encoded in about the time of one chunk.' },
     { from: 'workers', to: 's3', label: 'PUT vod/v123/h264/1080/seg_00042.m4s', detail: 'Workers write encoded, packaged CMAF segments. The orchestrator tracks completion and retries any failed task on another worker.' },
-    { from: 'orch', to: 's3', label: 'PUT master.m3u8 + manifest.mpd', detail: 'Once every rendition is done and verified, the HLS and DASH manifests are written. They list every rendition and segment.' },
-    { from: 'orch', to: 'meta', label: 'UPDATE videos SET status=READY', tone: 'ok', detail: 'The video becomes watchable. A video.ready event notifies subscribers, the search indexer and the CDN pre-warming job.' },
+    { phase: 'Publish', from: 'orch', to: 's3', label: 'PUT master.m3u8 + manifest.mpd', state: { workers: null, s3: 'segments + manifests' }, detail: 'Once every rendition is done and verified, the HLS and DASH manifests are written. They list every rendition and segment.' },
+    { from: 'orch', to: 'meta', label: 'UPDATE videos SET status=READY', tone: 'ok', state: { meta: 'v123 READY' }, detail: 'The video becomes watchable. A video.ready event notifies subscribers, the search indexer and the CDN pre-warming job.' },
   ]}
 />
 
@@ -235,15 +235,15 @@ The player never downloads "the video". It downloads a **manifest**, then a sequ
     { id: 'events', label: 'Events API', sub: 'to Kafka', x: 76, y: 15, kind: 'queue' },
   ]}
   steps={[
-    { from: 'player', to: 'api', label: 'GET /v1/playback/v123', detail: 'The player sends its device type and supported codecs. The API checks entitlement and picks renditions this device can decode.' },
-    { from: 'api', to: 'player', label: 'manifest URL + 3 cache hosts', tone: 'ok', detail: 'Steering returns a ranked list of nearby healthy caches that hold this title, plus a signed token and the DRM license URL.' },
-    { from: 'player', to: 'oca', label: 'GET /v123/master.m3u8', detail: 'The player fetches the master manifest from the first cache, which sits inside the viewer’s ISP network a few milliseconds away.' },
+    { phase: 'Steering', from: 'player', to: 'api', label: 'GET /v1/playback/v123', detail: 'The player sends its device type and supported codecs. The API checks entitlement and picks renditions this device can decode.' },
+    { from: 'api', to: 'player', label: 'manifest URL + 3 cache hosts', tone: 'ok', state: { player: '3 caches ranked' }, detail: 'Steering returns a ranked list of nearby healthy caches that hold this title, plus a signed token and the DRM license URL.' },
+    { phase: 'Start-up', from: 'player', to: 'oca', label: 'GET /v123/master.m3u8', detail: 'The player fetches the master manifest from the first cache, which sits inside the viewer’s ISP network a few milliseconds away.' },
     { from: 'oca', to: 'player', label: 'master playlist: 8 renditions', detail: 'The manifest lists every rendition with its bitrate, resolution and codec, and the URL of each rendition playlist.' },
-    { from: 'player', to: 'player', label: 'start at 720p (est. 5 Mbps)', detail: 'With no history, the player starts at a moderate quality so the first frame shows fast, then adjusts.' },
+    { from: 'player', to: 'player', label: 'start at 720p (est. 5 Mbps)', state: { player: '720p · buffering' }, detail: 'With no history, the player starts at a moderate quality so the first frame shows fast, then adjusts.' },
     { from: 'player', to: 'oca', label: 'GET /v123/720p/seg_00001.m4s', tone: 'ok', detail: 'The first segments download quickly and playback starts. The player measures download speed for each segment.' },
-    { from: 'player', to: 'player', label: 'buffer 30 s, 18 Mbps: step up', detail: 'The buffer is healthy and measured throughput is well above the 1080p bitrate, so the ABR logic switches up at the next segment boundary.' },
+    { phase: 'Adapt', from: 'player', to: 'player', label: 'buffer 30 s, 18 Mbps: step up', state: { player: '1080p next · buf 30 s' }, detail: 'The buffer is healthy and measured throughput is well above the 1080p bitrate, so the ABR logic switches up at the next segment boundary.' },
     { from: 'player', to: 'oca', label: 'GET /v123/1080p/seg_00008.m4s', detail: 'Segments of every rendition start on aligned keyframes, so switching quality is seamless.' },
-    { from: 'oca', to: 'origin', label: 'MISS: fill 1080p/seg_00008', tone: 'warn', detail: 'For a long-tail video the cache may not have this segment yet. It fetches it from the origin once and serves every later viewer locally.' },
+    { from: 'oca', to: 'origin', label: 'MISS: fill 1080p/seg_00008', tone: 'warn', state: { oca: 'seg_00008 now cached' }, detail: 'For a long-tail video the cache may not have this segment yet. It fetches it from the origin once and serves every later viewer locally.' },
     { from: 'player', to: 'events', label: 'POST /v1/events heartbeat', detail: 'Every few seconds the player reports position, bitrate and any rebuffering. These feed view counts, resume points and quality monitoring.' },
   ]}
 />
@@ -379,6 +379,22 @@ flowchart TB
 <Callout type="analogy">
 A **publishing house with corner shops**. An author hands in a manuscript in any format (upload). The publisher splits it into chapters and has many translators work in parallel to produce editions in large print, pocket size and audiobook (transcoding into renditions). Copies are stocked in shops in every neighbourhood before demand peaks (Open Connect fill). A reader picks up one chapter at a time and switches to the pocket edition when their bag is full (adaptive bitrate).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A live sports final draws 1 million concurrent viewers averaging 5 Mbps each. Roughly what total egress must the delivery network serve?"
+  options={['About 5 Gbps', 'About 50 Gbps', 'About 500 Gbps', 'About 5 Tbps']}
+  answer={3}
+  explain="1M × 5 Mbps is 5 Tbps, far beyond any single origin. Only a wide edge layer, much of it inside ISP networks, can serve that."
+/>
+
+<Quiz
+  q="Why must segments of every rendition start on aligned keyframes at the same timestamps?"
+  options={['It lets DRM use one key for all renditions', 'It halves storage', 'So the player can switch quality at any segment boundary without a visible glitch', 'So the CDN can merge renditions into one file']}
+  answer={2}
+  explain="ABR changes rendition between segments. If each new segment begins with a keyframe at the same time in every rendition, the decoder can start cleanly after a switch."
+/>
 
 ## Interview questions
 

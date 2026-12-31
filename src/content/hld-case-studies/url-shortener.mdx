@@ -218,16 +218,16 @@ Step through the slow path below: a code that is not yet cached at the edge or i
     { id: 'kafka', label: 'Kafka', sub: 'topic: clicks', x: 82, y: 85, kind: 'queue' },
   ]}
   steps={[
-    { from: 'browser', to: 'cdn', label: 'GET /abc123', detail: 'DNS sends the browser to the nearest edge location. The edge checks its cache for a stored 302 for this code and finds nothing.' },
-    { from: 'cdn', to: 'lb', label: 'GET /abc123 (edge MISS)', tone: 'warn', detail: 'On a miss the edge forwards the request to the origin load balancer.' },
-    { from: 'lb', to: 'svc', label: 'GET /abc123', detail: 'The load balancer picks a healthy redirect pod. Any pod can answer because none of them keep state.' },
-    { from: 'svc', to: 'redis', label: 'GET url:abc123', detail: 'Cache-aside: the service checks Redis before touching the database.' },
-    { from: 'redis', to: 'svc', label: 'nil (miss)', tone: 'warn', detail: 'This code has not been read recently, so it is not in Redis.' },
-    { from: 'svc', to: 'db', label: 'GetItem code=abc123', detail: 'A single key lookup on the partition that owns this code.' },
-    { from: 'db', to: 'svc', label: 'long_url, expires_at', tone: 'ok', detail: 'The service checks that the link has not expired, then writes it to Redis with a TTL so the next click is a cache hit.' },
-    { from: 'svc', to: 'kafka', label: 'produce click (async)', detail: 'A click event with code, time, referrer and country goes to Kafka without waiting for an acknowledgement. Analytics never slow the redirect.' },
-    { from: 'svc', to: 'cdn', label: '302 Location: long URL', tone: 'ok', detail: 'The 302 travels back through the load balancer. The edge may cache it for a few seconds to absorb a viral spike.' },
-    { from: 'cdn', to: 'browser', label: '302 Found', tone: 'ok', detail: 'The browser follows the Location header to the original site. Total time on a cold path is a few tens of milliseconds.' },
+    { phase: 'Edge', from: 'browser', to: 'cdn', label: 'GET /abc123', ms: 10, state: { cdn: 'miss: abc123' }, detail: 'DNS sends the browser to the nearest edge location. The edge checks its cache for a stored 302 for this code and finds nothing.' },
+    { from: 'cdn', to: 'lb', label: 'GET /abc123 (edge MISS)', tone: 'warn', ms: 15, detail: 'On a miss the edge forwards the request to the origin load balancer.' },
+    { phase: 'Lookup', from: 'lb', to: 'svc', label: 'GET /abc123', ms: 0.5, detail: 'The load balancer picks a healthy redirect pod. Any pod can answer because none of them keep state.' },
+    { from: 'svc', to: 'redis', label: 'GET url:abc123', ms: 0.5, detail: 'Cache-aside: the service checks Redis before touching the database.' },
+    { from: 'redis', to: 'svc', label: 'nil (miss)', tone: 'warn', ms: 0.5, detail: 'This code has not been read recently, so it is not in Redis.' },
+    { from: 'svc', to: 'db', label: 'GetItem code=abc123', ms: 2, detail: 'A single key lookup on the partition that owns this code.' },
+    { from: 'db', to: 'svc', label: 'long_url, expires_at', tone: 'ok', ms: 3, state: { redis: 'url:abc123 · TTL set' }, detail: 'The service checks that the link has not expired, then writes it to Redis with a TTL so the next click is a cache hit.' },
+    { phase: 'Respond', from: 'svc', to: 'kafka', label: 'produce click (async)', state: { kafka: '+1 click abc123' }, detail: 'A click event with code, time, referrer and country goes to Kafka without waiting for an acknowledgement. Analytics never slow the redirect.' },
+    { from: 'svc', to: 'cdn', label: '302 Location: long URL', tone: 'ok', ms: 15, state: { cdn: '302 cached briefly' }, detail: 'The 302 travels back through the load balancer. The edge may cache it for a few seconds to absorb a viral spike.' },
+    { from: 'cdn', to: 'browser', label: '302 Found', tone: 'ok', ms: 10, detail: 'The browser follows the Location header to the original site. Total time on a cold path is a few tens of milliseconds.' },
   ]}
 />
 
@@ -327,6 +327,22 @@ Step through the slow path below: a code that is not yet cached at the edge or i
 <Callout type="analogy">
 A **coat check**. You hand over a bulky coat (the long URL) and get a small numbered tag (the short code). Anyone with the tag gets the coat back instantly. The attendant keeps the most requested coats near the counter (cache), hands out tags from a pre-printed roll so two people never get the same number (key generation service), and a clipboard by the door counts how often each tag is used (analytics) without slowing anyone down.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The service creates 100 million links per month, keeps them for 5 years, and each record is about 500 bytes. Roughly how much storage before replication?"
+  options={['About 300 GB', 'About 3 TB', 'About 30 TB', 'About 300 TB']}
+  answer={1}
+  explain="100M × 60 months is 6 billion records, times 500 bytes is about 3 TB. Small enough that the hard part is read throughput, not storage."
+/>
+
+<Quiz
+  q="How many distinct codes can 7 base62 characters represent?"
+  options={['About 3.5 trillion', 'About 56 billion', 'About 218 trillion', 'About 78 million']}
+  answer={0}
+  explain="62 to the 7 is about 3.5 trillion, enough for 6 billion links with a huge margin. 6 characters give about 56 billion and 8 give about 218 trillion."
+/>
 
 ## Interview questions
 

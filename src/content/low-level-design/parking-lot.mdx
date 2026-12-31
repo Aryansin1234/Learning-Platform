@@ -164,16 +164,16 @@ The same flow as an animation, from the car arriving at the entry gate to the ex
     { id: 'price', label: 'HourlyPricing', sub: 'pricing', x: 72, y: 85, kind: 'worker' },
   ]}
   steps={[
-    { from: 'entry', to: 'lot', label: 'park(Vehicle KA01, CAR)', detail: 'The entry gate reads the plate and asks the lot for a spot.' },
+    { phase: 'Entry', from: 'entry', to: 'lot', label: 'park(Vehicle KA01, CAR)', detail: 'The entry gate reads the plate and asks the lot for a spot.' },
     { from: 'lot', to: 'alloc', label: 'allocate(floors, vehicle)', detail: 'The lot delegates the choice to the injected strategy.' },
-    { from: 'alloc', to: 'spot', label: 'tryOccupy(v): CAS null to v', tone: 'ok', detail: 'The strategy scans compatible spots and claims one atomically. If the CAS fails, another gate won and it tries the next spot.' },
-    { from: 'lot', to: 'entry', label: 'Ticket T123 (F2-R17, 09:05)', tone: 'ok', detail: 'The lot stores the ticket in a ConcurrentHashMap and the gate prints it.' },
-    { from: 'exit', to: 'lot', label: 'unpark(T123, CARD)', detail: 'Hours later the driver scans the ticket. activeTickets.remove(T123) makes sure it can exit only once.' },
+    { from: 'alloc', to: 'spot', label: 'tryOccupy(v): CAS null to v', tone: 'ok', state: { spot: 'occupied by KA01' }, detail: 'The strategy scans compatible spots and claims one atomically. If the CAS fails, another gate won and it tries the next spot.' },
+    { from: 'lot', to: 'entry', label: 'Ticket T123 (F2-R17, 09:05)', tone: 'ok', state: { lot: 'T123 active' }, detail: 'The lot stores the ticket in a ConcurrentHashMap and the gate prints it.' },
+    { phase: 'Exit', from: 'exit', to: 'lot', label: 'unpark(T123, CARD)', state: { lot: 'T123 removed' }, detail: 'Hours later the driver scans the ticket. activeTickets.remove(T123) makes sure it can exit only once.' },
     { from: 'lot', to: 'price', label: 'feeCents(ticket, 12:40)', detail: '3 h 35 min rounds up to 4 hours at the car rate.' },
     { from: 'price', to: 'lot', label: '8000 cents', detail: 'Money stays as integer cents.' },
-    { from: 'lot', to: 'lot', label: 'method.pay(8000)', tone: 'ok', detail: 'The PaymentMethod strategy charges the card and returns a Payment record.' },
-    { from: 'lot', to: 'spot', label: 'release()', detail: 'The spot goes back to free and the floor display board is notified.' },
-    { from: 'lot', to: 'exit', label: 'Payment receipt, open gate', tone: 'ok', detail: 'The exit gate opens.' },
+    { phase: 'Payment', from: 'lot', to: 'lot', label: 'method.pay(8000)', tone: 'ok', state: { lot: 'paid 8000 cents' }, detail: 'The PaymentMethod strategy charges the card and returns a Payment record.' },
+    { from: 'lot', to: 'spot', label: 'release()', state: { spot: 'free' }, detail: 'The spot goes back to free and the floor display board is notified.' },
+    { from: 'lot', to: 'exit', label: 'Payment receipt, open gate', tone: 'ok', state: { exit: 'gate open' }, detail: 'The exit gate opens.' },
   ]}
 />
 
@@ -399,6 +399,22 @@ A spot has a simpler lifecycle: `FREE → OCCUPIED → FREE`, plus `OUT_OF_SERVI
 <Callout type="analogy">
 A **hotel front desk**. The lot is the hotel, floors are floors, spots are rooms with types (single, double, suite) and vehicles are guests whose party size decides which rooms fit. The ticket is the key card. Two receptionists must never hand out the same room, so the booking system marks a room taken atomically. Room pricing changes by season without rebuilding the hotel: that is the pricing strategy.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A car enters at 09:05 and leaves at 12:40. Pricing is 2000 cents per started hour. What is the fee?"
+  options={['6000 cents', '7000 cents', '7167 cents', '8000 cents']}
+  answer={3}
+  explain="The stay is 3 h 35 min. Rounding up gives 4 hours, and 4 × 2000 is 8000 cents."
+/>
+
+<Quiz
+  q="Why does unpark rely on the result of `activeTickets.remove(T123)`?"
+  options={['Only to free memory', 'The remove is atomic, so if the same ticket is scanned at two exits only one call gets it back and the other is rejected', 'To trigger the fee calculation', 'Because ConcurrentHashMap does not support get']}
+  answer={1}
+  explain="Check-then-act with get and remove would let both exits succeed. Using the atomic remove as the claim gives exactly-once exit without a lock."
+/>
 
 ## Interview questions
 

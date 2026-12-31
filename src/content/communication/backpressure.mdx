@@ -143,16 +143,16 @@ stateDiagram-v2
     { id: 'keda', label: 'KEDA', sub: 'autoscaler', x: 72, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'clients', to: 'api', label: 'POST /orders at 5x normal rate', detail: 'A flash sale starts. Requests arrive five times faster than the four workers can process them.' },
-    { from: 'api', to: 'queue', label: 'publish job (depth 10,000)', tone: 'warn', detail: 'The queue absorbs the first burst, but it is bounded with x-max-length and is now full.' },
+    { phase: 'Spike', from: 'clients', to: 'api', label: 'POST /orders at 5x normal rate', detail: 'A flash sale starts. Requests arrive five times faster than the four workers can process them.' },
+    { from: 'api', to: 'queue', label: 'publish job (depth 10,000)', tone: 'warn', state: { queue: 'depth 10,000 (full)' }, detail: 'The queue absorbs the first burst, but it is bounded with x-max-length and is now full.' },
     { from: 'queue', to: 'api', label: 'basic.nack (reject-publish)', tone: 'bad', detail: 'With x-overflow set to reject-publish, RabbitMQ refuses new messages instead of growing until it runs out of memory.' },
-    { from: 'api', to: 'api', label: 'in-flight 400 > limit 250: shed', detail: 'The API sees the nacks and its concurrency limit is exceeded. It switches on shedding for best-effort traffic.' },
+    { phase: 'Shedding', from: 'api', to: 'api', label: 'in-flight 400 > limit 250: shed', state: { api: 'shedding on' }, detail: 'The API sees the nacks and its concurrency limit is exceeded. It switches on shedding for best-effort traffic.' },
     { from: 'api', to: 'clients', label: '503 + Retry-After: 5 (low priority)', tone: 'warn', detail: 'Recommendation and analytics calls are rejected immediately and cheaply. Clients back off with jitter.' },
     { from: 'api', to: 'queue', label: 'publish checkout job', tone: 'ok', detail: 'Critical checkout requests still get queue slots as workers free them up.' },
-    { from: 'keda', to: 'queue', label: 'poll queue length: 10,000', detail: 'KEDA checks the queue length every few seconds and computes the replicas needed to drain it.' },
-    { from: 'keda', to: 'workers', label: 'scale 4 to 16 replicas', detail: 'New pods start and connect. This takes tens of seconds, which is why shedding had to cover the gap.' },
-    { from: 'workers', to: 'queue', label: 'consume + ack, depth falling', tone: 'ok', detail: 'Processing rate now exceeds arrival rate, so the backlog drains.' },
-    { from: 'api', to: 'api', label: 'depth under 2,000: stop shedding', tone: 'ok', detail: 'Below the low watermark the API admits all traffic again. Using separate high and low thresholds prevents flapping.' },
+    { phase: 'Scale out', from: 'keda', to: 'queue', label: 'poll queue length: 10,000', detail: 'KEDA checks the queue length every few seconds and computes the replicas needed to drain it.' },
+    { from: 'keda', to: 'workers', label: 'scale 4 to 16 replicas', state: { workers: '16 pods' }, detail: 'New pods start and connect. This takes tens of seconds, which is why shedding had to cover the gap.' },
+    { phase: 'Drain', from: 'workers', to: 'queue', label: 'consume + ack, depth falling', tone: 'ok', state: { queue: 'depth falling' }, detail: 'Processing rate now exceeds arrival rate, so the backlog drains.' },
+    { from: 'api', to: 'api', label: 'depth under 2,000: stop shedding', tone: 'ok', state: { api: 'shedding off', queue: 'depth under 2,000' }, detail: 'Below the low watermark the API admits all traffic again. Using separate high and low thresholds prevents flapping.' },
   ]}
 />
 
@@ -221,6 +221,22 @@ stateDiagram-v2
 <Callout type="analogy">
 A **popular restaurant kitchen**. Backpressure is the chef telling waiters to stop taking orders until the rail clears. A bounded queue is the order rail that only holds 20 tickets. Load shedding is the host at the door saying "kitchen is full, try again in 20 minutes" so diners already seated still get their food. Autoscaling is calling in extra cooks, who take a while to arrive.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Workers drain 400 jobs per second, jobs arrive at 500 per second, and the queue is bounded at 10,000 and starts empty. Roughly when does it fill up?"
+  options={['After about 10 seconds', 'After about 25 seconds', 'After about 100 seconds', 'Never, the queue absorbs the difference']}
+  answer={2}
+  explain="The backlog grows by the net 100 jobs per second, so 10,000 slots last about 100 s. A queue only buys time; it does not fix a rate mismatch."
+/>
+
+<Quiz
+  q="During overload half of all attempts fail, and every client retries a failed call immediately, up to 3 retries. Roughly how much load does the service now receive compared with the original demand?"
+  options={['The same, 1x', 'About 1.9x', 'Exactly 4x', 'About half, because clients give up']}
+  answer={1}
+  explain="Expected attempts are 1 + 0.5 + 0.25 + 0.125, about 1.9x, right when the service is weakest. Retry budgets, backoff with jitter and honouring Retry-After stop this amplification."
+/>
 
 ## Interview questions
 

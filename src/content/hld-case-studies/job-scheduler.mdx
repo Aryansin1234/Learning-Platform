@@ -439,15 +439,15 @@ WHERE run_id = $1 AND attempt_no = $2 AND lease_token = $3
     { id: 'w2', label: 'Worker w-42', sub: 'retry', x: 88, y: 78, kind: 'worker' },
   ]}
   steps={[
-    { from: 'sched', to: 'coord', label: 'keepalive lease shard/7', tone: 'ok', detail: 'Scheduler A renews its shard lease every few seconds. The lease revision acts as its fencing token for writes to shard 7.' },
+    { phase: 'Fire', from: 'sched', to: 'coord', label: 'keepalive lease shard/7', tone: 'ok', state: { coord: 'shard/7 → A' }, detail: 'Scheduler A renews its shard lease every few seconds. The lease revision acts as its fencing token for writes to shard 7.' },
     { from: 'sched', to: 'sdb', label: 'read bucket 07:00:00..07:00:05', detail: 'A pulls the next five seconds of due entries for shard 7 into its in-memory timing wheel.' },
-    { from: 'sched', to: 'runs', label: 'INSERT run job_8f2@07:00 IF NOT EXISTS', detail: 'At the due tick, A creates the run with a deterministic id. If a stale scheduler raced it, only one insert would succeed.' },
+    { from: 'sched', to: 'runs', label: 'INSERT run job_8f2@07:00 IF NOT EXISTS', state: { runs: 'job_8f2 run created' }, detail: 'At the due tick, A creates the run with a deterministic id. If a stale scheduler raced it, only one insert would succeed.' },
     { from: 'sched', to: 'q', label: 'enqueue run, priority=high', detail: 'A pushes the run onto the high-priority queue for tenant billing, then writes the next fire time (tomorrow 07:00 UTC) back to the schedule table.' },
-    { from: 'q', to: 'w1', label: 'poll -> run job_8f2@07:00', detail: 'Worker w-17 pulls the task and claims the run: lease_token becomes 1, lease expires in 30 s.' },
-    { from: 'w1', to: 'w1', label: 'process crashes at 40%', tone: 'bad', detail: 'The worker host dies. No heartbeat arrives, but nobody has to notice right away: the lease will simply run out.' },
-    { from: 'sched', to: 'runs', label: 'reaper: lease expired, attempt 2', tone: 'warn', detail: 'The reaper scans for expired leases. It marks attempt 1 as lost and schedules attempt 2 after a backoff of 30 s plus jitter.' },
-    { from: 'q', to: 'w2', label: 'run job_8f2@07:00 attempt 2', detail: 'Worker w-42 claims the run with lease_token 2. The job receives the same run id, so its own writes can be idempotent.' },
-    { from: 'w2', to: 'runs', label: 'complete token=2 succeeded', tone: 'ok', detail: 'The completion is accepted. If w-17 had only been paused and later tried to complete with token 1, its write would be rejected.' },
+    { phase: 'Crash', from: 'q', to: 'w1', label: 'poll -> run job_8f2@07:00', state: { runs: 'token 1 · w-17' }, detail: 'Worker w-17 pulls the task and claims the run: lease_token becomes 1, lease expires in 30 s.' },
+    { from: 'w1', to: 'w1', label: 'process crashes at 40%', tone: 'bad', state: { w1: 'dead' }, detail: 'The worker host dies. No heartbeat arrives, but nobody has to notice right away: the lease will simply run out.' },
+    { phase: 'Retry', from: 'sched', to: 'runs', label: 'reaper: lease expired, attempt 2', tone: 'warn', state: { runs: 'attempt 1 lost' }, detail: 'The reaper scans for expired leases. It marks attempt 1 as lost and schedules attempt 2 after a backoff of 30 s plus jitter.' },
+    { from: 'q', to: 'w2', label: 'run job_8f2@07:00 attempt 2', state: { runs: 'token 2 · w-42' }, detail: 'Worker w-42 claims the run with lease_token 2. The job receives the same run id, so its own writes can be idempotent.' },
+    { from: 'w2', to: 'runs', label: 'complete token=2 succeeded', tone: 'ok', state: { runs: 'SUCCEEDED' }, detail: 'The completion is accepted. If w-17 had only been paused and later tried to complete with token 1, its write would be rejected.' },
   ]}
 />
 
@@ -643,6 +643,22 @@ After an outage, a paused job, or a long-running previous run, the scheduler fin
 <Callout type="analogy">
 A **hospital ward's medication schedule**. Each patient chart (job) says when doses are due. The charts are filed by hour in a rack (time buckets), and each nurse is responsible for certain rooms (shard leases). When a dose is due, the nurse writes it in the log with the patient and the time (deterministic run id), so a second nurse arriving by mistake sees it was already given. If a nurse goes home sick, the shift lead reassigns her rooms after a short wait (lease expiry). A nurse who comes back from a break and finds her badge no longer works (fencing token) cannot sign the log any more. Urgent doses go first (priorities), and every room gets attention, not just the busiest one (fairness).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the scheduler build the run id from job id plus scheduled time and insert it with IF NOT EXISTS?"
+  options={['It keeps run ids short', 'It sorts runs by time in Cassandra', 'Two schedulers racing on the same fire create only one run, and every retry shares the id so jobs can be idempotent', 'It lets workers skip the lease']}
+  answer={2}
+  explain="A deterministic id turns duplicate fires into a harmless conflict. The same id across attempts is what downstream writes use to deduplicate."
+/>
+
+<Quiz
+  q="Run leases last 30 seconds, but a report job normally takes 10 minutes. What must the worker do?"
+  options={['Heartbeat to extend the lease well before it expires, or the reaper will start a duplicate attempt', 'Nothing, the lease only matters at start-up', 'Ask for a 10-hour lease up front', 'Disable the reaper for its tenant']}
+  answer={0}
+  explain="Short leases plus heartbeats give fast detection of dead workers without limiting job length. Very long leases would delay recovery after real crashes."
+/>
 
 ## Interview questions
 

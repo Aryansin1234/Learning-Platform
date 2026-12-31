@@ -152,15 +152,15 @@ The most common anomaly in real apps. A user writes to the primary, the next rea
     { id: 'replica', label: 'PostgreSQL', sub: 'async replica', x: 76, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'PUT /profile name=Ana', detail: 'Ana fixes a typo in her display name. The API sends all writes to the primary.' },
+    { phase: 'Write', from: 'client', to: 'api', label: 'PUT /profile name=Ana', detail: 'Ana fixes a typo in her display name. The API sends all writes to the primary.' },
     { from: 'api', to: 'primary', label: "UPDATE users SET name='Ana'", detail: 'The primary commits the row and writes it to its write-ahead log.' },
-    { from: 'primary', to: 'api', label: 'COMMIT, lsn 0/5A01', tone: 'ok', detail: 'The API asks for pg_current_wal_lsn() after commit, so it knows the log position of this write.' },
-    { from: 'api', to: 'client', label: '200 OK + cookie min_lsn=0/5A01', tone: 'ok', detail: 'The response carries the LSN as a causality token. The client sends it back on later requests.' },
+    { from: 'primary', to: 'api', label: 'COMMIT, lsn 0/5A01', tone: 'ok', state: { primary: "name='Ana' · 0/5A01", replica: "name='Anna' · 0/59F0" }, detail: 'The API asks for pg_current_wal_lsn() after commit, so it knows the log position of this write.' },
+    { from: 'api', to: 'client', label: '200 OK + cookie min_lsn=0/5A01', tone: 'ok', state: { client: 'token 0/5A01' }, detail: 'The response carries the LSN as a causality token. The client sends it back on later requests.' },
     { from: 'primary', to: 'replica', label: 'WAL stream (2 s behind)', tone: 'warn', detail: 'Replication is asynchronous. The replica is busy and has only replayed up to 0/59F0.' },
-    { from: 'client', to: 'api', label: 'GET /profile + min_lsn', detail: 'Ana refreshes the page. Reads normally go to the replica to offload the primary.' },
+    { phase: 'Read', from: 'client', to: 'api', label: 'GET /profile + min_lsn', detail: 'Ana refreshes the page. Reads normally go to the replica to offload the primary.' },
     { from: 'api', to: 'replica', label: 'SELECT name, replay_lsn', detail: 'The API reads the row together with pg_last_wal_replay_lsn() in the same query.' },
     { from: 'replica', to: 'api', label: "'Anna', replay_lsn 0/59F0", tone: 'bad', detail: 'Old name. Without the token check, the API would return this and Ana would see her edit vanish. That is a read-your-writes violation.' },
-    { from: 'api', to: 'primary', label: 'replica behind token, retry', tone: 'warn', detail: 'The API compares 0/59F0 with min_lsn 0/5A01, sees the replica is behind, and re-runs the read on the primary.' },
+    { phase: 'Fix', from: 'api', to: 'primary', label: 'replica behind token, retry', tone: 'warn', detail: 'The API compares 0/59F0 with min_lsn 0/5A01, sees the replica is behind, and re-runs the read on the primary.' },
     { from: 'primary', to: 'api', label: "name = 'Ana'", tone: 'ok', detail: 'The primary returns the new value and the API sends it to Ana. Other users without a token keep reading from the replica.' },
   ]}
 />
@@ -251,6 +251,22 @@ sequenceDiagram
 <Callout type="analogy">
 A shared **whiteboard** in one room is linearizable: everyone sees the same thing the moment it is written. Copies of the whiteboard mailed to branch offices are eventually consistent. If each branch keeps letters in the order they reference each other, that is causal. If you always phone the office where you last wrote, you get read-your-writes.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A user updates their profile and the next page load shows the old value. Which guarantee was violated?"
+  options={['Linearizability across all users', 'Read-your-writes', 'Monotonic writes', 'Serializability']}
+  answer={1}
+  explain="The user did not see their own write. Fix it with a causality token (LSN), reading from the primary for a short window, or session consistency."
+/>
+
+<Quiz
+  q="What is the difference between linearizability and serializability?"
+  options={['They are the same thing', 'Linearizability is about single objects in real time; serializability is about multi-object transactions in some serial order', 'Serializability is weaker than eventual consistency', 'Linearizability only applies to SQL databases']}
+  answer={1}
+  explain="Linearizability: each operation on one object appears to happen at one instant between call and return. Serializability: transactions behave as if run one at a time, in any order. Strict serializability gives both."
+/>
 
 ## Interview questions
 

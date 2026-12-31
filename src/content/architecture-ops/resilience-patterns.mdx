@@ -176,16 +176,16 @@ Follow the breaker configured above through one full cycle: closed, tripping ope
     { id: 'q', label: 'Retry queue', sub: 'SQS fallback', x: 84, y: 80, kind: 'queue' },
   ]}
   steps={[
-    { from: 'cb', to: 'pay', label: 'CLOSED: POST /charge', detail: 'In the closed state every call goes through. Results are recorded in a sliding window of the last 20 calls.' },
-    { from: 'pay', to: 'cb', label: '503 / timeout after 2 s', tone: 'bad', detail: 'Payments starts failing. Each error and each call slower than 2 seconds counts as a failure.' },
-    { from: 'cb', to: 'cb', label: 'failure rate 60% ≥ 50% → OPEN', tone: 'bad', detail: 'Once the window is full and the failure rate crosses the threshold, the breaker trips open for 30 seconds.' },
+    { phase: 'Closed', from: 'cb', to: 'pay', label: 'CLOSED: POST /charge', state: { cb: 'CLOSED' }, detail: 'In the closed state every call goes through. Results are recorded in a sliding window of the last 20 calls.' },
+    { from: 'pay', to: 'cb', label: '503 / timeout after 2 s', tone: 'bad', state: { pay: 'failing' }, detail: 'Payments starts failing. Each error and each call slower than 2 seconds counts as a failure.' },
+    { phase: 'Open', from: 'cb', to: 'cb', label: 'failure rate 60% ≥ 50% → OPEN', tone: 'bad', state: { cb: 'OPEN · wait 30 s' }, detail: 'Once the window is full and the failure rate crosses the threshold, the breaker trips open for 30 seconds.' },
     { from: 'svc', to: 'cb', label: 'pay(order 77)', detail: 'A new checkout arrives while the breaker is open.' },
     { from: 'cb', to: 'svc', label: 'CallNotPermittedException', tone: 'warn', detail: 'The call is rejected in microseconds with no network traffic. Threads are not tied up and payments gets room to recover.' },
-    { from: 'svc', to: 'q', label: 'SendMessage charge order 77', detail: 'The fallback queues the charge for later and tells the user the order is being processed.' },
-    { from: 'cb', to: 'cb', label: '30 s elapsed → HALF_OPEN', detail: 'After the wait duration the breaker allows a small number of trial calls, here 3.' },
+    { from: 'svc', to: 'q', label: 'SendMessage charge order 77', state: { q: 'order 77 queued' }, detail: 'The fallback queues the charge for later and tells the user the order is being processed.' },
+    { phase: 'Half-open', from: 'cb', to: 'cb', label: '30 s elapsed → HALF_OPEN', state: { cb: 'HALF_OPEN · 3 trials' }, detail: 'After the wait duration the breaker allows a small number of trial calls, here 3.' },
     { from: 'cb', to: 'pay', label: 'trial call 1 of 3', detail: 'Only the permitted trial calls reach payments. Any extra calls are still rejected.' },
-    { from: 'pay', to: 'cb', label: '200 OK', tone: 'ok', detail: 'The trial calls succeed. If any had failed, the breaker would go straight back to OPEN for another wait.' },
-    { from: 'cb', to: 'cb', label: 'trials passed → CLOSED', tone: 'ok', detail: 'Normal traffic flows again and the queued charges can be drained at a controlled rate.' },
+    { from: 'pay', to: 'cb', label: '200 OK', tone: 'ok', state: { pay: 'recovered' }, detail: 'The trial calls succeed. If any had failed, the breaker would go straight back to OPEN for another wait.' },
+    { phase: 'Recovery', from: 'cb', to: 'cb', label: 'trials passed → CLOSED', tone: 'ok', state: { cb: 'CLOSED' }, detail: 'Normal traffic flows again and the queued charges can be drained at a controlled rate.' },
   ]}
 />
 
@@ -322,6 +322,22 @@ Resilience4j's default aspect order is similar: Retry wraps CircuitBreaker, whic
 <Callout type="analogy">
 Think of an **electrical house**. **Timeouts** are you hanging up when nobody answers the phone. **Retries with jitter** are calling back a little later, not all neighbours at the same second. The **circuit breaker** is the fuse box: it trips to stop a short circuit from burning the house, and you test it before switching back on. **Bulkheads** are separate circuits for the kitchen and the bedroom, so a blown toaster does not kill the lights. The **fallback** is the candle you light meanwhile.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Service A calls B with a 2 s timeout, and B calls C with a 5 s timeout. What is wrong?"
+  options={['Nothing, inner timeouts should always be longer', 'A should not set a timeout at all', 'C should retry internally instead', 'B can keep waiting on C for up to 5 s after A has given up, wasting work; inner timeouts must fit inside the caller’s budget']}
+  answer={3}
+  explain="Work done after the caller has timed out is pure waste and holds threads and connections. Propagate a deadline and make each hop’s timeout shorter than the remaining budget."
+/>
+
+<Quiz
+  q="A breaker uses a 20-call sliding window with a minimum of 20 calls and a 50% threshold. A low-traffic endpoint gets 5 calls per minute, all failing. When does the breaker open?"
+  options={['Immediately on the first failure', 'After about 4 minutes, once 20 calls have been recorded', 'Never, because count-based windows ignore time', 'After 30 seconds']}
+  answer={1}
+  explain="The breaker does not evaluate the failure rate until the minimum number of calls is reached. Low-traffic dependencies need a smaller minimum or a time-based window."
+/>
 
 ## Interview questions
 

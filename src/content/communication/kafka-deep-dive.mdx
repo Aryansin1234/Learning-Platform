@@ -115,16 +115,16 @@ Keep **`unclean.leader.election.enable=false`** (the default) so an out-of-sync 
     { id: 'coord', label: 'Group coordinator', sub: '__consumer_offsets', x: 90, y: 15, kind: 'db' },
   ]}
   steps={[
-    { from: 'prod', to: 'leader', label: 'Produce acks=all, PID 7 seq 12', detail: 'The producer sends a compressed batch for partition 0. The producer ID and sequence number let the broker drop duplicates if this request is retried.' },
-    { from: 'leader', to: 'leader', label: 'append @1042, LEO=1043', detail: 'The leader appends the batch to the active segment (page cache). It does not reply yet, because acks=all waits for the ISR.' },
-    { from: 'leader', to: 'f1', label: 'FetchResponse: batch @1042', detail: 'Broker 2 already had a Fetch request parked on the leader. The leader answers it with the new batch, and broker 2 appends it.' },
-    { from: 'leader', to: 'f2', label: 'FetchResponse: batch @1042', detail: 'Broker 3 gets the same batch. Followers pull; the leader never pushes.' },
+    { phase: 'Produce', from: 'prod', to: 'leader', label: 'Produce acks=all, PID 7 seq 12', detail: 'The producer sends a compressed batch for partition 0. The producer ID and sequence number let the broker drop duplicates if this request is retried.' },
+    { from: 'leader', to: 'leader', label: 'append @1042, LEO=1043', state: { leader: 'LEO 1043, HW 1042' }, detail: 'The leader appends the batch to the active segment (page cache). It does not reply yet, because acks=all waits for the ISR.' },
+    { phase: 'Replicate', from: 'leader', to: 'f1', label: 'FetchResponse: batch @1042', state: { f1: 'has @1042' }, detail: 'Broker 2 already had a Fetch request parked on the leader. The leader answers it with the new batch, and broker 2 appends it.' },
+    { from: 'leader', to: 'f2', label: 'FetchResponse: batch @1042', state: { f2: 'has @1042' }, detail: 'Broker 3 gets the same batch. Followers pull; the leader never pushes.' },
     { from: 'f1', to: 'leader', label: 'Fetch offset=1043', detail: 'Broker 2 asks for the next offset. That request tells the leader broker 2 now has everything before 1043.' },
     { from: 'f2', to: 'leader', label: 'Fetch offset=1043', detail: 'Broker 3 confirms the same way. Both ISR followers have offset 1042.' },
-    { from: 'leader', to: 'leader', label: 'HW 1042 -> 1043', tone: 'ok', detail: 'Every ISR member has the record, so the high watermark advances. The record is now committed and visible to consumers.' },
-    { from: 'leader', to: 'prod', label: 'ProduceResponse base offset 1042', tone: 'ok', detail: 'Only now does the producer get its ack. With min.insync.replicas=2 it would have failed fast if fewer than 2 replicas were in sync.' },
-    { from: 'leader', to: 'cons', label: 'FetchResponse @1042 (HW=1043)', detail: 'The consumer long-polls the leader. It only ever receives records below the high watermark.' },
-    { from: 'cons', to: 'coord', label: 'OffsetCommit orders-0 = 1043', tone: 'ok', detail: 'After processing, the consumer commits the next offset it wants. The coordinator stores it in the compacted __consumer_offsets topic.' },
+    { phase: 'Commit', from: 'leader', to: 'leader', label: 'HW 1042 -> 1043', tone: 'ok', state: { leader: 'LEO 1043, HW 1043' }, detail: 'Every ISR member has the record, so the high watermark advances. The record is now committed and visible to consumers.' },
+    { from: 'leader', to: 'prod', label: 'ProduceResponse base offset 1042', tone: 'ok', state: { prod: 'acked @1042' }, detail: 'Only now does the producer get its ack. With min.insync.replicas=2 it would have failed fast if fewer than 2 replicas were in sync.' },
+    { phase: 'Consume', from: 'leader', to: 'cons', label: 'FetchResponse @1042 (HW=1043)', detail: 'The consumer long-polls the leader. It only ever receives records below the high watermark.' },
+    { from: 'cons', to: 'coord', label: 'OffsetCommit orders-0 = 1043', tone: 'ok', state: { coord: 'billing @ 1043' }, detail: 'After processing, the consumer commits the next offset it wants. The coordinator stores it in the compacted __consumer_offsets topic.' },
   ]}
 />
 
@@ -307,6 +307,22 @@ flowchart LR
 <Callout type="analogy">
 Kafka is a set of **ledger books** in a bank vault. Each book (partition) is only ever written at the end, with numbered lines (offsets). Every page is copied into two other vaults (replicas) before the clerk stamps your receipt (`acks=all`). Readers keep their own bookmarks (committed offsets), so ten departments can read the same book at different speeds. Compaction is rewriting the book to keep only each customer's latest balance.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A topic has replication factor 3 and min.insync.replicas=2, and producers use acks=all. One follower broker goes down. What happens to new writes?"
+  options={['All writes fail until the follower returns', 'Writes still succeed, because the leader and one follower are in sync', 'Writes only succeed if producers switch to acks=1', 'The partition goes offline and waits for an unclean election']}
+  answer={1}
+  explain="The ISR shrinks to 2, which still meets the minimum. Losing a second replica would make acks=all produces fail with NotEnoughReplicas instead of risking data loss."
+/>
+
+<Quiz
+  q="A consumer commits its offsets as soon as it fetches a batch, and only then processes the records. It crashes halfway through a batch. What delivery guarantee does this give?"
+  options={['Exactly-once', 'At-least-once, because the batch is re-read', 'Duplicates for the whole batch', 'At-most-once: the unprocessed rest of the batch is skipped after restart']}
+  answer={3}
+  explain="The group restarts from the committed offset, which is already past the lost records. Committing after processing flips this to at-least-once, which is why consumers are made idempotent."
+/>
 
 ## Interview questions
 

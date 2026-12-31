@@ -193,14 +193,14 @@ Within a PoP, routers spread packets for the anycast IP across many servers with
     { id: 'dns2', label: 'DNS servers', sub: 'Amsterdam', x: 90, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'fra', to: 'isp', label: 'UPDATE 198.51.100.0/24 path 64500', detail: 'Both PoPs announce the same prefix with the same origin AS. The ISP router learns two paths and, by its policy and path length, prefers Frankfurt.' },
+    { phase: 'Normal path', from: 'fra', to: 'isp', label: 'UPDATE 198.51.100.0/24 path 64500', state: { isp: 'best: Frankfurt' }, detail: 'Both PoPs announce the same prefix with the same origin AS. The ISP router learns two paths and, by its policy and path length, prefers Frankfurt.' },
     { from: 'user', to: 'isp', label: 'DNS query to 198.51.100.1', detail: 'The laptop sends a UDP query to the anycast resolver IP. It has no idea that many servers share this address.' },
     { from: 'isp', to: 'fra', label: 'forward via best path', detail: 'Longest prefix match finds the /24, and the best path points to Frankfurt.' },
     { from: 'fra', to: 'dns', label: 'ECMP hash to one server', tone: 'ok', detail: 'Inside the PoP, routers hash the flow to one of many resolver servers, which answers from cache in about a millisecond.' },
-    { from: 'dns', to: 'dns', label: 'health check fails', tone: 'bad', detail: 'A bad deploy breaks the resolver process in Frankfurt. The local BGP daemon sees several consecutive failed health checks.' },
-    { from: 'fra', to: 'isp', label: 'UPDATE withdraw /24', tone: 'warn', detail: 'The Frankfurt PoP withdraws its announcement. The ISP router removes that path and promotes the Amsterdam path within seconds.' },
+    { phase: 'PoP failure', from: 'dns', to: 'dns', label: 'health check fails', tone: 'bad', state: { dns: 'resolver down' }, detail: 'A bad deploy breaks the resolver process in Frankfurt. The local BGP daemon sees several consecutive failed health checks.' },
+    { phase: 'Failover', from: 'fra', to: 'isp', label: 'UPDATE withdraw /24', tone: 'warn', state: { fra: 'route withdrawn', isp: 'best: Amsterdam' }, detail: 'The Frankfurt PoP withdraws its announcement. The ISP router removes that path and promotes the Amsterdam path within seconds.' },
     { from: 'isp', to: 'ams', label: 'forward via new best path', detail: 'New queries now flow to Amsterdam. Users notice at most a retried query; nobody changed DNS records or client config.' },
-    { from: 'ams', to: 'dns2', label: 'answer', tone: 'ok', detail: 'Amsterdam serves the traffic. UDP queries are unaffected by the switch. Long-lived TCP connections that were pinned to Frankfurt are reset and must reconnect.' },
+    { from: 'ams', to: 'dns2', label: 'answer', tone: 'ok', state: { dns2: 'serving all traffic' }, detail: 'Amsterdam serves the traffic. UDP queries are unaffected by the switch. Long-lived TCP connections that were pinned to Frankfurt are reset and must reconnect.' },
   ]}
 />
 
@@ -323,6 +323,22 @@ BGP is not only for the internet edge. Large data centres often run **eBGP betwe
 <Callout type="analogy">
 **A national emergency number.** Everyone in the country dials the same short number, but your call is answered by the nearest call centre, chosen by how the phone network is wired, not by a map. If one call centre goes down, the network quietly sends calls to the next one. You never needed to know which centre exists or where. The catch: the phone network's idea of "nearest" sometimes differs from the actual distance.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your anycast PoPs announce 198.51.100.0/24. Someone else starts announcing 198.51.100.0/25 from their own AS. What happens to traffic for the lower half of your range?"
+  options={['Nothing, your /24 has the shorter AS path and wins', 'Traffic splits evenly between both origins', 'Routers prefer the more specific /25, so that half goes to the other AS', 'Every router drops the /25 automatically because the origin is wrong']}
+  answer={2}
+  explain="Longest prefix match is applied before any BGP path attribute, so a more specific prefix attracts traffic wherever it propagates. RPKI ROAs with a max length only help where routers actually enforce them."
+/>
+
+<Quiz
+  q="An ISP router has two paths to your /24: via a peer with AS path 64500 and local preference 100, and via transit with AS path 3356 64500 and local preference 200. Which path does it use?"
+  options={['The peer path, because its AS path is shorter', 'The transit path, because higher local preference is compared before AS path length', 'Both, BGP always load-balances equal prefixes', 'Whichever router has the lower router id, since that is checked first']}
+  answer={1}
+  explain="In the BGP decision process local preference comes before AS path length. Operators set it to express business policy, such as preferring paid or cheaper links."
+/>
 
 ## Interview questions
 

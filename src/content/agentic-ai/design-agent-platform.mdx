@@ -406,15 +406,15 @@ sequenceDiagram
     { id: 'led', label: 'Usage ledger', sub: 'cost per version', x: 94, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'api', label: 'POST /runs alias prod', detail: 'The cell router sent tenant t-881 to cell 7. The API checks the idempotency key, tenant concurrency and budget, and resolves alias prod by weight: this run gets canary version v42 at 5 percent.' },
-    { from: 'api', to: 'hist', label: 'RunStarted v42, shard 1042', tone: 'ok', detail: 'The run is hashed to a history shard and the first event is appended. The API returns 202 with the run ID and the pinned version.' },
-    { from: 'hist', to: 'w1', label: 'step task 1', detail: 'Worker A long-polls the standard queue for cell 7 and receives the first step. It loads the v42 spec from the registry cache.' },
-    { from: 'w1', to: 'mgw', label: 'model call, 8.1k in', tone: 'ok', detail: 'The gateway reserves tokens from the tenant share, routes to the deployment already holding this agent prefix in its prompt cache, and tags usage with run, tenant and v42.' },
-    { from: 'w1', to: 'sbx', label: 'run reconciliation script', detail: 'The model asks to compute totals in code. A warm microVM is claimed, egress is denied by default, and the script runs with a 30 second limit.' },
-    { from: 'w1', to: 'w1', label: 'worker A killed by node drain', tone: 'bad', detail: 'The sandbox result was recorded in history, but the worker dies before the next model call. Its task lease stops heartbeating.' },
-    { from: 'hist', to: 'w2', label: 'lease expired, resume at step 3', tone: 'warn', detail: 'Worker B gets the task, replays the history (no model or sandbox call is repeated), and continues with the same pinned version v42.' },
+    { phase: 'Admit', from: 'app', to: 'api', label: 'POST /runs alias prod', state: { api: 'v42 canary pinned' }, detail: 'The cell router sent tenant t-881 to cell 7. The API checks the idempotency key, tenant concurrency and budget, and resolves alias prod by weight: this run gets canary version v42 at 5 percent.' },
+    { from: 'api', to: 'hist', label: 'RunStarted v42, shard 1042', tone: 'ok', state: { hist: 'event 1 appended' }, detail: 'The run is hashed to a history shard and the first event is appended. The API returns 202 with the run ID and the pinned version.' },
+    { phase: 'Execute', from: 'hist', to: 'w1', label: 'step task 1', detail: 'Worker A long-polls the standard queue for cell 7 and receives the first step. It loads the v42 spec from the registry cache.' },
+    { from: 'w1', to: 'mgw', label: 'model call, 8.1k in', tone: 'ok', state: { mgw: 'prefix cache hit' }, detail: 'The gateway reserves tokens from the tenant share, routes to the deployment already holding this agent prefix in its prompt cache, and tags usage with run, tenant and v42.' },
+    { from: 'w1', to: 'sbx', label: 'run reconciliation script', state: { sbx: 'microVM claimed' }, detail: 'The model asks to compute totals in code. A warm microVM is claimed, egress is denied by default, and the script runs with a 30 second limit.' },
+    { phase: 'Recover', from: 'w1', to: 'w1', label: 'worker A killed by node drain', tone: 'bad', state: { w1: 'dead', sbx: null }, detail: 'The sandbox result was recorded in history, but the worker dies before the next model call. Its task lease stops heartbeating.' },
+    { from: 'hist', to: 'w2', label: 'lease expired, resume at step 3', tone: 'warn', state: { w2: 'replayed, v42' }, detail: 'Worker B gets the task, replays the history (no model or sandbox call is repeated), and continues with the same pinned version v42.' },
     { from: 'w2', to: 'tgw', label: 'erp.update_invoice, key run:3:c1', tone: 'ok', detail: 'The tool gateway checks that v42 allows this tool and t-881 has an ERP connection, injects a short-lived credential, applies the ERP bulkhead and audits the call.' },
-    { from: 'tgw', to: 'led', label: 'cost 0.06 USD, 5 steps', tone: 'ok', detail: 'Model and tool usage events land in the ledger. The release pipeline compares v42 with v41 on success rate, steps and cost per run before ramping the canary.' },
+    { phase: 'Account', from: 'tgw', to: 'led', label: 'cost 0.06 USD, 5 steps', tone: 'ok', state: { led: '$0.06 · v42' }, detail: 'Model and tool usage events land in the ledger. The release pipeline compares v42 with v41 on success rate, steps and cost per run before ramping the canary.' },
   ]}
 />
 
@@ -501,6 +501,22 @@ sequenceDiagram
 <Callout type="analogy">
 The platform is a **staffing agency for robots**. Each agent version is a job description signed off after an exam (evals). The agency keeps a shift log for every job (event history), so if a worker goes home sick mid-task, another picks up exactly where the log ends. Workers never hold the keys to client buildings; the front desk (tool gateway) lends them a badge for one room for one hour, and certain doors need a manager's signature (approvals). Clients are split across branch offices (cells), so a fire in one branch does not stop the others, and every hour worked is billed to the right client (cost ledger).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A worker dies after a sandbox step was recorded in run history. What must the replacement worker do?"
+  options={['Replay the recorded history without re-running completed model or sandbox calls, then continue on the same pinned version', 'Restart the run from the first step on a fresh sandbox', 'Continue on the latest agent version so the run gets recent fixes', 'Fail the run and ask the caller to resubmit']}
+  answer={0}
+  explain="Durable execution rebuilds state from recorded results, so expensive or side-effecting steps are not repeated. Switching versions mid-run would mix two different prompts and tool sets."
+/>
+
+<Quiz
+  q="Why does the model gateway route calls for the same agent version to a deployment that already served its prefix?"
+  options={['To get around provider rate limits', 'To keep each tenant in one region', 'To raise prompt-cache hit rates, cutting input cost and time to first token', 'To make audit logs easier to query']}
+  answer={2}
+  explain="Prompt caches are local to a deployment or replica. Affinity routing sends identical prefixes where they are already cached instead of spreading them and missing every time."
+/>
 
 ## Interview questions
 

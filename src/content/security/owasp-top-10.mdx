@@ -132,12 +132,12 @@ app.get('/api/invoices/:id', requireLogin, async (req, res) => {
     { id: 'db', label: 'Invoices DB', sub: 'PostgreSQL', x: 90, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'att', to: 'gw', label: 'GET /invoices/1043', detail: 'The attacker logs in normally and opens their own invoice, number 1042. They change the number in the URL to 1043.' },
-    { from: 'gw', to: 'api', label: 'valid JWT, forward', detail: 'The gateway correctly verifies the token. Authentication passes, because the attacker really is user 7.' },
-    { from: 'api', to: 'db', label: 'SELECT ... WHERE id = 1043', tone: 'warn', detail: 'The vulnerable handler looks up the invoice by ID only. Nothing checks that it belongs to user 7.' },
-    { from: 'api', to: 'att', label: '200 invoice of user 9', tone: 'bad', detail: 'Another customer\u2019s invoice leaks. A script iterating IDs can download every invoice in minutes.' },
-    { from: 'api', to: 'db', label: 'WHERE id = 1043 AND account = 7', tone: 'ok', detail: 'The fix scopes every query to the caller\u2019s account, or calls a policy check such as can(user, read, invoice) before returning data.' },
-    { from: 'api', to: 'att', label: '404 Not Found', tone: 'ok', detail: 'The API answers 404 rather than 403 so the attacker cannot even confirm the invoice exists. The denial is logged and repeated failures raise an alert.' },
+    { phase: 'Attack', from: 'att', to: 'gw', label: 'GET /invoices/1043', detail: 'The attacker logs in normally and opens their own invoice, number 1042. They change the number in the URL to 1043.' },
+    { from: 'gw', to: 'api', label: 'valid JWT, forward', state: { gw: 'authenticated: user 7' }, detail: 'The gateway correctly verifies the token. Authentication passes, because the attacker really is user 7.' },
+    { from: 'api', to: 'db', label: 'SELECT ... WHERE id = 1043', tone: 'warn', state: { api: 'no ownership check' }, detail: 'The vulnerable handler looks up the invoice by ID only. Nothing checks that it belongs to user 7.' },
+    { from: 'api', to: 'att', label: '200 invoice of user 9', tone: 'bad', state: { att: 'has user 9 invoice' }, detail: 'Another customer\u2019s invoice leaks. A script iterating IDs can download every invoice in minutes.' },
+    { phase: 'Fix', from: 'api', to: 'db', label: 'WHERE id = 1043 AND account = 7', tone: 'ok', state: { api: 'scoped to account 7', att: null }, detail: 'The fix scopes every query to the caller\u2019s account, or calls a policy check such as can(user, read, invoice) before returning data.' },
+    { from: 'api', to: 'att', label: '404 Not Found', tone: 'ok', state: { att: 'got 404', api: 'denial logged' }, detail: 'The API answers 404 rather than 403 so the attacker cannot even confirm the invoice exists. The denial is logged and repeated failures raise an alert.' },
   ]}
 />
 
@@ -425,6 +425,22 @@ flowchart LR
 <Callout type="analogy">
 The OWASP Top 10 is the **list of the most common ways houses get burgled**: unlocked back doors (broken access control), spare keys under the mat (misconfiguration), trusting anyone in a uniform (SSRF, injection), old locks with known picks (outdated components), and no alarm (logging failures). Knowing the list does not make your house secure, but a house that ignores it will be robbed first.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A team fixes an IDOR by switching invoice ids from sequential integers to random UUIDs. Is the vulnerability fixed?"
+  options={['Yes, random UUIDs cannot be guessed', 'No, ids still leak through links, logs and shared URLs, so the server must check ownership on every request', 'Yes, as long as the API is served over HTTPS', 'No, because version 4 UUIDs are predictable by design']}
+  answer={1}
+  explain="Unguessable ids are only defense in depth. Broken access control is fixed by a server-side ownership or policy check, deny by default."
+/>
+
+<Quiz
+  q="A production service still ships a library version with a known critical CVE. Which OWASP Top 10 2021 category is this?"
+  options={['A03 Injection', 'A04 Insecure Design', 'A09 Security Logging and Monitoring Failures', 'A06 Vulnerable and Outdated Components']}
+  answer={3}
+  explain="A06 covers unpatched or unsupported components. The defence is an inventory such as an SBOM, continuous scanning and a fast patch process."
+/>
 
 ## Interview questions
 

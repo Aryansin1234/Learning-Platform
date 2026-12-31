@@ -153,16 +153,16 @@ The recipient is connected, so the message is routed straight to their gateway. 
     { id: 'bob', label: 'Bob', sub: 'phone, online', x: 91, y: 55, kind: 'client' },
   ]}
   steps={[
-    { from: 'alice', to: 'gwa', label: 'SEND clientMsgId=c-7f3a', detail: 'Alice’s app encrypts the text with Bob’s session key and sends a SEND frame over its open WebSocket. The app shows a clock icon until it hears back.' },
-    { from: 'gwa', to: 'chat', label: 'route c-7f3a to bob', detail: 'The gateway authenticated Alice when she connected, so it just forwards the frame with her user ID attached.' },
-    { from: 'chat', to: 'cass', label: 'INSERT seq=1042 dm:alice:bob', detail: 'The chat service deduplicates on clientMsgId, assigns the next sequence number for this conversation and persists the ciphertext before anything else.' },
-    { from: 'chat', to: 'gwa', label: 'ACK m-1042 seq=1042', tone: 'ok', detail: 'Only after the write is durable does Alice get an ACK. Her gateway passes it on and the app shows one grey tick: sent.' },
-    { from: 'chat', to: 'session', label: 'HGETALL session:bob', detail: 'Look up which gateway holds Bob’s connection. The registry says gw-b-17, refreshed by Bob’s heartbeats.' },
-    { from: 'chat', to: 'gwb', label: 'deliver m-1042', detail: 'The message is sent to gateway B, directly or through gateway B’s topic on the internal bus.' },
-    { from: 'gwb', to: 'bob', label: 'MSG m-1042 seq=1042', detail: 'Gateway B writes the frame to Bob’s socket. Bob’s app decrypts it and checks the sequence number to place it in order.' },
-    { from: 'bob', to: 'gwb', label: 'RECEIPT DELIVERED m-1042', detail: 'Bob’s app confirms it has stored the message. This is a device-level acknowledgement, not yet a read.' },
-    { from: 'gwb', to: 'chat', label: 'delivered m-1042 by bob', detail: 'The chat service updates the delivered mark for Bob in this conversation and can delete the message from Bob’s pending inbox.' },
-    { from: 'chat', to: 'gwa', label: 'RECEIPT DELIVERED m-1042', tone: 'ok', detail: 'The receipt is routed to Alice’s gateway: two grey ticks. When Bob opens the chat, a READ receipt follows the same path and the ticks turn blue.' },
+    { phase: 'Send', from: 'alice', to: 'gwa', label: 'SEND clientMsgId=c-7f3a', ms: 40, state: { alice: 'clock icon' }, detail: 'Alice’s app encrypts the text with Bob’s session key and sends a SEND frame over its open WebSocket. The app shows a clock icon until it hears back.' },
+    { from: 'gwa', to: 'chat', label: 'route c-7f3a to bob', ms: 1, detail: 'The gateway authenticated Alice when she connected, so it just forwards the frame with her user ID attached.' },
+    { from: 'chat', to: 'cass', label: 'INSERT seq=1042 dm:alice:bob', ms: 3, state: { cass: 'seq 1042 stored' }, detail: 'The chat service deduplicates on clientMsgId, assigns the next sequence number for this conversation and persists the ciphertext before anything else.' },
+    { from: 'chat', to: 'gwa', label: 'ACK m-1042 seq=1042', tone: 'ok', ms: 1, state: { alice: 'one grey tick' }, detail: 'Only after the write is durable does Alice get an ACK. Her gateway passes it on and the app shows one grey tick: sent.' },
+    { phase: 'Deliver', from: 'chat', to: 'session', label: 'HGETALL session:bob', ms: 0.5, detail: 'Look up which gateway holds Bob’s connection. The registry says gw-b-17, refreshed by Bob’s heartbeats.' },
+    { from: 'chat', to: 'gwb', label: 'deliver m-1042', ms: 1, detail: 'The message is sent to gateway B, directly or through gateway B’s topic on the internal bus.' },
+    { from: 'gwb', to: 'bob', label: 'MSG m-1042 seq=1042', ms: 40, state: { bob: 'has m-1042' }, detail: 'Gateway B writes the frame to Bob’s socket. Bob’s app decrypts it and checks the sequence number to place it in order.' },
+    { phase: 'Receipts', from: 'bob', to: 'gwb', label: 'RECEIPT DELIVERED m-1042', ms: 40, detail: 'Bob’s app confirms it has stored the message. This is a device-level acknowledgement, not yet a read.' },
+    { from: 'gwb', to: 'chat', label: 'delivered m-1042 by bob', ms: 1, detail: 'The chat service updates the delivered mark for Bob in this conversation and can delete the message from Bob’s pending inbox.' },
+    { from: 'chat', to: 'gwa', label: 'RECEIPT DELIVERED m-1042', tone: 'ok', ms: 1, state: { alice: 'two grey ticks' }, detail: 'The receipt is routed to Alice’s gateway: two grey ticks. When Bob opens the chat, a READ receipt follows the same path and the ticks turn blue.' },
   ]}
 />
 
@@ -185,16 +185,16 @@ When the session registry has no entry, the message waits in the recipient's **p
     { id: 'bob', label: 'Bob', sub: 'phone, asleep', x: 91, y: 80, kind: 'client' },
   ]}
   steps={[
-    { from: 'alice', to: 'gwa', label: 'SEND clientMsgId=c-9d10', detail: 'Alice sends an encrypted message to Bob as usual. She has no idea whether Bob is online.' },
-    { from: 'gwa', to: 'chat', label: 'route c-9d10 to bob', detail: 'The chat service assigns seq 1043 and stores the message, then acknowledges Alice: one grey tick.' },
-    { from: 'chat', to: 'store', label: 'INSERT inbox bob m-1043', detail: 'Besides the conversation table, the message is added to Bob’s pending inbox so it can be found quickly when he reconnects.' },
-    { from: 'chat', to: 'session', label: 'HGETALL session:bob → empty', tone: 'warn', detail: 'Bob has no live connection. His session entry expired when heartbeats stopped, so there is nowhere to route the message.' },
-    { from: 'chat', to: 'push', label: 'notify bob msg=m-1043', detail: 'The chat service asks the push service to wake Bob’s devices. With end-to-end encryption the payload carries no readable text.' },
+    { phase: 'Store', from: 'alice', to: 'gwa', label: 'SEND clientMsgId=c-9d10', detail: 'Alice sends an encrypted message to Bob as usual. She has no idea whether Bob is online.' },
+    { from: 'gwa', to: 'chat', label: 'route c-9d10 to bob', state: { alice: 'one grey tick' }, detail: 'The chat service assigns seq 1043 and stores the message, then acknowledges Alice: one grey tick.' },
+    { from: 'chat', to: 'store', label: 'INSERT inbox bob m-1043', state: { store: 'inbox bob: m-1043' }, detail: 'Besides the conversation table, the message is added to Bob’s pending inbox so it can be found quickly when he reconnects.' },
+    { from: 'chat', to: 'session', label: 'HGETALL session:bob → empty', tone: 'warn', state: { bob: 'offline' }, detail: 'Bob has no live connection. His session entry expired when heartbeats stopped, so there is nowhere to route the message.' },
+    { phase: 'Wake', from: 'chat', to: 'push', label: 'notify bob msg=m-1043', detail: 'The chat service asks the push service to wake Bob’s devices. With end-to-end encryption the payload carries no readable text.' },
     { from: 'push', to: 'apns', label: 'POST /3/device/:token', detail: 'The push service sends the notification to Apple (APNs) or Google (FCM) using the device token Bob’s app registered earlier.' },
-    { from: 'apns', to: 'bob', label: 'push: new message', detail: 'The OS wakes Bob’s app in the background or shows a notification. The app can decrypt and display a preview locally.' },
-    { from: 'bob', to: 'gwb', label: 'CONNECT + SYNC since=1042', detail: 'Bob’s app connects, possibly to a different gateway, registers its session and asks for everything after the last sequence number it has.' },
+    { from: 'apns', to: 'bob', label: 'push: new message', state: { bob: 'notified' }, detail: 'The OS wakes Bob’s app in the background or shows a notification. The app can decrypt and display a preview locally.' },
+    { phase: 'Sync', from: 'bob', to: 'gwb', label: 'CONNECT + SYNC since=1042', state: { bob: 'online via gw-b-02' }, detail: 'Bob’s app connects, possibly to a different gateway, registers its session and asks for everything after the last sequence number it has.' },
     { from: 'gwb', to: 'store', label: 'read inbox bob after 1042', detail: 'The sync handler reads Bob’s pending inbox, in sequence order per conversation, in pages if there are many.' },
-    { from: 'gwb', to: 'bob', label: 'MSG m-1043 (+ any others)', tone: 'ok', detail: 'Bob receives the backlog and acknowledges it. The inbox entries are deleted and DELIVERED receipts flow back to Alice, who now sees two ticks.' },
+    { from: 'gwb', to: 'bob', label: 'MSG m-1043 (+ any others)', tone: 'ok', state: { store: 'inbox bob: empty', alice: 'two grey ticks' }, detail: 'Bob receives the backlog and acknowledges it. The inbox entries are deleted and DELIVERED receipts flow back to Alice, who now sees two ticks.' },
   ]}
 />
 
@@ -333,6 +333,22 @@ WhatsApp completed its rollout of the **Signal protocol** for all messages in 20
 <Callout type="analogy">
 A **postal service with personal couriers**. Every online person has a courier standing by at a local depot (gateway). The central sorting office (chat service) keeps a board showing which depot each person's courier is at (session registry), stamps each letter with a number (sequence) and keeps a copy before saying "received" (sent tick). If you are away, the letter waits in your PO box (inbox) and a doorbell rings at your home (push). The letters are in locked boxes only you have the key to (end-to-end encryption).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="About 500 million users are online at peak and one gateway holds roughly 500,000 idle WebSockets. About how many gateway servers do you need before headroom?"
+  options={['About 10', 'About 100', 'About 1,000', 'About 10,000']}
+  answer={2}
+  explain="500M / 500K is 1,000. In practice you add headroom so a crashed gateway’s users can reconnect elsewhere without overloading the rest."
+/>
+
+<Quiz
+  q="Why does the chat service write the message to Cassandra before it sends the single-tick ACK to Alice?"
+  options={['So a crash after the ACK can never lose a message Alice believes was sent', 'Because Cassandra assigns the sequence number', 'To encrypt the message on the server', 'So Bob’s gateway can read it from disk instead of the network']}
+  answer={0}
+  explain="The ACK is a durability promise. Persisting first means the sender can safely stop retrying, and the stored copy also serves offline delivery and sync."
+/>
 
 ## Interview questions
 

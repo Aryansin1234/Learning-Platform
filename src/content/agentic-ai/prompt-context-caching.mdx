@@ -248,13 +248,13 @@ def pick_replica(req, replicas, alpha=0.5):
     { id: 'm', label: 'Metrics', sub: 'hit rate per layer', x: 86, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'agent', to: 'gw', label: '31k tokens, run r-42', detail: 'Step 6 sends the stable 12k global prefix, 18k of history from steps 1 to 5 and 1k of new observation.' },
-    { from: 'gw', to: 'gw', label: 'score replicas', detail: 'Replica 1 matches 30k tokens of prefix at 70 percent load. Replica 2 matches only the 12k global prefix at 40 percent load. Replica 1 wins on score.' },
-    { from: 'gw', to: 'r1', label: 'route with session affinity', tone: 'ok', detail: 'Routing keeps the run on the replica that already holds its blocks.' },
-    { from: 'r1', to: 'cpu', label: 'reload 6k tokens of blocks', detail: 'Part of the history was offloaded to CPU memory during a slow tool call. Reloading it over PCIe is faster than recomputing the prefill.' },
-    { from: 'r1', to: 'r1', label: 'prefill only 1k new tokens', tone: 'ok', detail: 'Of 31k input tokens, 30k are reused. TTFT is close to a short prompt.' },
-    { from: 'r1', to: 'agent', label: 'stream next action', detail: 'The new action and its tokens extend the cached prefix for step 7.' },
-    { from: 'r1', to: 'm', label: 'emit cached vs computed tokens', detail: 'Per-request counters feed hit rate dashboards sliced by layer: global, tenant and session.' },
+    { phase: 'Route', from: 'agent', to: 'gw', label: '31k tokens, run r-42', ms: 5, detail: 'Step 6 sends the stable 12k global prefix, 18k of history from steps 1 to 5 and 1k of new observation.' },
+    { from: 'gw', to: 'gw', label: 'score replicas', ms: 1, state: { gw: 'r1 wins on score' }, detail: 'Replica 1 matches 30k tokens of prefix at 70 percent load. Replica 2 matches only the 12k global prefix at 40 percent load. Replica 1 wins on score.' },
+    { from: 'gw', to: 'r1', label: 'route with session affinity', tone: 'ok', ms: 2, detail: 'Routing keeps the run on the replica that already holds its blocks.' },
+    { phase: 'Prefill', from: 'r1', to: 'cpu', label: 'reload 6k tokens of blocks', ms: 10, state: { r1: '6k blocks reloaded' }, detail: 'Part of the history was offloaded to CPU memory during a slow tool call. Reloading it over PCIe is faster than recomputing the prefill.' },
+    { from: 'r1', to: 'r1', label: 'prefill only 1k new tokens', tone: 'ok', ms: 120, state: { r1: '30k of 31k reused' }, detail: 'Of 31k input tokens, 30k are reused. TTFT is close to a short prompt.' },
+    { phase: 'Generate', from: 'r1', to: 'agent', label: 'stream next action', ms: 1200, state: { r1: 'prefix ready, step 7' }, detail: 'The new action and its tokens extend the cached prefix for step 7.' },
+    { from: 'r1', to: 'm', label: 'emit cached vs computed tokens', ms: 1, state: { m: 'hit rate 97%' }, detail: 'Per-request counters feed hit rate dashboards sliced by layer: global, tenant and session.' },
   ]}
 />
 
@@ -425,6 +425,22 @@ Prefix caching shares computed state between requests. That is the point, and al
 <Callout type="analogy">
 Prompt caching is a **court stenographer's transcript**. If today's hearing begins by re-reading yesterday's record word for word, the court can skip ahead to the new testimony. But if a clerk changes the date on page one, the whole record must be read aloud again. Session affinity is holding the hearing in the same courtroom where the transcript sits, rather than a random one across town. Multi-tenant salting is making sure one case's transcript is never on the shelf of another case's courtroom.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Two tenants share an identical 12k-token system prompt, but the first line of each prompt is the tenant name. How much of that prompt can be reused from cache across tenants?"
+  options={['All of it, caches match text anywhere in the prompt', 'None of it, because the prefix diverges at the very first tokens', 'About half of it', 'Only the tool schemas']}
+  answer={1}
+  explain="Prefix caching needs an exact match from the first token. Put shared content first and tenant-specific values after it to share the long prefix."
+/>
+
+<Quiz
+  q="A provider keeps cached prefixes for about 5 minutes, but your agent often waits 8 minutes on a slow tool before the next step. What happens?"
+  options={['The cache refreshes itself automatically', 'The provider returns an error for the expired prefix', 'Output tokens become cheaper to compensate', 'The next step misses the cache and pays the write cost again, so consider a longer TTL option or a keep-alive if the economics work']}
+  answer={3}
+  explain="Expired entries are silently recomputed. Steps after long tool calls see full prefill cost and higher TTFT, which shows up as a low hit rate on session prefixes."
+/>
 
 ## Interview questions
 

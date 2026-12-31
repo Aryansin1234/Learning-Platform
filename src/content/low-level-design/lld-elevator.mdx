@@ -191,16 +191,16 @@ sequenceDiagram
     { id: 'door', label: 'Door A', sub: 'actuator', x: 90, y: 54, kind: 'edge' },
   ]}
   steps={[
-    { from: 'panel', to: 'ctrl', label: 'submitHallCall(7, UP)', detail: 'A passenger presses UP on floor 7. The panel lights its lamp and sends a HallCall record to the controller.' },
+    { phase: 'Dispatch', from: 'panel', to: 'ctrl', label: 'submitHallCall(7, UP)', state: { panel: 'UP lamp on' }, detail: 'A passenger presses UP on floor 7. The panel lights its lamp and sends a HallCall record to the controller.' },
     { from: 'ctrl', to: 'strat', label: 'select(cars, HallCall(7, UP))', detail: 'The controller does not hard-code the choice; it asks the injected dispatch strategy.' },
     { from: 'strat', to: 'strat', label: 'cost A = 4, cost B = 5 + 20', detail: 'A is 4 floors below and moving up, so floor 7 is on its way. B is closer in floors but moving away, so it gets a penalty.' },
     { from: 'strat', to: 'ctrl', label: 'Elevator A', tone: 'ok', detail: 'Lowest cost wins. Cars in maintenance were filtered out before scoring.' },
-    { from: 'ctrl', to: 'a', label: 'addStop(7)', detail: 'assigned.putIfAbsent(call, A) first, so pressing the button again does not dispatch a second car.' },
-    { from: 'a', to: 'a', label: 'tick(): MovingState, F4 F5 F6', detail: 'The tick loop calls tick() each second. MovingState moves one floor and checks whether the new floor is a stop.' },
-    { from: 'a', to: 'a', label: 'F7 in stops → arrive()', tone: 'ok', detail: 'Floor 7 is in the TreeSet of stops. The car removes it and switches to DoorsOpenState.' },
-    { from: 'a', to: 'door', label: 'door.open()', tone: 'ok', detail: 'Only DoorsOpenState opens doors, so a moving car can never open them.' },
+    { from: 'ctrl', to: 'a', label: 'addStop(7)', state: { a: 'stops: 7' }, detail: 'assigned.putIfAbsent(call, A) first, so pressing the button again does not dispatch a second car.' },
+    { phase: 'Travel', from: 'a', to: 'a', label: 'tick(): MovingState, F4 F5 F6', state: { a: 'Moving · F6' }, detail: 'The tick loop calls tick() each second. MovingState moves one floor and checks whether the new floor is a stop.' },
+    { from: 'a', to: 'a', label: 'F7 in stops → arrive()', tone: 'ok', state: { a: 'DoorsOpen · F7' }, detail: 'Floor 7 is in the TreeSet of stops. The car removes it and switches to DoorsOpenState.' },
+    { phase: 'Arrival', from: 'a', to: 'door', label: 'door.open()', tone: 'ok', state: { door: 'open' }, detail: 'Only DoorsOpenState opens doors, so a moving car can never open them.' },
     { from: 'a', to: 'ctrl', label: 'onArrived(A, 7)', detail: 'The observer callback is fired after the car releases its lock, so the controller can take its own locks safely.' },
-    { from: 'ctrl', to: 'panel', label: 'clearLamp(UP), chime', tone: 'ok', detail: 'The assignment is removed and the hall lamp turns off. After 3 ticks the doors close and LOOK picks the next stop.' },
+    { from: 'ctrl', to: 'panel', label: 'clearLamp(UP), chime', tone: 'ok', state: { panel: 'lamp off' }, detail: 'The assignment is removed and the hall lamp turns off. After 3 ticks the doors close and LOOK picks the next stop.' },
   ]}
 />
 
@@ -453,6 +453,22 @@ Clarify floors, cars and call types first. Then draw the controller, the car and
 <Callout type="analogy">
 A **taxi dispatcher with a fleet of buses on one long road**. The dispatcher (controller) hears a passenger waving at stop 7 and picks the bus that will pass there soonest and is already heading that way. Each bus driver (car state) keeps driving in one direction while anyone on board or waiting ahead needs a stop, then turns around. The driver never opens the doors while the bus is rolling.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Car B is 2 floors from an UP call but moving away; car A is 4 floors below and moving up toward it. Which car should a cost-based dispatcher usually choose?"
+  options={['B, because it is closer in floors', 'Whichever car has served fewer trips today', 'A, because B must finish its current direction before it can turn back', 'Both cars, and the first to arrive wins']}
+  answer={2}
+  explain="Distance alone ignores direction. A car already heading toward the call in the right direction picks it up on the way, so it gets a lower cost."
+/>
+
+<Quiz
+  q="Why is the `onArrived` callback fired only after the car releases its own lock?"
+  options={['So the controller can take its own lock in the callback without a lock-order deadlock', 'To make the callback run faster', 'Because observers must always run on a new thread', 'Because Java forbids calling methods while a lock is held']}
+  answer={0}
+  explain="If the car calls out while holding its lock and the controller locks in the opposite order elsewhere, two threads can wait on each other forever. Calling observers outside locks avoids that."
+/>
 
 ## Interview questions
 

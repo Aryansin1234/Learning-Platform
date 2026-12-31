@@ -343,14 +343,14 @@ stateDiagram-v2
     { id: 'mon', label: 'Collector metrics', sub: 'self-monitoring', x: 92, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'agent', label: 'OTLP gRPC to node agent', detail: 'The SDK batches spans and exports to the agent on the same node. Short hop, no backend credentials in the app.' },
+    { phase: 'Normal flow', from: 'app', to: 'agent', label: 'OTLP gRPC to node agent', detail: 'The SDK batches spans and exports to the agent on the same node. Short hop, no backend credentials in the app.' },
     { from: 'agent', to: 'gw', label: 'loadbalancing by traceID', detail: 'All spans of a trace land on the same gateway, which waits for the trace to complete before applying sampling policies.' },
-    { from: 'gw', to: 'be', label: 'export: 503 Service Unavailable', tone: 'bad', detail: 'The vendor has an ingestion incident. The exporter starts retrying with exponential backoff.' },
-    { from: 'gw', to: 'q', label: 'enqueue batches to disk', tone: 'warn', detail: 'New batches go to the persistent sending queue. A collector restart now would not lose them.' },
-    { from: 'gw', to: 'mon', label: 'otelcol_exporter_queue_size rising', tone: 'warn', detail: 'Self-monitoring metrics show queue growth and failed sends. An alert fires on queue fill ratio, not on the first failure.' },
-    { from: 'gw', to: 'agent', label: 'memory_limiter: refuse data', tone: 'warn', detail: 'As memory approaches its limit, the gateway rejects new data. Agents retry and buffer themselves, pushing backpressure upstream instead of crashing.' },
-    { from: 'gw', to: 'be', label: 'backend back: 200 OK', tone: 'ok', detail: 'Ingestion recovers. The exporter drains the queue while still accepting new data.' },
-    { from: 'q', to: 'be', label: 'queue drained, gap closed', tone: 'ok', detail: 'Traces from the outage window arrive late but complete. Only data older than max_elapsed_time was dropped, and that count is visible in metrics.' },
+    { phase: 'Outage', from: 'gw', to: 'be', label: 'export: 503 Service Unavailable', tone: 'bad', state: { be: '503, ingest down' }, detail: 'The vendor has an ingestion incident. The exporter starts retrying with exponential backoff.' },
+    { from: 'gw', to: 'q', label: 'enqueue batches to disk', tone: 'warn', state: { q: 'batches on disk' }, detail: 'New batches go to the persistent sending queue. A collector restart now would not lose them.' },
+    { from: 'gw', to: 'mon', label: 'otelcol_exporter_queue_size rising', tone: 'warn', state: { mon: 'queue size rising' }, detail: 'Self-monitoring metrics show queue growth and failed sends. An alert fires on queue fill ratio, not on the first failure.' },
+    { from: 'gw', to: 'agent', label: 'memory_limiter: refuse data', tone: 'warn', state: { gw: 'refusing data', agent: 'buffering' }, detail: 'As memory approaches its limit, the gateway rejects new data. Agents retry and buffer themselves, pushing backpressure upstream instead of crashing.' },
+    { phase: 'Recovery', from: 'gw', to: 'be', label: 'backend back: 200 OK', tone: 'ok', state: { be: 'ingesting' }, detail: 'Ingestion recovers. The exporter drains the queue while still accepting new data.' },
+    { from: 'q', to: 'be', label: 'queue drained, gap closed', tone: 'ok', state: { q: 'empty', gw: null, agent: null }, detail: 'Traces from the outage window arrive late but complete. Only data older than max_elapsed_time was dropped, and that count is visible in metrics.' },
   ]}
 />
 
@@ -464,6 +464,22 @@ The collector emits its own metrics. Alert on them, ideally into a **separate** 
 <Callout type="analogy">
 An observability pipeline is like a **postal sorting network**. Local post offices (agents) collect letters from every street and stamp them with the sender's district (Kubernetes metadata). Regional sorting centres (gateways) open bulk mail, throw away junk (filtering), keep one sample from each campaign (sampling), black out sensitive details (redaction) and route each item to the right destination. When a destination city is snowed in, mail waits in the warehouse (persistent queue) instead of being thrown away, and if the warehouse is full, the local offices are told to hold mail for a while (backpressure).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why is the `memory_limiter` processor placed first in a collector pipeline?"
+  options={['It must see data before other processors allocate memory, so it can refuse early and push backpressure upstream', 'It compresses data for the exporter', 'It has to run after batching to measure batch size', 'Processor order does not matter']}
+  answer={0}
+  explain="Refusing data at the entrance keeps the collector from being OOM-killed. Senders get a retryable error and buffer, instead of everything in memory being lost in a crash."
+/>
+
+<Quiz
+  q="What does the `batch` processor mainly improve?"
+  options={['Sampling accuracy', 'Trace completeness for tail sampling', 'Fewer, larger export requests, which cuts per-request overhead and compresses better', 'PII redaction']}
+  answer={2}
+  explain="Sending thousands of tiny requests wastes CPU, connections and backend quota. Batching trades a little latency for much better throughput."
+/>
 
 ## Interview questions
 

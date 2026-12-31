@@ -325,15 +325,15 @@ Key metrics:
     { id: 'gpu', label: 'GPU worker', sub: 'model replica', x: 85, y: 50, kind: 'worker' },
   ]}
   steps={[
-    { from: 'user', to: 'api', label: 'send message', detail: 'The clock starts. Everything until the first visible word counts toward perceived latency.' },
-    { from: 'api', to: 'gw', label: 'system + history + docs, stream', detail: 'The backend assembles the prompt: stable system prompt first, then retrieved documents, history and the new message. Here it totals 8,000 tokens.' },
-    { from: 'gw', to: 'gpu', label: 'queued, then scheduled', tone: 'warn', detail: 'Under load, requests wait for a slot in a batch. Rate limits and capacity show up here as extra TTFT.' },
-    { from: 'gpu', to: 'cache', label: 'lookup prefix hash', detail: 'The server checks whether the first part of the prompt was processed recently.' },
-    { from: 'cache', to: 'gpu', label: 'hit: 6,000 tokens reused', tone: 'ok', detail: 'Cached KV blocks for the shared prefix are reused, so only the remaining 2,000 tokens need prefill. TTFT and cost both drop.' },
-    { from: 'gpu', to: 'gpu', label: 'prefill 2,000 tokens', detail: 'Remaining prompt tokens are processed in one parallel pass. This is compute-bound and is the main part of TTFT for long prompts.' },
-    { from: 'gpu', to: 'api', label: 'first token (TTFT)', tone: 'ok', detail: 'The first sampled token streams back. The user sees the answer begin.' },
-    { from: 'gpu', to: 'api', label: 'decode 300 tokens', detail: 'Each further token is a separate step, bounded by memory bandwidth. At 60 tokens per second, 300 tokens take about 5 seconds.' },
-    { from: 'api', to: 'user', label: 'stream deltas, then usage', detail: 'The backend relays deltas over SSE, then logs usage (input, cached, output tokens) and the finish reason.' },
+    { phase: 'Assemble', from: 'user', to: 'api', label: 'send message', ms: 30, detail: 'The clock starts. Everything until the first visible word counts toward perceived latency.' },
+    { from: 'api', to: 'gw', label: 'system + history + docs, stream', ms: 20, state: { api: 'prompt: 8,000 tok' }, detail: 'The backend assembles the prompt: stable system prompt first, then retrieved documents, history and the new message. Here it totals 8,000 tokens.' },
+    { phase: 'Prefill', from: 'gw', to: 'gpu', label: 'queued, then scheduled', tone: 'warn', ms: 100, detail: 'Under load, requests wait for a slot in a batch. Rate limits and capacity show up here as extra TTFT.' },
+    { from: 'gpu', to: 'cache', label: 'lookup prefix hash', ms: 1, detail: 'The server checks whether the first part of the prompt was processed recently.' },
+    { from: 'cache', to: 'gpu', label: 'hit: 6,000 tokens reused', tone: 'ok', ms: 1, state: { cache: 'hit: 6,000 tok' }, detail: 'Cached KV blocks for the shared prefix are reused, so only the remaining 2,000 tokens need prefill. TTFT and cost both drop.' },
+    { from: 'gpu', to: 'gpu', label: 'prefill 2,000 tokens', ms: 200, state: { gpu: 'prefilled 2,000 tok' }, detail: 'Remaining prompt tokens are processed in one parallel pass. This is compute-bound and is the main part of TTFT for long prompts.' },
+    { phase: 'Decode', from: 'gpu', to: 'api', label: 'first token (TTFT)', tone: 'ok', ms: 20, state: { api: 'TTFT ~370 ms' }, detail: 'The first sampled token streams back. The user sees the answer begin.' },
+    { from: 'gpu', to: 'api', label: 'decode 300 tokens', ms: 5000, state: { gpu: '300 output tok' }, detail: 'Each further token is a separate step, bounded by memory bandwidth. At 60 tokens per second, 300 tokens take about 5 seconds.' },
+    { from: 'api', to: 'user', label: 'stream deltas, then usage', ms: 30, state: { api: 'usage logged' }, detail: 'The backend relays deltas over SSE, then logs usage (input, cached, output tokens) and the finish reason.' },
   ]}
 />
 
@@ -428,6 +428,22 @@ Many requests share the same beginning: a long system prompt, tool definitions, 
 <Callout type="analogy">
 Think of the model as a **typist paid by the keystroke** working at a **desk of fixed size**. Tokens are keystrokes: reading your brief (input) is cheap and fast because the typist skims it all at once, but every word typed back (output) takes its own moment. The desk is the context window: pile on too many papers and the ones in the middle get overlooked. Temperature is how adventurous the typist is with word choice. Prompt caching is leaving the standard instruction binder open on the desk so it does not need to be reread for every job.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="With top-p set to 0.9, the most likely next token has probability 0.95. Which tokens can be sampled at this step?"
+  options={['Any of the top 10 tokens', 'Any token whose probability exceeds 0.1', 'Only the most likely token', 'Any token in the vocabulary, weighted by probability']}
+  answer={2}
+  explain="Top-p keeps the smallest set of tokens whose cumulative probability reaches p. The first token alone already reaches 0.95, so the nucleus has one member and sampling is effectively greedy here."
+/>
+
+<Quiz
+  q="Output tokens cost 4 times as much as input tokens. A request has 8,000 uncached input tokens and 300 output tokens. Which part dominates the bill?"
+  options={['Output tokens, because they are 4 times pricier', 'Input tokens, at roughly 87 percent of the cost', 'Both are about equal', 'It depends on the temperature']}
+  answer={1}
+  explain="In input-price units the request costs 8,000 + 300 x 4 = 9,200, of which 8,000 is input. For long-context RAG and chat, trimming or caching the prompt saves more than shortening answers."
+/>
 
 ## Interview questions
 

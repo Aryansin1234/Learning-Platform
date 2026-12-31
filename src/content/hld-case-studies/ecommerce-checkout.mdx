@@ -174,16 +174,16 @@ flowchart LR
     { id: 'psp', label: 'PSP', sub: 'Stripe', x: 84, y: 60, kind: 'external' },
   ]}
   steps={[
-    { from: 'web', to: 'co', label: 'POST /v1/checkout (Idem-Key k1)', detail: 'The server records the idempotency key first. A double click or a retry after a timeout will replay the same answer.' },
+    { phase: 'Quote', from: 'web', to: 'co', label: 'POST /v1/checkout (Idem-Key k1)', state: { co: 'k1 recorded' }, detail: 'The server records the idempotency key first. A double click or a retry after a timeout will replay the same answer.' },
     { from: 'co', to: 'price', label: 'ValidateQuote(q_5)', detail: 'The quote is re-checked: prices, tax and the WINTER10 coupon must still be valid and the coupon is marked as redeemed for this order.' },
     { from: 'price', to: 'co', label: 'total=2971.44 INR, valid', tone: 'ok', detail: 'The final amount is fixed. From now on everyone uses this number, never a recomputed one.' },
-    { from: 'co', to: 'inv', label: 'Reserve SKU-123 x2 ttl=15m', detail: 'One conditional UPDATE moves 2 units from available to reserved and writes a reservation row with an expiry.' },
-    { from: 'inv', to: 'co', label: 'reservation r_8 HELD', tone: 'ok', detail: 'Stock is held for this shopper only. Other shoppers now see 2 fewer units available.' },
-    { from: 'co', to: 'ord', label: 'CreateOrder ord_1 PENDING_PAYMENT', detail: 'The order row and an outbox event are written in one local transaction.' },
-    { from: 'co', to: 'psp', label: 'POST /v1/payment_intents (Idem ord_1)', detail: 'The payment service creates a payment intent for the exact amount, using the order id as the PSP idempotency key so a retry never creates a second charge.' },
+    { phase: 'Reserve', from: 'co', to: 'inv', label: 'Reserve SKU-123 x2 ttl=15m', detail: 'One conditional UPDATE moves 2 units from available to reserved and writes a reservation row with an expiry.' },
+    { from: 'inv', to: 'co', label: 'reservation r_8 HELD', tone: 'ok', state: { inv: 'r_8 HELD · 2 units' }, detail: 'Stock is held for this shopper only. Other shoppers now see 2 fewer units available.' },
+    { from: 'co', to: 'ord', label: 'CreateOrder ord_1 PENDING_PAYMENT', state: { ord: 'ord_1 PENDING' }, detail: 'The order row and an outbox event are written in one local transaction.' },
+    { phase: 'Pay', from: 'co', to: 'psp', label: 'POST /v1/payment_intents (Idem ord_1)', detail: 'The payment service creates a payment intent for the exact amount, using the order id as the PSP idempotency key so a retry never creates a second charge.' },
     { from: 'psp', to: 'ord', label: 'webhook payment_intent.succeeded', tone: 'ok', detail: 'After the card (and any 3-D Secure step) succeeds, the PSP calls our webhook. We verify the signature and dedupe on the event id.' },
-    { from: 'ord', to: 'inv', label: 'Commit r_8', detail: 'The order moves to PAID and the reservation is committed: reserved stock becomes sold stock. An OrderPaid event goes to Kafka.' },
-    { from: 'co', to: 'web', label: 'order ord_1 CONFIRMED', tone: 'ok', detail: 'The browser, polling or subscribed to updates, shows the confirmation. Email and fulfilment run from the Kafka event.' },
+    { phase: 'Confirm', from: 'ord', to: 'inv', label: 'Commit r_8', state: { ord: 'ord_1 PAID', inv: 'r_8 sold' }, detail: 'The order moves to PAID and the reservation is committed: reserved stock becomes sold stock. An OrderPaid event goes to Kafka.' },
+    { from: 'co', to: 'web', label: 'order ord_1 CONFIRMED', tone: 'ok', state: { web: 'order confirmed' }, detail: 'The browser, polling or subscribed to updates, shows the confirmation. Email and fulfilment run from the Kafka event.' },
   ]}
 />
 
@@ -233,15 +233,15 @@ Rules that make sagas safe:
     { id: 'psp', label: 'PSP', sub: 'Stripe', x: 84, y: 60, kind: 'external' },
   ]}
   steps={[
-    { from: 'co', to: 'psp', label: 'POST /v1/payment_intents/pi_3/confirm', detail: 'Coupon, reservation and a pending order already exist. Now the card is charged.' },
-    { from: 'psp', to: 'co', label: '402 card_declined', tone: 'bad', detail: 'The issuer declined. This is a business failure, not a technical one, so retrying the same card is pointless.' },
+    { phase: 'Charge', from: 'co', to: 'psp', label: 'POST /v1/payment_intents/pi_3/confirm', state: { inv: 'r_8 HELD', ord: 'ord_1 PENDING' }, detail: 'Coupon, reservation and a pending order already exist. Now the card is charged.' },
+    { from: 'psp', to: 'co', label: '402 card_declined', tone: 'bad', state: { psp: 'declined' }, detail: 'The issuer declined. This is a business failure, not a technical one, so retrying the same card is pointless.' },
     { from: 'co', to: 'web', label: 'payment failed: try another card', tone: 'warn', detail: 'The shopper gets a few minutes to retry with a different method while the reservation is still held.' },
     { from: 'co', to: 'co', label: 'wait: no retry before timeout', tone: 'warn', detail: 'The saga waits on a durable timer. The shopper closes the tab, so the payment window ends.' },
-    { from: 'co', to: 'ord', label: 'Cancel ord_1 reason=PAYMENT_FAILED', detail: 'Compensation starts with the last completed step. The order becomes CANCELLED and an OrderCancelled event is written to the outbox.' },
+    { phase: 'Compensate', from: 'co', to: 'ord', label: 'Cancel ord_1 reason=PAYMENT_FAILED', state: { ord: 'ord_1 CANCELLED' }, detail: 'Compensation starts with the last completed step. The order becomes CANCELLED and an OrderCancelled event is written to the outbox.' },
     { from: 'co', to: 'inv', label: 'Release r_8', detail: 'Reserved units go back to available stock. The call is idempotent: releasing an already released reservation is a no-op.' },
-    { from: 'inv', to: 'co', label: 'released, available +2', tone: 'ok', detail: 'Other shoppers can now buy those 2 units.' },
-    { from: 'co', to: 'price', label: 'UnredeemCoupon WINTER10 ord_1', detail: 'The single-use coupon becomes valid again for this shopper.' },
-    { from: 'inv', to: 'inv', label: 'sweeper: expires_at passed', tone: 'warn', detail: 'Safety net: if the orchestrator itself had crashed, a sweeper job releases any HELD reservation past its TTL.' },
+    { from: 'inv', to: 'co', label: 'released, available +2', tone: 'ok', state: { inv: 'r_8 released' }, detail: 'Other shoppers can now buy those 2 units.' },
+    { from: 'co', to: 'price', label: 'UnredeemCoupon WINTER10 ord_1', state: { price: 'WINTER10 usable' }, detail: 'The single-use coupon becomes valid again for this shopper.' },
+    { phase: 'Safety net', from: 'inv', to: 'inv', label: 'sweeper: expires_at passed', tone: 'warn', detail: 'Safety net: if the orchestrator itself had crashed, a sweeper job releases any HELD reservation past its TTL.' },
   ]}
 />
 
@@ -425,6 +425,22 @@ A plain `DECR` that returns a negative number (then `INCR` back) also works, but
 <Callout type="analogy">
 A **restaurant takeaway counter**. You pick items (cart), the cashier tells you the total with today's discount (pricing), the kitchen sets your portion aside under a timer (reservation with TTL), and you pay at the card machine (PSP). If the card fails and you walk away, the kitchen puts your portion back and the discount voucher is returned (compensation). On a free-pizza day, a doorman lets people in a few at a time and hands out numbered tickets until the pizzas run out (waiting room and token gate).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the checkout saga reserve stock and create the order before it charges the card?"
+  options={['Charging is the hardest step to undo, since refunds are slow and cost fees, so it goes last', 'The PSP requires an order id that only inventory can create', 'Reserving stock is slower, so it should start first', 'Card networks forbid charging before stock is checked']}
+  answer={0}
+  explain="Compensations for early steps are cheap and instant: release a row, cancel an order. Putting the expensive, irreversible step last minimizes costly rollbacks."
+/>
+
+<Quiz
+  q="At peak 1,000 checkouts start per minute, each reserves 2 units for 15 minutes, and 40% are abandoned without paying. Roughly how many units are tied up by abandoned reservations at any moment?"
+  options={['About 1,200', 'About 6,000', 'About 12,000', 'About 30,000']}
+  answer={2}
+  explain="400 abandoned checkouts per minute × 15 minutes × 2 units is 12,000. For scarce stock this is why flash sales use much shorter hold times."
+/>
 
 ## Interview questions
 

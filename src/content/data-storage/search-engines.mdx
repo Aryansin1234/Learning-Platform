@@ -119,15 +119,15 @@ flowchart TB
     { id: 'r0', label: 'Replica shard 0', sub: 'es-node-3', x: 72, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'coord', label: 'PUT /products/_doc/42', detail: 'The body holds title Red Running Shoes, brand, price and stock. Any node can receive the request and act as coordinator.' },
-    { from: 'coord', to: 'coord', label: 'shard = hash(42) % 3 → shard 0', detail: 'The routing value defaults to the _id. The cluster state says primary shard 0 lives on es-node-2.' },
-    { from: 'coord', to: 'p0', label: 'index op for _id 42', detail: 'The coordinator forwards the operation to the primary copy, which always handles writes first.' },
-    { from: 'p0', to: 'p0', label: 'analyze: red, run, shoe', detail: 'The english analyzer turns the title into terms. The document goes into the in-memory indexing buffer and is appended to the translog.' },
-    { from: 'p0', to: 'r0', label: 'replicate op (seq_no 1207)', detail: 'The primary sends the same operation, with its sequence number, to every in-sync replica.' },
-    { from: 'r0', to: 'p0', label: 'ack', tone: 'ok', detail: 'The replica has applied it to its own buffer and translog.' },
-    { from: 'p0', to: 'coord', label: 'ack', tone: 'ok', detail: 'All in-sync copies have the write, so the primary reports success.' },
-    { from: 'coord', to: 'app', label: '201 Created, result: created', tone: 'ok', detail: 'The write is durable (translog) but not yet searchable.' },
-    { from: 'p0', to: 'p0', label: 'refresh (1 s) → new segment', tone: 'warn', detail: 'At the next refresh the buffer becomes a new Lucene segment and the document shows up in searches. Use ?refresh=wait_for only when a caller must read its own write.' },
+    { phase: 'Routing', from: 'app', to: 'coord', label: 'PUT /products/_doc/42', ms: 1, detail: 'The body holds title Red Running Shoes, brand, price and stock. Any node can receive the request and act as coordinator.' },
+    { from: 'coord', to: 'coord', label: 'shard = hash(42) % 3 → shard 0', ms: 0.1, state: { coord: '_id 42 → shard 0' }, detail: 'The routing value defaults to the _id. The cluster state says primary shard 0 lives on es-node-2.' },
+    { phase: 'Primary write', from: 'coord', to: 'p0', label: 'index op for _id 42', ms: 1, detail: 'The coordinator forwards the operation to the primary copy, which always handles writes first.' },
+    { from: 'p0', to: 'p0', label: 'analyze: red, run, shoe', ms: 2, state: { p0: 'buffer + translog' }, detail: 'The english analyzer turns the title into terms. The document goes into the in-memory indexing buffer and is appended to the translog.' },
+    { phase: 'Replication', from: 'p0', to: 'r0', label: 'replicate op (seq_no 1207)', ms: 1, detail: 'The primary sends the same operation, with its sequence number, to every in-sync replica.' },
+    { from: 'r0', to: 'p0', label: 'ack', tone: 'ok', ms: 1, state: { r0: 'seq_no 1207' }, detail: 'The replica has applied it to its own buffer and translog.' },
+    { from: 'p0', to: 'coord', label: 'ack', tone: 'ok', ms: 1, detail: 'All in-sync copies have the write, so the primary reports success.' },
+    { from: 'coord', to: 'app', label: '201 Created, result: created', tone: 'ok', ms: 1, state: { app: 'durable, not searchable' }, detail: 'The write is durable (translog) but not yet searchable.' },
+    { phase: 'Refresh', from: 'p0', to: 'p0', label: 'refresh (1 s) → new segment', tone: 'warn', ms: 1000, state: { p0: 'in searchable segment', app: null }, detail: 'At the next refresh the buffer becomes a new Lucene segment and the document shows up in searches. Use ?refresh=wait_for only when a caller must read its own write.' },
   ]}
 />
 
@@ -146,14 +146,14 @@ Search runs in two phases, **query then fetch**:
     { id: 's2', label: 'Shard 2', sub: 'replica R2', x: 82, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'coord', label: 'GET /products/_search match running shoe', detail: 'The query asks for the top 10 hits for running shoe, filtered to in-stock items.' },
-    { from: 'coord', to: 's0', label: 'query phase: top 10, size 10', detail: 'The coordinator sends the query to one copy of every shard in parallel (shown for shard 0). Copies are chosen by adaptive replica selection, so replicas share the load.' },
-    { from: 's1', to: 'coord', label: 'top 10: doc ids + BM25 scores', detail: 'Each shard analyses the query to run and shoe, walks the postings lists, scores matches and returns only IDs and scores, not documents.' },
-    { from: 's2', to: 'coord', label: 'top 10 (slowest shard)', tone: 'warn', detail: 'The coordinator waits for every shard. The slowest one sets the latency, which is why oversharding hurts.' },
-    { from: 'coord', to: 'coord', label: 'merge 30 hits → global top 10', detail: 'A priority queue merges the per-shard lists by score. Deep pagination (page 500) is expensive because every shard must return from + size hits.' },
-    { from: 'coord', to: 's1', label: 'fetch phase: _source for 4 ids', detail: 'Now the coordinator asks only the shards that own winning documents for their stored fields and highlights.' },
-    { from: 's1', to: 'coord', label: 'documents + highlights', tone: 'ok', detail: 'Shards 0 and 2 answer their own fetch requests the same way.' },
-    { from: 'coord', to: 'client', label: '200 hits.total, hits[10]', tone: 'ok', detail: 'A typical query on a well-sized cluster finishes in tens of milliseconds.' },
+    { phase: 'Query phase', from: 'client', to: 'coord', label: 'GET /products/_search match running shoe', ms: 1, detail: 'The query asks for the top 10 hits for running shoe, filtered to in-stock items.' },
+    { from: 'coord', to: 's0', label: 'query phase: top 10, size 10', ms: 1, state: { coord: 'waiting on 3 shards' }, detail: 'The coordinator sends the query to one copy of every shard in parallel (shown for shard 0). Copies are chosen by adaptive replica selection, so replicas share the load.' },
+    { from: 's1', to: 'coord', label: 'top 10: doc ids + BM25 scores', ms: 8, detail: 'Each shard analyses the query to run and shoe, walks the postings lists, scores matches and returns only IDs and scores, not documents.' },
+    { from: 's2', to: 'coord', label: 'top 10 (slowest shard)', tone: 'warn', ms: 15, state: { coord: '30 hits received' }, detail: 'The coordinator waits for every shard. The slowest one sets the latency, which is why oversharding hurts.' },
+    { phase: 'Merge', from: 'coord', to: 'coord', label: 'merge 30 hits → global top 10', ms: 1, state: { coord: 'global top 10 ids' }, detail: 'A priority queue merges the per-shard lists by score. Deep pagination (page 500) is expensive because every shard must return from + size hits.' },
+    { phase: 'Fetch phase', from: 'coord', to: 's1', label: 'fetch phase: _source for 4 ids', ms: 1, detail: 'Now the coordinator asks only the shards that own winning documents for their stored fields and highlights.' },
+    { from: 's1', to: 'coord', label: 'documents + highlights', tone: 'ok', ms: 4, state: { coord: '10 docs loaded' }, detail: 'Shards 0 and 2 answer their own fetch requests the same way.' },
+    { from: 'coord', to: 'client', label: '200 hits.total, hits[10]', tone: 'ok', ms: 1, state: { client: '10 hits · ~32 ms', coord: null }, detail: 'A typical query on a well-sized cluster finishes in tens of milliseconds.' },
   ]}
 />
 
@@ -261,6 +261,22 @@ flowchart LR
 <Callout type="analogy">
 An inverted index is the **index at the back of a textbook**. Instead of reading every page to find "photosynthesis", you look up the word and get page numbers straight away. The analyzer is the editor who decides that "Photosynthesis" and "photosynthetic" share one entry. Shards are the volumes of an encyclopedia, each with its own back-of-book index: to answer a question you check every volume and combine what you find.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A query asks for `from: 10000, size: 10` on an index with 5 shards. How many hits does each shard return to the coordinator in the query phase?"
+  options={['10', '10,010', '2,002', '50,050']}
+  answer={1}
+  explain="Each shard must return its own top from + size hits, so the coordinator merges 50,050 entries to keep 10. Use search_after for deep paging."
+/>
+
+<Quiz
+  q="You change the analyzer of the title field on a live Elasticsearch index. What must happen before existing documents match with the new analysis?"
+  options={['Nothing; documents are re-analysed at the next refresh', 'Close and reopen the index', 'Run a force merge down to one segment', 'Create a new index with the new mapping, reindex into it and switch an alias']}
+  answer={3}
+  explain="Terms are produced at index time and stored in immutable segments. Only reindexing rewrites them; an alias swap makes the cutover invisible to clients."
+/>
 
 ## Interview questions
 

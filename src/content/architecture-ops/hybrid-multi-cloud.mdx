@@ -141,15 +141,15 @@ A warm standby on Google Cloud takes over when the AWS primary stops responding.
     { id: 'gcp', label: 'GCP standby', sub: 'GKE + PG replica', x: 80, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'aws', to: 'gcp', label: 'async replication (CDC)', detail: 'In normal operation, changes stream continuously from Aurora to a PostgreSQL replica on GCP. Replica lag defines how much data you could lose (RPO).' },
+    { phase: 'Steady state', from: 'aws', to: 'gcp', label: 'async replication (CDC)', state: { gcp: 'replica, lag ~1 s' }, detail: 'In normal operation, changes stream continuously from Aurora to a PostgreSQL replica on GCP. Replica lag defines how much data you could lose (RPO).' },
     { from: 'hc', to: 'gcp', label: 'GET /health → 200', tone: 'ok', detail: 'The standby is checked too, so DNS never fails over to a site that is also down.' },
-    { from: 'hc', to: 'aws', label: 'GET /health → timeout (3x)', tone: 'bad', detail: 'Checks every 10 to 30 seconds from many locations. After the failure threshold is reached in most locations, the primary is marked unhealthy.' },
-    { from: 'hc', to: 'dns', label: 'primary record: Unhealthy', tone: 'warn', detail: 'The PRIMARY failover record stops being returned; DNS starts answering with the SECONDARY record.' },
-    { from: 'gcp', to: 'gcp', label: 'promote replica, scale GKE up', tone: 'warn', detail: 'A runbook, run from outside AWS, promotes the replica to read-write and scales the GKE deployments and node pools to full size.' },
+    { phase: 'Detection', from: 'hc', to: 'aws', label: 'GET /health → timeout (3x)', tone: 'bad', state: { aws: 'unhealthy' }, detail: 'Checks every 10 to 30 seconds from many locations. After the failure threshold is reached in most locations, the primary is marked unhealthy.' },
+    { from: 'hc', to: 'dns', label: 'primary record: Unhealthy', tone: 'warn', state: { dns: 'serving SECONDARY' }, detail: 'The PRIMARY failover record stops being returned; DNS starts answering with the SECONDARY record.' },
+    { phase: 'Failover', from: 'gcp', to: 'gcp', label: 'promote replica, scale GKE up', tone: 'warn', state: { gcp: 'primary, scaling up' }, detail: 'A runbook, run from outside AWS, promotes the replica to read-write and scales the GKE deployments and node pools to full size.' },
     { from: 'user', to: 'dns', label: 'A? api.example.com', detail: 'Once cached answers expire after the 60 second TTL, clients query again. Some clients cache longer than the TTL, which stretches recovery.' },
-    { from: 'dns', to: 'user', label: 'A 34.120.8.15 (SECONDARY)', detail: 'The answer now points at the Google Cloud load balancer.' },
+    { from: 'dns', to: 'user', label: 'A 34.120.8.15 (SECONDARY)', state: { user: 'cached GCP address' }, detail: 'The answer now points at the Google Cloud load balancer.' },
     { from: 'user', to: 'gcp', label: 'HTTPS GET /orders', detail: 'Requests reach the standby. The TLS certificate for api.example.com must already be deployed there.' },
-    { from: 'gcp', to: 'user', label: '200 OK', tone: 'ok', detail: 'Service is restored. Recovery time (RTO) is health-check detection plus TTL plus promotion and scale-up time.' },
+    { from: 'gcp', to: 'user', label: '200 OK', tone: 'ok', state: { gcp: 'primary, serving' }, detail: 'Service is restored. Recovery time (RTO) is health-check detection plus TTL plus promotion and scale-up time.' },
   ]}
 />
 
@@ -236,6 +236,22 @@ Multi-region in one cloud covers the vast majority of availability needs at much
 <Callout type="analogy">
 Multi-cloud is like a company with **offices in buildings owned by different landlords**. If one landlord shuts the building, you can move staff to another, but only if desks, keys and phone lines are already set up there. Every move of boxes between buildings costs a courier fee (egress), and each landlord has different rules. Hybrid is keeping your **own head office** while renting extra floors when you need them.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Health checks run every 30 s with a failure threshold of 3, DNS TTL is 60 s, and promotion plus scale-up takes 5 minutes, started as soon as the failure is detected. What is a realistic minimum RTO?"
+  options={['About 1 minute', 'About 2.5 minutes', 'About 6 to 7 minutes', 'About 30 minutes']}
+  answer={2}
+  explain="Detection takes about 90 s. DNS propagation runs in parallel with the 5 minute promotion, so promotion dominates, giving roughly 6.5 minutes before writes work, more for clients that ignore TTLs."
+/>
+
+<Quiz
+  q="Why should the failover runbook run from outside the failed primary cloud?"
+  options={['It is cheaper to run there', 'Cloud providers forbid cross-cloud automation', 'DNS records can only be changed from the secondary', 'The CI, identity and secrets in the failed cloud may be unreachable too']}
+  answer={3}
+  explain="A regional or provider outage often takes the control plane, SSO and pipelines down with it. Recovery tooling must not depend on the thing that failed."
+/>
 
 ## Interview questions
 

@@ -153,16 +153,16 @@ Here is that Rollout in action with Istio doing the traffic split. The first ana
     { id: 'v2', label: 'orders v2', sub: 'canary ReplicaSet', x: 80, y: 86, kind: 'service' },
   ]}
   steps={[
-    { from: 'ctl', to: 'v2', label: 'create ReplicaSet orders-v2', detail: 'CI committed the new image tag, Argo CD synced the Rollout, and the controller starts canary pods next to the stable ones.' },
-    { from: 'ctl', to: 'mesh', label: 'setWeight 5: v1 95 / v2 5', detail: 'The controller rewrites the VirtualService route weights. No DNS or load balancer change is needed.' },
+    { phase: 'Canary 5%', from: 'ctl', to: 'v2', label: 'create ReplicaSet orders-v2', state: { v2: 'pods ready, 0%' }, detail: 'CI committed the new image tag, Argo CD synced the Rollout, and the controller starts canary pods next to the stable ones.' },
+    { from: 'ctl', to: 'mesh', label: 'setWeight 5: v1 95 / v2 5', state: { mesh: 'v1 95 / v2 5' }, detail: 'The controller rewrites the VirtualService route weights. No DNS or load balancer change is needed.' },
     { from: 'users', to: 'mesh', label: 'GET /orders', detail: 'Real user requests keep arriving at the same gateway.' },
     { from: 'mesh', to: 'v2', label: '5% of requests', detail: 'One request in twenty reaches v2. The other 95% keep going to v1.' },
     { from: 'ctl', to: 'prom', label: 'AnalysisRun: 5xx rate, p99', detail: 'After the 10 minute pause, the AnalysisTemplate runs PromQL queries scoped to the canary pods.' },
-    { from: 'prom', to: 'ctl', label: 'errors 0.2%, p99 180 ms', tone: 'ok', detail: 'Both values are inside the success condition, so the rollout moves on to the next step.' },
-    { from: 'ctl', to: 'mesh', label: 'setWeight 50: v1 50 / v2 50', detail: 'Promotion is gradual. Half the traffic now hits the new version.' },
+    { from: 'prom', to: 'ctl', label: 'errors 0.2%, p99 180 ms', tone: 'ok', state: { ctl: 'analysis 1 passed' }, detail: 'Both values are inside the success condition, so the rollout moves on to the next step.' },
+    { phase: 'Canary 50%', from: 'ctl', to: 'mesh', label: 'setWeight 50: v1 50 / v2 50', state: { mesh: 'v1 50 / v2 50' }, detail: 'Promotion is gradual. Half the traffic now hits the new version.' },
     { from: 'ctl', to: 'prom', label: 'AnalysisRun at 50%', detail: 'The same checks run again under more load, where problems like connection pool limits tend to show up.' },
-    { from: 'prom', to: 'ctl', label: 'p99 1.4 s > 500 ms limit', tone: 'bad', detail: 'The analysis fails. No human has to notice; the failed AnalysisRun aborts the rollout.' },
-    { from: 'ctl', to: 'mesh', label: 'abort: v1 100 / v2 0', tone: 'warn', detail: 'Traffic snaps back to v1 within seconds and the canary is scaled down. The Rollout is marked Degraded for the team to investigate.' },
+    { from: 'prom', to: 'ctl', label: 'p99 1.4 s > 500 ms limit', tone: 'bad', state: { ctl: 'analysis failed' }, detail: 'The analysis fails. No human has to notice; the failed AnalysisRun aborts the rollout.' },
+    { phase: 'Rollback', from: 'ctl', to: 'mesh', label: 'abort: v1 100 / v2 0', tone: 'warn', state: { mesh: 'v1 100 / v2 0', v2: 'scaled down', ctl: 'Degraded' }, detail: 'Traffic snaps back to v1 within seconds and the canary is scaled down. The Rollout is marked Degraded for the team to investigate.' },
   ]}
 />
 
@@ -313,6 +313,22 @@ Rules of thumb:
 <Callout type="analogy">
 Opening a new **restaurant menu**. **Recreate** closes the restaurant for a day to change everything. **Rolling** swaps the menu table by table. **Blue-green** prepares a second fully staffed dining room and moves everyone over at once, keeping the old room ready. **Canary** gives the new dish to a few tables first and watches their faces. A **feature flag** is the chef keeping the dish ready in the kitchen and deciding per table whether to serve it. **Shadow traffic** is cooking each order twice and binning the test plate.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A rare endpoint gets 2,000 calls per hour and a bug in v2 fails 1 in 1,000 of them. The canary takes 5% of traffic for a 10 minute pause. How many canary errors do you expect to see?"
+  options={['About 17', 'About 1.7', 'Almost certainly zero, so the analysis cannot detect it', 'About 170']}
+  answer={2}
+  explain="About 333 calls happen in 10 minutes, 5% means roughly 17 reach the canary, and at 1 in 1,000 that is about 0.02 expected errors. Low-traffic paths need longer bakes, targeted tests or synthetic traffic."
+/>
+
+<Quiz
+  q="After a blue-green cutover you flip traffic back to blue. Which problem does this NOT undo?"
+  options={['Green already wrote data in a new format that blue cannot read', 'A bug in green’s request handling', 'A misconfigured environment variable in green', 'Higher latency in green']}
+  answer={0}
+  explain="Switching traffic reverts code and config instantly, but not data. Schema and data changes must stay backward compatible so the old version can still run after a rollback."
+/>
 
 ## Interview questions
 

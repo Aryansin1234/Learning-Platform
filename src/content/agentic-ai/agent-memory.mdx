@@ -172,15 +172,15 @@ Reconciliation is the key step: a new fact should **update** a conflicting old o
     { id: 'worker', label: 'Memory worker', sub: 'async extractor', x: 34, y: 92, kind: 'worker' },
   ]}
   steps={[
-    { from: 'user', to: 'agent', label: 'Continue the migration plan', detail: 'The new session has an empty transcript. The model knows nothing about yesterday.' },
-    { from: 'agent', to: 'profile', label: 'GET profile user=u42', detail: 'Always-load memory: name, preferences, project, coding rules. Small and stable, so it can sit in the cached prefix.' },
+    { phase: 'Recall', from: 'user', to: 'agent', label: 'Continue the migration plan', detail: 'The new session has an empty transcript. The model knows nothing about yesterday.' },
+    { from: 'agent', to: 'profile', label: 'GET profile user=u42', state: { agent: 'profile loaded' }, detail: 'Always-load memory: name, preferences, project, coding rules. Small and stable, so it can sit in the cached prefix.' },
     { from: 'agent', to: 'vec', label: 'search migration plan, user=u42', detail: 'Per-turn retrieval of past episodes, filtered by user ID before similarity ranking.' },
-    { from: 'vec', to: 'agent', label: '2 episode summaries', tone: 'ok', detail: 'Yesterday the user chose a dual-write strategy and listed 3 tables still to migrate.' },
-    { from: 'agent', to: 'llm', label: 'system + profile + episodes + message', detail: 'The context builder assembles a budgeted window, marking memories as background data rather than instructions.' },
+    { from: 'vec', to: 'agent', label: '2 episode summaries', tone: 'ok', state: { agent: 'profile + 2 episodes' }, detail: 'Yesterday the user chose a dual-write strategy and listed 3 tables still to migrate.' },
+    { phase: 'Generate', from: 'agent', to: 'llm', label: 'system + profile + episodes + message', detail: 'The context builder assembles a budgeted window, marking memories as background data rather than instructions.' },
     { from: 'llm', to: 'agent', label: 'Next: migrate orders table', tone: 'ok', detail: 'The model continues exactly where the user left off. Tool calls and results follow in the normal loop.' },
-    { from: 'agent', to: 'worker', label: 'session ended: transcript', detail: 'After the session, the transcript is queued for background extraction so the user sees no extra latency.' },
-    { from: 'worker', to: 'profile', label: 'UPDATE project.status', detail: 'Reconciliation: the fact that 2 tables remain replaces the old fact that 3 remain, rather than adding a conflicting copy.' },
-    { from: 'worker', to: 'vec', label: 'UPSERT episode summary', detail: 'A new episode summary with timestamp and embedding is stored for future recall.' },
+    { phase: 'Consolidate', from: 'agent', to: 'worker', label: 'session ended: transcript', state: { worker: 'transcript queued' }, detail: 'After the session, the transcript is queued for background extraction so the user sees no extra latency.' },
+    { from: 'worker', to: 'profile', label: 'UPDATE project.status', state: { profile: '2 tables left' }, detail: 'Reconciliation: the fact that 2 tables remain replaces the old fact that 3 remain, rather than adding a conflicting copy.' },
+    { from: 'worker', to: 'vec', label: 'UPSERT episode summary', state: { vec: 'episode saved', worker: null }, detail: 'A new episode summary with timestamp and embedding is stored for future recall.' },
   ]}
 />
 
@@ -346,6 +346,22 @@ stateDiagram-v2
 <Callout type="analogy">
 The context window is a **desk**; long-term memory is a **filing cabinet**; the agent is a consultant who gets a fresh, empty desk at every meeting. Context engineering is the assistant who, before each meeting, pulls only the right folders from the cabinet, puts a one-page summary of last time on top, and clears away papers that are done. A sloppy assistant either brings nothing (the consultant forgets everything) or dumps the whole cabinet on the desk (the consultant cannot find anything). And a client's folder must never end up on another client's desk.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A memory worker extracts facts after every session but only ever appends. What goes wrong first after a few weeks?"
+  options={['Stale and contradictory facts are retrieved next to new ones, so the agent acts on outdated information', 'The vector index runs out of dimensions', 'The model context window shrinks', 'Embeddings stop matching the user ID filter']}
+  answer={0}
+  explain="Without reconciliation (update, merge or delete) old facts compete with new ones at retrieval time. Write-time conflict resolution keeps one current version of each fact."
+/>
+
+<Quiz
+  q="Where should a small, rarely changing user profile go to minimise cost and latency on every turn?"
+  options={['After the user message at the end of the prompt', 'Retrieved by vector search on every turn', 'In the stable prompt prefix so provider prompt caching can reuse it', 'Inside each tool’s JSON schema']}
+  answer={2}
+  explain="Stable content early in the prompt forms a cacheable prefix, cutting input cost and time to first token. Volatile retrieved episodes belong later in the window."
+/>
 
 ## Interview questions
 

@@ -138,14 +138,14 @@ histogram_quantile(0.99,
     { id: 'grafana', label: 'Grafana', sub: 'dashboard', x: 88, y: 76, kind: 'client' },
   ]}
   steps={[
-    { from: 'prom', to: 'app', label: 'GET /metrics', detail: 'Every scrape_interval (say 15 s) Prometheus pulls the target it found through service discovery, for example Kubernetes pods.' },
-    { from: 'app', to: 'prom', label: '200 text/plain exposition', tone: 'ok', detail: 'The app returns lines like http_requests_total with labels and the current counter value. Prometheus adds job and instance labels.' },
-    { from: 'prom', to: 'wal', label: 'append sample records', detail: 'Samples are written to the current WAL segment first, so a crash can be replayed on restart.' },
-    { from: 'prom', to: 'head', label: 'append to open chunk', detail: 'Each sample goes into its series chunk in memory with delta-of-delta timestamps and XOR-encoded values.' },
-    { from: 'head', to: 'block', label: 'cut oldest 2h, compact', detail: 'When the head spans about 3 hours, the oldest 2 hours become an immutable block with its own inverted index. Old WAL segments are truncated.' },
-    { from: 'wal', to: 'mimir', label: 'remote_write (snappy protobuf)', detail: 'A remote-write queue tails the WAL and ships batches to Mimir, which stores them durably in object storage for months or years.' },
-    { from: 'grafana', to: 'mimir', label: 'GET /api/v1/query_range', detail: 'The dashboard sends a PromQL query like the 5xx error ratio with start, end and step parameters.' },
-    { from: 'mimir', to: 'grafana', label: 'matrix: series x points', tone: 'ok', detail: 'Mimir uses its index to find matching series, decompresses only the chunks in range, evaluates PromQL and returns one point per step.' },
+    { phase: 'Scrape', from: 'prom', to: 'app', label: 'GET /metrics', detail: 'Every scrape_interval (say 15 s) Prometheus pulls the target it found through service discovery, for example Kubernetes pods.' },
+    { from: 'app', to: 'prom', label: '200 text/plain exposition', tone: 'ok', state: { prom: 'samples + labels' }, detail: 'The app returns lines like http_requests_total with labels and the current counter value. Prometheus adds job and instance labels.' },
+    { phase: 'Ingest', from: 'prom', to: 'wal', label: 'append sample records', state: { wal: 'samples logged' }, detail: 'Samples are written to the current WAL segment first, so a crash can be replayed on restart.' },
+    { from: 'prom', to: 'head', label: 'append to open chunk', state: { head: 'open chunk +1 sample', prom: null }, detail: 'Each sample goes into its series chunk in memory with delta-of-delta timestamps and XOR-encoded values.' },
+    { phase: 'Persist', from: 'head', to: 'block', label: 'cut oldest 2h, compact', state: { block: 'immutable 2h block' }, detail: 'When the head spans about 3 hours, the oldest 2 hours become an immutable block with its own inverted index. Old WAL segments are truncated.' },
+    { from: 'wal', to: 'mimir', label: 'remote_write (snappy protobuf)', state: { mimir: 'stored in S3' }, detail: 'A remote-write queue tails the WAL and ships batches to Mimir, which stores them durably in object storage for months or years.' },
+    { phase: 'Query', from: 'grafana', to: 'mimir', label: 'GET /api/v1/query_range', detail: 'The dashboard sends a PromQL query like the 5xx error ratio with start, end and step parameters.' },
+    { from: 'mimir', to: 'grafana', label: 'matrix: series x points', tone: 'ok', state: { grafana: 'panel rendered' }, detail: 'Mimir uses its index to find matching series, decompresses only the chunks in range, evaluates PromQL and returns one point per step.' },
   ]}
 />
 
@@ -235,6 +235,22 @@ FROM metrics GROUP BY bucket, host;
 <Callout type="analogy">
 A TSDB is like a **ship's logbook**. Every 15 minutes the crew writes speed, heading and weather on the next line, never erasing old lines. Because most lines look like the one above, you can write "same as above, plus 1 knot" instead of the whole line (delta compression). Old logbooks get summarised into a monthly report and the daily pages are archived (downsampling and retention). If someone started logging the name of every passenger on every line, the book would fill up in a day (cardinality explosion).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A pod restarts and its counter http_requests_total drops from 10,500 to 20. What does `rate(http_requests_total[5m])` do with that drop?"
+  options={['Treats it as a counter reset and counts the 20 as new increments', 'Returns a large negative rate for the window', 'Drops the series until the next scrape', 'Returns nothing until the counter passes 10,500 again']}
+  answer={0}
+  explain="rate and increase assume counters only go up, so any decrease is handled as a reset. That is why you rate counters before summing them, never the other way round."
+/>
+
+<Quiz
+  q="Prometheus scrapes every 15 seconds. Why is `rate(x[30s])` a risky query?"
+  options={['It is too expensive to evaluate on large servers', 'The window can contain fewer than two samples, so rate returns no data; use at least four times the scrape interval', 'rate only accepts windows in whole minutes', 'It double-counts counter resets']}
+  answer={1}
+  explain="rate needs two samples in the window. With jitter or one missed scrape a 30 s window often has just one, producing gaps; a 1m or larger window is safer."
+/>
 
 ## Interview questions
 

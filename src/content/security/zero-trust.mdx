@@ -92,16 +92,16 @@ The PE and PA together form the **policy decision point (PDP)**.
     { id: 'app', label: 'Internal wiki', sub: 'no public IP', x: 88, y: 62, kind: 'service' },
   ]}
   steps={[
-    { from: 'laptop', to: 'iap', label: 'GET https://wiki.corp.example', detail: 'No VPN. The wiki hostname resolves to the proxy. The wiki itself only accepts connections from the proxy or its connector.' },
-    { from: 'iap', to: 'laptop', label: '302 to IdP (no session)', tone: 'warn', detail: 'There is no valid session cookie, so the proxy sends the browser to the identity provider using OIDC or SAML.' },
-    { from: 'laptop', to: 'idp', label: 'SSO login + passkey (WebAuthn)', detail: 'Asha signs in with a phishing-resistant passkey. The IdP records strength of authentication, not just success.' },
-    { from: 'idp', to: 'iap', label: 'id_token: asha, groups=eng', tone: 'ok', detail: 'Via the browser redirect and code exchange, the proxy gets a signed token with her identity, groups and how she authenticated.' },
-    { from: 'iap', to: 'posture', label: 'lookup device cert CN=LT-4471', detail: 'The device presents a client certificate or agent token. The proxy asks the inventory and EDR what they know about this laptop.' },
-    { from: 'posture', to: 'iap', label: 'managed, disk encrypted, OS current', tone: 'ok', detail: 'The laptop is company-managed, has disk encryption, a recent OS patch level and no active EDR alerts.' },
-    { from: 'iap', to: 'pe', label: 'decide(user, groups, device, app)', detail: 'The proxy sends all signals to the policy engine, along with context such as location and risk score.' },
-    { from: 'pe', to: 'iap', label: 'ALLOW, re-evaluate in 15 min', tone: 'ok', detail: 'Policy: engineering group on a compliant device may use the wiki. The decision is short-lived and will be re-checked.' },
-    { from: 'iap', to: 'app', label: 'GET / + signed identity JWT', detail: 'The proxy forwards the request with a signed header asserting the user. The wiki verifies it rather than trusting the source IP.' },
-    { from: 'app', to: 'iap', label: '200 OK', tone: 'ok', detail: 'The page returns through the proxy. If her EDR raises an alert later, the next evaluation revokes the session.' },
+    { phase: 'Access', from: 'laptop', to: 'iap', label: 'GET https://wiki.corp.example', ms: 25, detail: 'No VPN. The wiki hostname resolves to the proxy. The wiki itself only accepts connections from the proxy or its connector.' },
+    { from: 'iap', to: 'laptop', label: '302 to IdP (no session)', tone: 'warn', ms: 25, state: { laptop: 'no session' }, detail: 'There is no valid session cookie, so the proxy sends the browser to the identity provider using OIDC or SAML.' },
+    { phase: 'Authentication', from: 'laptop', to: 'idp', label: 'SSO login + passkey (WebAuthn)', ms: 40, detail: 'Asha signs in with a phishing-resistant passkey. The IdP records strength of authentication, not just success.' },
+    { from: 'idp', to: 'iap', label: 'id_token: asha, groups=eng', tone: 'ok', ms: 40, state: { iap: 'asha · eng · passkey' }, detail: 'Via the browser redirect and code exchange, the proxy gets a signed token with her identity, groups and how she authenticated.' },
+    { phase: 'Policy', from: 'iap', to: 'posture', label: 'lookup device cert CN=LT-4471', ms: 10, detail: 'The device presents a client certificate or agent token. The proxy asks the inventory and EDR what they know about this laptop.' },
+    { from: 'posture', to: 'iap', label: 'managed, disk encrypted, OS current', tone: 'ok', ms: 10, state: { posture: 'LT-4471 compliant' }, detail: 'The laptop is company-managed, has disk encryption, a recent OS patch level and no active EDR alerts.' },
+    { from: 'iap', to: 'pe', label: 'decide(user, groups, device, app)', ms: 2, detail: 'The proxy sends all signals to the policy engine, along with context such as location and risk score.' },
+    { from: 'pe', to: 'iap', label: 'ALLOW, re-evaluate in 15 min', tone: 'ok', ms: 2, state: { pe: 'ALLOW · 15 min' }, detail: 'Policy: engineering group on a compliant device may use the wiki. The decision is short-lived and will be re-checked.' },
+    { from: 'iap', to: 'app', label: 'GET / + signed identity JWT', ms: 5, detail: 'The proxy forwards the request with a signed header asserting the user. The wiki verifies it rather than trusting the source IP.' },
+    { from: 'app', to: 'iap', label: '200 OK', tone: 'ok', ms: 20, state: { laptop: 'wiki session active' }, detail: 'The page returns through the proxy. If her EDR raises an alert later, the next evaluation revokes the session.' },
   ]}
 />
 
@@ -215,6 +215,22 @@ Trust is not decided once at login. Sessions are re-evaluated when signals chang
 <Callout type="analogy">
 The perimeter model is an **office building with one guard at the front door**: once your badge works at the entrance, you can walk into any room. Zero trust is a **building where every door has a badge reader** that checks who you are, whether your badge is current, whether you are allowed in this room right now, and logs it. Lose your badge and it stops working everywhere within minutes.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Asha opens the internal wiki from the office LAN instead of home Wi-Fi. In a zero trust design, what changes?"
+  options={['Authentication is skipped on the trusted LAN', 'Nothing: the same identity, device and policy checks apply on any network', 'Only the device posture check is skipped', 'The wiki accepts the office IP range directly']}
+  answer={1}
+  explain="Network location is at most one signal. There is no privileged network, so every request goes through the same proxy and policy decision."
+/>
+
+<Quiz
+  q="Ten minutes after access was granted, EDR flags malware on the laptop. What should a zero trust architecture do?"
+  options={['Re-evaluate at the next policy check and revoke or step up access', 'Nothing until the session cookie expires next week', 'Delete the user account permanently', 'Only email the user a warning']}
+  answer={0}
+  explain="Decisions are short-lived and continuously re-evaluated with fresh signals, so a device that falls out of compliance loses access quickly."
+/>
 
 ## Interview questions
 

@@ -148,16 +148,16 @@ The same problem in a booking system, first broken, then fixed with compare-and-
     { id: 'db', label: 'seats table', sub: 'version column', x: 86, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'a', to: 'seat', label: 'isFree() → true', detail: 'Broken version. Thread A checks the seat and sees it free.' },
+    { phase: 'Race', from: 'a', to: 'seat', label: 'isFree() → true', detail: 'Broken version. Thread A checks the seat and sees it free.' },
     { from: 'b', to: 'seat', label: 'isFree() → true', tone: 'warn', detail: 'Thread B checks a moment later, before A has written anything. It also sees free.' },
-    { from: 'a', to: 'seat', label: 'holder = Asha', detail: 'A acts on its check and writes itself as holder.' },
-    { from: 'b', to: 'seat', label: 'holder = Ben (overwrites)', tone: 'bad', detail: 'B acts on its stale check and overwrites A. Both users were told they got the seat: a classic check-then-act race.' },
-    { from: 'a', to: 'seat', label: 'compareAndSet(null, Asha)', detail: 'Fixed version. Check and write become one atomic CPU instruction: set the holder only if it is still null.' },
-    { from: 'seat', to: 'a', label: 'true', tone: 'ok', detail: 'A wins. The seat now holds Asha.' },
+    { from: 'a', to: 'seat', label: 'holder = Asha', state: { seat: 'holder Asha' }, detail: 'A acts on its check and writes itself as holder.' },
+    { from: 'b', to: 'seat', label: 'holder = Ben (overwrites)', tone: 'bad', state: { seat: 'holder Ben · A lost' }, detail: 'B acts on its stale check and overwrites A. Both users were told they got the seat: a classic check-then-act race.' },
+    { phase: 'CAS fix', from: 'a', to: 'seat', label: 'compareAndSet(null, Asha)', state: { seat: 'holder null' }, detail: 'Fixed version. Check and write become one atomic CPU instruction: set the holder only if it is still null.' },
+    { from: 'seat', to: 'a', label: 'true', tone: 'ok', state: { seat: 'holder Asha' }, detail: 'A wins. The seat now holds Asha.' },
     { from: 'b', to: 'seat', label: 'compareAndSet(null, Ben)', detail: 'B tries the same atomic operation.' },
-    { from: 'seat', to: 'b', label: 'false → sold out', tone: 'bad', detail: 'The expected value null no longer matches, so the CAS fails. B tells Ben the seat is gone. No lock was ever taken.' },
-    { from: 'a', to: 'db', label: 'UPDATE … WHERE version = 7', detail: 'Across many app servers an in-memory CAS is not enough. The same idea in SQL: update only if the row version is unchanged.' },
-    { from: 'db', to: 'a', label: '1 row updated (B gets 0)', tone: 'ok', detail: 'Exactly one request sees one affected row. The other sees zero rows and retries or fails. That is optimistic locking.' },
+    { from: 'seat', to: 'b', label: 'false → sold out', tone: 'bad', state: { b: 'sold out' }, detail: 'The expected value null no longer matches, so the CAS fails. B tells Ben the seat is gone. No lock was ever taken.' },
+    { phase: 'Optimistic lock', from: 'a', to: 'db', label: 'UPDATE … WHERE version = 7', detail: 'Across many app servers an in-memory CAS is not enough. The same idea in SQL: update only if the row version is unchanged.' },
+    { from: 'db', to: 'a', label: '1 row updated (B gets 0)', tone: 'ok', state: { db: 'version 8 · Asha' }, detail: 'Exactly one request sees one affected row. The other sees zero rows and retries or fails. That is optimistic locking.' },
   ]}
 />
 
@@ -394,6 +394,22 @@ wordCounts.merge(word, 1, Integer::sum);              // atomic read-modify-writ
 <Callout type="analogy">
 A **shared kitchen**. Cooks are threads, the fridge is shared memory. Two cooks both seeing one egg left and both planning an omelette is check-then-act. A lock is a key to the fridge: safe, but cooks queue. CAS is grabbing the egg only if it is still there, and picking something else if not. A deadlock is two cooks each holding the pan the other one needs. A thread pool is a fixed kitchen staff working through an order rail (the blocking queue).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An optimistic update `UPDATE seats SET holder = ?, version = 8 WHERE id = ? AND version = 7` reports 0 rows affected. What does that most likely mean?"
+  options={['The database is down', 'Another transaction changed the row first, so this request must retry or fail', 'A row lock is still held and the update will apply later on its own', 'The transaction isolation level is too high']}
+  answer={1}
+  explain="The version no longer matches because someone else won. Optimistic locking detects the conflict at write time instead of blocking at read time."
+/>
+
+<Quiz
+  q="Producers add jobs faster than consumers can process them, using an unbounded queue. What happens over time?"
+  options={['Producers block automatically', 'Consumers speed up to match', 'Jobs are dropped silently', 'The queue grows until memory runs out; a bounded BlockingQueue would apply backpressure']}
+  answer={3}
+  explain="An unbounded queue hides overload until the heap is exhausted. A bounded queue makes `put` block or reject, which pushes back on producers."
+/>
 
 ## Interview questions
 

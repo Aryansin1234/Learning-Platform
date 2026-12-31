@@ -108,14 +108,14 @@ sequenceDiagram
     { id: 's3', label: 'App server 3', sub: 'failing /healthz', x: 84, y: 86, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'dns', label: 'resolve example.com', detail: 'The browser asks DNS for the IP of example.com. DNS returns the load balancer address, never a backend IP.' },
-    { from: 'dns', to: 'client', label: 'A 203.0.113.10', detail: 'The answer is cached for its TTL. Cloud LBs return several IPs, one per availability zone.' },
-    { from: 'client', to: 'lb', label: 'TLS handshake + GET /cart', detail: 'The browser opens a TLS connection to the LB. The LB holds the certificate and decrypts the request.' },
-    { from: 'lb', to: 's3', label: 'GET /healthz → timeout', tone: 'bad', detail: 'Health checks run all the time in the background. Server 3 failed three probes in a row, so it is out of the pool.' },
-    { from: 'lb', to: 'lb', label: 'pick: least connections', detail: 'Only servers 1 and 2 are eligible. Server 2 has fewer open connections, so the algorithm picks it.' },
-    { from: 'lb', to: 's2', label: 'GET /cart + X-Forwarded-For', detail: 'The LB forwards the request over a pooled connection, adding X-Forwarded-For so the app sees the real client IP.' },
-    { from: 's2', to: 'lb', label: '200 OK', tone: 'ok', detail: 'Server 2 answers. It never talks to the client directly.' },
-    { from: 'lb', to: 'client', label: '200 OK (encrypted)', tone: 'ok', detail: 'The LB re-encrypts the response on the client’s TLS session. To the user, example.com is one machine.' },
+    { phase: 'DNS', from: 'client', to: 'dns', label: 'resolve example.com', ms: 10, detail: 'The browser asks DNS for the IP of example.com. DNS returns the load balancer address, never a backend IP.' },
+    { from: 'dns', to: 'client', label: 'A 203.0.113.10', ms: 10, state: { client: 'LB IP cached' }, detail: 'The answer is cached for its TTL. Cloud LBs return several IPs, one per availability zone.' },
+    { from: 'client', to: 'lb', label: 'TLS handshake + GET /cart', ms: 50, state: { lb: 'TLS terminated' }, detail: 'The browser opens a TLS connection to the LB. The LB holds the certificate and decrypts the request.' },
+    { phase: 'Pick backend', from: 'lb', to: 's3', label: 'GET /healthz → timeout', tone: 'bad', ms: 0, state: { s3: 'out of pool' }, detail: 'Health checks run all the time in the background. Server 3 failed three probes in a row, so it is out of the pool.' },
+    { from: 'lb', to: 'lb', label: 'pick: least connections', ms: 1, state: { lb: 'picked server 2' }, detail: 'Only servers 1 and 2 are eligible. Server 2 has fewer open connections, so the algorithm picks it.' },
+    { phase: 'Forward', from: 'lb', to: 's2', label: 'GET /cart + X-Forwarded-For', ms: 1, detail: 'The LB forwards the request over a pooled connection, adding X-Forwarded-For so the app sees the real client IP.' },
+    { from: 's2', to: 'lb', label: '200 OK', tone: 'ok', ms: 20, detail: 'Server 2 answers. It never talks to the client directly.' },
+    { from: 'lb', to: 'client', label: '200 OK (encrypted)', tone: 'ok', ms: 10, state: { client: 'cart loaded' }, detail: 'The LB re-encrypts the response on the client’s TLS session. To the user, example.com is one machine.' },
   ]}
 />
 
@@ -216,6 +216,22 @@ In practice the lines blur: Nginx and Envoy can be all of the first three at onc
 <Callout type="analogy">
 A busy **restaurant**: the waiter (LB) seats guests (requests) at tables (servers). A broken table (unhealthy server) gets skipped. Regulars who want their usual table are sticky sessions. The head office deciding which branch you go to is the global load balancer.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Three servers sit behind a load balancer. One of them starts taking 10 times longer per request because it hits a slow disk. How do round robin and least connections compare?"
+  options={['Round robin keeps sending it a third of requests so its queue grows, while least connections shifts new requests away from it', 'Both behave the same because the server is still healthy', 'Least connections sends it more traffic because it has more open connections', 'Round robin removes it at once because health checks measure latency']}
+  answer={0}
+  explain="Slow requests pile up as open connections, which is exactly the signal least connections uses. Round robin ignores load, so a slow but passing server drags down a third of all requests."
+/>
+
+<Quiz
+  q="Health checks run every 10 s and a server is marked unhealthy after 3 consecutive failures. It crashes just after passing a check. Roughly how long does the LB keep sending it traffic?"
+  options={['About 1 second', 'About 10 seconds', 'About 30 seconds', 'About 3 minutes']}
+  answer={2}
+  explain="It takes three failed probes 10 s apart before removal. Passive checks, such as ejecting on connection errors, or shorter intervals reduce this window."
+/>
 
 ## Interview questions
 

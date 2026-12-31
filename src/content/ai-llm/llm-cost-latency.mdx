@@ -207,14 +207,14 @@ For a narrow, high-volume task (ticket classification, entity extraction, a fixe
     { id: 'meter', label: 'Usage store', sub: 'cost ledger', x: 58, y: 85, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'gw', label: 'chat request, tenant=acme', detail: 'The product sends a request tagged with tenant, feature and user IDs so cost can be attributed.' },
-    { from: 'gw', to: 'meter', label: 'check budget', detail: 'The gateway checks the tenant daily token budget and request rate. Acme has used 62 percent of today, so the request proceeds.' },
-    { from: 'gw', to: 'sc', label: 'embed + nearest neighbour', detail: 'Semantic cache lookup scoped to tenant and knowledge-base version. Best similarity is 0.81, below the 0.93 threshold, so it is a miss.' },
-    { from: 'gw', to: 'gw', label: 'router: simple FAQ intent', detail: 'A lightweight classifier labels the request as a simple product question, so it goes to the small tier first.' },
-    { from: 'gw', to: 'small', label: 'cached prefix + question', tone: 'ok', detail: 'The stable system prompt hits the provider prompt cache, so most input tokens are billed at the discounted rate and TTFT is lower.' },
-    { from: 'small', to: 'gw', label: 'streamed answer, schema valid', detail: 'The answer passes the schema and a quick confidence check, so no escalation to the frontier model is needed.' },
-    { from: 'gw', to: 'app', label: 'stream tokens to user', tone: 'ok', detail: 'Tokens stream to the product as they arrive. Perceived latency is TTFT, not total generation time.' },
-    { from: 'gw', to: 'meter', label: 'record tokens + cost', detail: 'Input, cached and output tokens and computed cost are written to the ledger by tenant and feature for dashboards, alerts and billing.' },
+    { phase: 'Admission', from: 'app', to: 'gw', label: 'chat request, tenant=acme', ms: 5, detail: 'The product sends a request tagged with tenant, feature and user IDs so cost can be attributed.' },
+    { from: 'gw', to: 'meter', label: 'check budget', ms: 3, state: { meter: 'acme: 62% of budget' }, detail: 'The gateway checks the tenant daily token budget and request rate. Acme has used 62 percent of today, so the request proceeds.' },
+    { phase: 'Cache and route', from: 'gw', to: 'sc', label: 'embed + nearest neighbour', ms: 25, state: { sc: 'miss (0.81)' }, detail: 'Semantic cache lookup scoped to tenant and knowledge-base version. Best similarity is 0.81, below the 0.93 threshold, so it is a miss.' },
+    { from: 'gw', to: 'gw', label: 'router: simple FAQ intent', ms: 10, state: { gw: 'route: small tier' }, detail: 'A lightweight classifier labels the request as a simple product question, so it goes to the small tier first.' },
+    { phase: 'Generation', from: 'gw', to: 'small', label: 'cached prefix + question', tone: 'ok', ms: 300, state: { small: 'prefix cache hit' }, detail: 'The stable system prompt hits the provider prompt cache, so most input tokens are billed at the discounted rate and TTFT is lower.' },
+    { from: 'small', to: 'gw', label: 'streamed answer, schema valid', ms: 900, detail: 'The answer passes the schema and a quick confidence check, so no escalation to the frontier model is needed.' },
+    { from: 'gw', to: 'app', label: 'stream tokens to user', tone: 'ok', ms: 5, detail: 'Tokens stream to the product as they arrive. Perceived latency is TTFT, not total generation time.' },
+    { phase: 'Metering', from: 'gw', to: 'meter', label: 'record tokens + cost', ms: 3, state: { meter: 'tokens + cost logged' }, detail: 'Input, cached and output tokens and computed cost are written to the ledger by tenant and feature for dashboards, alerts and billing.' },
   ]}
 />
 
@@ -374,6 +374,22 @@ Takeaways: caching and trimming alone more than halved the bill **without changi
 <Callout type="analogy">
 Running an LLM product is like running a **taxi company** that charges by distance. Prompt caching is keeping the engine warm between trips. Semantic caching is noticing ten people going to the same airport and handing them a printed map. Routing is sending a scooter for short trips and a limo only when asked. Batch APIs are the cheap overnight shuttle. Budgets are the fuel card limit per customer, so nobody drives the fleet across the country by accident.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="To raise the hit rate, a team lowers the semantic cache similarity threshold from 0.93 to 0.80. What is the main risk?"
+  options={['Fewer cache hits overall', 'Serving cached answers to questions that only look similar but need a different answer', 'Provider prompt cache discounts stop applying', 'Embedding latency doubles']}
+  answer={1}
+  explain="A looser threshold matches more paraphrases but also near-misses, such as a question about a different plan or region. Tune the threshold on labelled pairs and scope the cache by tenant and content version."
+/>
+
+<Quiz
+  q="A team puts the current timestamp and user name at the very top of a 3,000-token system prompt. What happens to provider prompt caching?"
+  options={['Hit rate rises because every prompt is unique', 'Nothing changes because most of the content is the same', 'Only output tokens are affected', 'Hits almost disappear, because caching matches an exact prefix and the first tokens now change every request']}
+  answer={3}
+  explain="Prompt caches key on the longest identical prefix. Put stable content first and variable content such as time, user and question at the end."
+/>
 
 ## Interview questions
 

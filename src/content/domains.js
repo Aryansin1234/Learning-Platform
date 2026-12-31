@@ -11,6 +11,13 @@ export const DOMAINS = [
     planned: [],
   },
   {
+    id: 'cs-fundamentals',
+    title: 'CS Fundamentals for Systems',
+    short: 'CS Core',
+    blurb: 'The OS and network machinery under every service: processes, memory, I/O, TCP/QUIC and Linux performance.',
+    planned: [],
+  },
+  {
     id: 'traffic-edge',
     title: 'Traffic & Edge',
     short: 'Traffic',
@@ -29,6 +36,13 @@ export const DOMAINS = [
     title: 'Communication',
     short: 'Comms',
     blurb: 'Sync calls, async messages and live connections between services and clients.',
+    planned: [],
+  },
+  {
+    id: 'frontend-mobile',
+    title: 'Frontend & Mobile Systems',
+    short: 'Frontend',
+    blurb: 'Client-side system design: rendering strategies, web performance, state and data fetching, micro-frontends and mobile apps.',
     planned: [],
   },
   {
@@ -64,6 +78,13 @@ export const DOMAINS = [
     title: 'HLD Case Studies',
     short: 'Case studies',
     blurb: 'End-to-end designs of real systems, built from the building blocks above.',
+    planned: [],
+  },
+  {
+    id: 'data-ml-platforms',
+    title: 'Data & ML Platforms',
+    short: 'Data & ML',
+    blurb: 'Pipelines, distributed compute, stream processing, feature stores, GPU training infra and recommender systems.',
     planned: [],
   },
   {

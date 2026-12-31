@@ -79,6 +79,10 @@ flowchart LR
 
 This is why long chains of synchronous calls hurt and why redundancy at every tier helps. The parallel math assumes failures are **independent**; two replicas on the same rack or the same buggy config fail together.
 
+Build a request path below. Find the weakest link, then add replicas to it and watch how much each extra copy buys.
+
+<AvailabilityCalc />
+
 ## Techniques for fault tolerance
 
 | Technique | How it helps | Example |
@@ -128,14 +132,14 @@ Step through the same failover below, the way a managed database such as Amazon 
     { id: 'standby', label: 'Standby', sub: 'AZ-b · 10.0.2.20', x: 76, y: 78, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'primary', label: 'INSERT INTO orders …', detail: 'Normal operation: the app resolved db.example to the primary and sends writes there.' },
+    { phase: 'Normal operation', from: 'app', to: 'primary', label: 'INSERT INTO orders …', state: { dns: '→ 10.0.1.20', primary: 'role: primary', standby: 'role: standby' }, detail: 'Normal operation: the app resolved db.example to the primary and sends writes there.' },
     { from: 'primary', to: 'standby', label: 'replicate WAL (sync)', detail: 'The primary ships the change to the standby in another availability zone before confirming.' },
     { from: 'standby', to: 'primary', label: 'ack', tone: 'ok', detail: 'The standby has the change on disk, so no committed write can be lost if the primary dies now.' },
     { from: 'primary', to: 'app', label: 'COMMIT OK', tone: 'ok', detail: 'Only now does the app see success.' },
-    { from: 'mon', to: 'primary', label: 'health probe → no reply', tone: 'bad', detail: 'AZ-a has an outage. The monitor misses several probes in a row and declares the primary dead. A single miss is not enough, to avoid flapping.' },
-    { from: 'mon', to: 'standby', label: 'promote to primary', detail: 'The standby finishes applying any received WAL, leaves recovery mode and starts accepting writes.' },
-    { from: 'mon', to: 'dns', label: 'db.example → 10.0.2.20', detail: 'The endpoint record is flipped to the new primary. The name the app uses never changes.' },
-    { from: 'app', to: 'dns', label: 'resolve db.example', tone: 'warn', detail: 'Old connections broke with errors. The pool reconnects, which forces a fresh DNS lookup.' },
+    { phase: 'Detection', from: 'mon', to: 'primary', label: 'health probe → no reply', tone: 'bad', state: { primary: 'unreachable', mon: '3 probes missed' }, detail: 'AZ-a has an outage. The monitor misses several probes in a row and declares the primary dead. A single miss is not enough, to avoid flapping.' },
+    { phase: 'Failover', from: 'mon', to: 'standby', label: 'promote to primary', state: { standby: 'role: primary', mon: null }, detail: 'The standby finishes applying any received WAL, leaves recovery mode and starts accepting writes.' },
+    { from: 'mon', to: 'dns', label: 'db.example → 10.0.2.20', state: { dns: '→ 10.0.2.20' }, detail: 'The endpoint record is flipped to the new primary. The name the app uses never changes.' },
+    { phase: 'Recovery', from: 'app', to: 'dns', label: 'resolve db.example', tone: 'warn', detail: 'Old connections broke with errors. The pool reconnects, which forces a fresh DNS lookup.' },
     { from: 'dns', to: 'app', label: 'A 10.0.2.20', detail: 'The short TTL means the app gets the new address within seconds. A typical RDS Multi-AZ failover takes about one to two minutes end to end.' },
     { from: 'app', to: 'standby', label: 'retry INSERT (idempotent)', tone: 'ok', detail: 'The app retries the failed request with an idempotency key, so a write that may have landed is not applied twice.' },
   ]}
@@ -227,6 +231,22 @@ stateDiagram-v2
 <Callout type="analogy">
 A **car with multiple braking systems**. If the main hydraulic brakes fail, the second circuit still stops the car, and the handbrake is a last resort. The dashboard warning light is your monitoring. You do not stop driving because one circuit failed; you keep going safely and fix it later.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Two database replicas, each 99.9% available, run in the same rack on the same power feed. Why is the real availability lower than 99.9999%?"
+  options={['Replication lag lowers availability', 'Their failures are not independent: one rack or power event takes both down', 'Two replicas always cause split brain', 'The formula only works for three or more replicas']}
+  answer={1}
+  explain="The parallel formula assumes independent failures. Shared racks, zones, config pushes or bugs are correlated failures, so spread replicas across failure domains."
+/>
+
+<Quiz
+  q="A client times out on an INSERT during a failover. What makes the retry safe?"
+  options={['A longer timeout', 'An idempotency key so a write that already landed is not applied twice', 'Retrying immediately in a tight loop', 'Switching to eventual consistency']}
+  answer={1}
+  explain="A timeout does not tell you whether the write happened. An idempotency key lets the server recognise the retry and return the original result."
+/>
 
 ## Interview questions
 

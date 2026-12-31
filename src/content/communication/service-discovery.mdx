@@ -146,16 +146,16 @@ The same lifecycle happens in every registry. Here it is with Consul; in Kuberne
     { id: 'pay2', label: 'payment-2', sub: '10.0.2.7:8080 (new)', x: 86, y: 84, kind: 'service' },
   ]}
   steps={[
-    { from: 'pay2', to: 'consul', label: 'PUT /v1/agent/service/register', detail: 'A new payment instance starts and registers with its local Consul agent: service name payment, its address and port, and an HTTP health check every 10 s.' },
+    { phase: 'Register', from: 'pay2', to: 'consul', label: 'PUT /v1/agent/service/register', state: { pay2: 'registered, unchecked' }, detail: 'A new payment instance starts and registers with its local Consul agent: service name payment, its address and port, and an HTTP health check every 10 s.' },
     { from: 'consul', to: 'pay2', label: 'GET /health', detail: 'The agent runs the check. Until it passes, the instance is registered but not returned to callers asking for healthy instances.' },
-    { from: 'pay2', to: 'consul', label: '200 OK -> passing', tone: 'ok', detail: 'The check passes. The agent syncs the status to the Consul servers, and payment-2 is now in the healthy set.' },
-    { from: 'order', to: 'consul', label: 'GET /v1/health/service/payment?passing', detail: 'The order service asks for healthy payment instances (or resolves payment.service.consul over DNS). It caches the answer and keeps a blocking query open for changes.' },
-    { from: 'consul', to: 'order', label: '[10.0.1.5, 10.0.2.7]', tone: 'ok', detail: 'Both instances are healthy. The caller balances requests between them itself: this is client-side discovery.' },
+    { from: 'pay2', to: 'consul', label: '200 OK -> passing', tone: 'ok', state: { pay2: 'passing' }, detail: 'The check passes. The agent syncs the status to the Consul servers, and payment-2 is now in the healthy set.' },
+    { phase: 'Discover', from: 'order', to: 'consul', label: 'GET /v1/health/service/payment?passing', detail: 'The order service asks for healthy payment instances (or resolves payment.service.consul over DNS). It caches the answer and keeps a blocking query open for changes.' },
+    { from: 'consul', to: 'order', label: '[10.0.1.5, 10.0.2.7]', tone: 'ok', state: { order: 'cache: 2 instances' }, detail: 'Both instances are healthy. The caller balances requests between them itself: this is client-side discovery.' },
     { from: 'order', to: 'pay2', label: 'POST /charge', detail: 'Round robin picks payment-2 for this request. The caller connects directly; the registry is not on the request path.' },
     { from: 'pay2', to: 'order', label: '200 OK', tone: 'ok', detail: 'The new instance is serving real traffic seconds after it started.' },
-    { from: 'consul', to: 'pay1', label: 'GET /health -> timeout', tone: 'bad', detail: 'The payment-1 process has crashed. Its health check times out and the agent marks the service critical.' },
+    { phase: 'Failure', from: 'consul', to: 'pay1', label: 'GET /health -> timeout', tone: 'bad', state: { pay1: 'critical' }, detail: 'The payment-1 process has crashed. Its health check times out and the agent marks the service critical.' },
     { from: 'consul', to: 'consul', label: 'payment-1 critical: filtered out', tone: 'warn', detail: 'Critical instances are no longer returned by passing queries. If it stays critical past DeregisterCriticalServiceAfter, it is removed from the catalog entirely.' },
-    { from: 'consul', to: 'order', label: 'blocking query: [10.0.2.7]', tone: 'ok', detail: 'The open blocking query returns right away with the new list, so the caller stops sending to the dead instance. Retries cover requests that were in flight during the gap.' },
+    { from: 'consul', to: 'order', label: 'blocking query: [10.0.2.7]', tone: 'ok', state: { order: 'cache: 1 instance' }, detail: 'The open blocking query returns right away with the new list, so the caller stops sending to the dead instance. Retries cover requests that were in flight during the gap.' },
   ]}
 />
 
@@ -217,6 +217,22 @@ The same lifecycle happens in every registry. Here it is with Consul; in Kuberne
 <Callout type="analogy">
 A **phone directory that updates itself**. Instead of memorising a friend's number (hard-coded IP), you look them up by name. When they change numbers (new instance), the directory updates. If they stop answering (failed health check), the directory removes them so you do not waste a call.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Consul checks payment instances every 10 s. Caller B resolves payment.service.consul over DNS and caches answers for 30 s. In the worst case, roughly how long can B keep sending traffic to an instance that just crashed?"
+  options={['About 10 seconds', 'About 40 seconds', 'About 30 seconds', 'Forever, DNS never updates']}
+  answer={1}
+  explain="Up to 10 s to detect the failure, plus up to 30 s of a stale cached answer. Blocking queries or watches push changes immediately, and client retries cover the gap."
+/>
+
+<Quiz
+  q="In Kubernetes, a pod’s readiness probe starts failing while its liveness probe still passes. What happens?"
+  options={['The pod is restarted at once', 'The pod is deleted and rescheduled on another node', 'Nothing until the liveness probe also fails', 'The pod is removed from the Service endpoints so it gets no new traffic, but it keeps running']}
+  answer={3}
+  explain="Readiness controls membership in EndpointSlices, while liveness controls restarts. This lets a pod that is warming up or overloaded step out of rotation without being killed."
+/>
 
 ## Interview questions
 

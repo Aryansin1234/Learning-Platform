@@ -192,14 +192,14 @@ The in-cluster mechanics of each wave are covered in [Progressive Delivery](#/de
     { id: 'all', label: 'Waves 2-4', sub: 'regions in order', x: 84, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'dev', to: 'mq', label: 'approved PR enqueued', detail: 'The change is about 150 lines, reviewed by a code owner, with the new behaviour behind a release flag that is off.' },
-    { from: 'mq', to: 'mq', label: 'test on top of 3 changes ahead', tone: 'ok', detail: 'The queue runs CI for trunk plus everything ahead of this change, so it lands only if trunk will still be green afterwards.' },
-    { from: 'mq', to: 'build', label: 'land on trunk, build', detail: 'Only targets affected by the change are rebuilt, using a remote build cache. The artifact is signed with provenance.' },
-    { from: 'build', to: 'reg', label: 'push immutable artifact', detail: 'This exact artifact will be deployed everywhere. Nothing is rebuilt per environment.' },
-    { from: 'reg', to: 'dog', label: 'deploy to employees', detail: 'Employees use the new build first. Crash rates, error rates and internal bug reports are watched during a bake period.' },
-    { from: 'reg', to: 'can', label: 'deploy to one production cell', tone: 'ok', detail: 'A small share of real customers. Automated canary analysis passes and alarms stay quiet through the bake time.' },
-    { from: 'reg', to: 'all', label: 'waves across regions', detail: 'Region by region, never two failover partners together, with growing bake times and an automatic halt on any alarm.' },
-    { from: 'dev', to: 'dev', label: 'later: flip the flag', tone: 'ok', detail: 'The code is now everywhere but dark. The feature itself is released separately, by flag, to 1% of users and up.' },
+    { phase: 'Integrate', from: 'dev', to: 'mq', label: 'approved PR enqueued', state: { mq: 'queued behind 3' }, detail: 'The change is about 150 lines, reviewed by a code owner, with the new behaviour behind a release flag that is off.' },
+    { from: 'mq', to: 'mq', label: 'test on top of 3 changes ahead', tone: 'ok', state: { mq: 'speculative CI green' }, detail: 'The queue runs CI for trunk plus everything ahead of this change, so it lands only if trunk will still be green afterwards.' },
+    { phase: 'Build', from: 'mq', to: 'build', label: 'land on trunk, build', detail: 'Only targets affected by the change are rebuilt, using a remote build cache. The artifact is signed with provenance.' },
+    { from: 'build', to: 'reg', label: 'push immutable artifact', state: { reg: '2026.12.31-3 signed' }, detail: 'This exact artifact will be deployed everywhere. Nothing is rebuilt per environment.' },
+    { phase: 'Waves', from: 'reg', to: 'dog', label: 'deploy to employees', state: { dog: 'baking' }, detail: 'Employees use the new build first. Crash rates, error rates and internal bug reports are watched during a bake period.' },
+    { from: 'reg', to: 'can', label: 'deploy to one production cell', tone: 'ok', state: { dog: 'done', can: 'analysis passed' }, detail: 'A small share of real customers. Automated canary analysis passes and alarms stay quiet through the bake time.' },
+    { from: 'reg', to: 'all', label: 'waves across regions', state: { all: 'region by region' }, detail: 'Region by region, never two failover partners together, with growing bake times and an automatic halt on any alarm.' },
+    { phase: 'Release', from: 'dev', to: 'dev', label: 'later: flip the flag', tone: 'ok', state: { dev: 'flag on for 1%' }, detail: 'The code is now everywhere but dark. The feature itself is released separately, by flag, to 1% of users and up.' },
   ]}
 />
 
@@ -337,6 +337,22 @@ Many services combine them: a CalVer or build number for humans, plus the commit
 <Callout type="analogy">
 Release engineering at scale is like running a **busy railway**. Trunk is the main line: trains must never collide, so the **merge queue** is the signalling system that only lets a train onto the line when the track ahead is clear. **Release trains** leave on timetable, full or not. **Cells and regions** are separate branch lines, so a derailment on one does not stop the whole network. New rolling stock runs on a quiet branch line first (canary wave) before entering the busiest routes. And on the biggest holiday weekends, the railway freezes maintenance work, because that is when a breakdown hurts most.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A merge queue tests each change on top of the changes ahead of it. Change 2 of 5 fails. What happens to changes 3 to 5?"
+  options={['They merge anyway, since their own tests passed', 'They are removed from the queue and must be re-approved', 'They are re-tested without change 2, because their earlier results assumed it would land', 'Trunk is reverted to before change 1']}
+  answer={2}
+  explain="Speculative runs for later changes included change 2. Once it is ejected, those results no longer describe the trunk that would exist, so the queue rebuilds them."
+/>
+
+<Quiz
+  q="Why separate deploying code everywhere, dark, from releasing the feature with a flag?"
+  options={['A rollout problem and a feature problem can be found and undone independently, and the feature can be turned off without a redeploy', 'It makes builds faster', 'It removes the need for tests', 'Flags make binaries smaller']}
+  answer={0}
+  explain="If errors appear during the deploy waves, the cause is the binary, not the feature. Later, the feature can be ramped and killed in seconds without touching the deploy pipeline."
+/>
 
 ## Interview questions
 

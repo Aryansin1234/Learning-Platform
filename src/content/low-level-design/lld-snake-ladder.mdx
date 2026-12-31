@@ -216,14 +216,14 @@ sequenceDiagram
     { id: 'ui', label: 'ConsolePrinter', sub: 'GameListener', x: 70, y: 84, kind: 'client' },
   ]}
   steps={[
-    { from: 'game', to: 'dice', label: 'roll() for Asha at 34', detail: 'The game peeks at the front of the turn queue: Asha, at cell 34. It asks the injected dice for a roll.' },
-    { from: 'dice', to: 'game', label: '6', detail: 'With a seeded Random the sequence is fixed, so this exact game can be replayed in a test.' },
-    { from: 'game', to: 'turn', label: 'forfeit(6, streak=1)?', detail: 'Three sixes in a row forfeits the turn. This is only the first six, so the move goes ahead.' },
+    { phase: 'Roll', from: 'game', to: 'dice', label: 'roll() for Asha at 34', state: { game: 'Asha at 34' }, detail: 'The game peeks at the front of the turn queue: Asha, at cell 34. It asks the injected dice for a roll.' },
+    { from: 'dice', to: 'game', label: '6', state: { dice: 'rolled 6' }, detail: 'With a seeded Random the sequence is fixed, so this exact game can be replayed in a test.' },
+    { phase: 'Rules', from: 'game', to: 'turn', label: 'forfeit(6, streak=1)?', state: { turn: 'six streak 1' }, detail: 'Three sixes in a row forfeits the turn. This is only the first six, so the move goes ahead.' },
     { from: 'game', to: 'move', label: 'target(34, 6, 100) = 40', detail: 'The move rule handles overshoot. 40 is within the board, so the target is simply position plus roll.' },
     { from: 'game', to: 'board', label: 'resolve(40)', detail: 'Cell 40 is the bottom of a ladder to 59. Board validation guaranteed there is no chain, so one lookup is enough.' },
-    { from: 'board', to: 'game', label: '59 via ladder', tone: 'ok', detail: 'The game updates its positions map. The Player object is not mutated.' },
-    { from: 'game', to: 'ui', label: 'onMove(Asha 6: 34 to 40, ladder to 59)', detail: 'Listeners print the move or record it for replay. The game does not know how output is shown.' },
-    { from: 'game', to: 'turn', label: 'rollAgain(6, streak=1) = true', tone: 'ok', detail: 'A six earns another roll, so Asha stays at the front of the queue and the streak becomes 2. On a non-six she would move to the back and the streak would reset.' },
+    { from: 'board', to: 'game', label: '59 via ladder', tone: 'ok', state: { game: 'Asha at 59' }, detail: 'The game updates its positions map. The Player object is not mutated.' },
+    { phase: 'Next turn', from: 'game', to: 'ui', label: 'onMove(Asha 6: 34 to 40, ladder to 59)', detail: 'Listeners print the move or record it for replay. The game does not know how output is shown.' },
+    { from: 'game', to: 'turn', label: 'rollAgain(6, streak=1) = true', tone: 'ok', state: { turn: 'streak 2 · roll again' }, detail: 'A six earns another roll, so Asha stays at the front of the queue and the streak becomes 2. On a non-six she would move to the back and the streak would reset.' },
   ]}
 />
 
@@ -628,6 +628,22 @@ This is a machine-coding problem, so working code matters more than diagrams. Sp
 <Callout type="analogy">
 A **board game night with a strict referee**. The board printed on cardboard never changes (immutable `Board`). The referee (`Game`) holds the scoresheet with everyone's position, calls out whose turn it is, and reads the house rules card (`MoveRule`, `TurnRule`) when something unusual happens. The die can be swapped for a loaded practice die when teaching kids (`FixedDice` in tests). Players only roll; they never move their own tokens.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="On a 100 cell board with ExactFinishRule, Asha is on cell 97 and rolls a 5. Where does she end the move?"
+  options={['On 100, the move is capped', 'On 98, bounced back by 2', 'She stays on 97', 'On 2, wrapping around the board']}
+  answer={2}
+  explain="Exact finish means an overshoot is not allowed, so the position does not change. Bouncing back is the behaviour of BounceBackRule."
+/>
+
+<Quiz
+  q="The house rules change to rolling two dice and summing them. Which design lets this happen without touching Game?"
+  options={['A MultiDice that implements Dice and sums other Dice (a light Composite)', 'Making Dice a Singleton', 'Adding a boolean twoDice flag to Game', 'Subclassing Game as TwoDiceGame']}
+  answer={0}
+  explain="Game depends only on the Dice interface. A composite dice is just another implementation, so the turn loop stays closed for modification."
+/>
 
 ## Interview questions
 

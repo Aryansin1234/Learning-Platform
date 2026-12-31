@@ -175,16 +175,16 @@ Watch the push path for one post from an author with a few thousand followers:
     { id: 'redis', label: 'Redis cluster', sub: 'feed sorted sets', x: 91, y: 82, kind: 'cache' },
   ]}
   steps={[
-    { from: 'client', to: 'post', label: 'POST /v1/posts', detail: 'The photo was already uploaded to S3 with a pre-signed URL, so the request carries only text and the media ID, plus an idempotency key.' },
-    { from: 'post', to: 'cass', label: 'INSERT posts id=1873...848', detail: 'The post gets a time-sortable Snowflake ID and is written to the posts table and the posts-by-author table. This is the durable source of truth.' },
+    { phase: 'Write', from: 'client', to: 'post', label: 'POST /v1/posts', detail: 'The photo was already uploaded to S3 with a pre-signed URL, so the request carries only text and the media ID, plus an idempotency key.' },
+    { from: 'post', to: 'cass', label: 'INSERT posts id=1873...848', state: { cass: 'post 1873…848 saved' }, detail: 'The post gets a time-sortable Snowflake ID and is written to the posts table and the posts-by-author table. This is the durable source of truth.' },
     { from: 'post', to: 'kafka', label: 'produce post.created key=42', detail: 'An event with post ID, author ID and timestamp is published. Keying by author keeps one author’s events in order on one partition.' },
-    { from: 'post', to: 'client', label: '201 Created', tone: 'ok', detail: 'The author gets a response right away. Fan-out happens in the background, so posting stays fast no matter how many followers there are.' },
-    { from: 'kafka', to: 'fanout', label: 'consume post.created', detail: 'A fan-out worker in the consumer group picks up the event.' },
-    { from: 'fanout', to: 'fanout', label: '3,200 followers: push', detail: 'The author is under the celebrity threshold, so this post is pushed. A celebrity post would stop here and be pulled at read time instead.' },
-    { from: 'fanout', to: 'graph', label: 'GET /followers/42?active=true', detail: 'The worker pages through the author’s active followers in batches. Inactive users are skipped to save writes.' },
+    { from: 'post', to: 'client', label: '201 Created', tone: 'ok', state: { client: 'posted' }, detail: 'The author gets a response right away. Fan-out happens in the background, so posting stays fast no matter how many followers there are.' },
+    { phase: 'Plan', from: 'kafka', to: 'fanout', label: 'consume post.created', detail: 'A fan-out worker in the consumer group picks up the event.' },
+    { from: 'fanout', to: 'fanout', label: '3,200 followers: push', state: { fanout: 'mode: push' }, detail: 'The author is under the celebrity threshold, so this post is pushed. A celebrity post would stop here and be pulled at read time instead.' },
+    { phase: 'Fan-out', from: 'fanout', to: 'graph', label: 'GET /followers/42?active=true', detail: 'The worker pages through the author’s active followers in batches. Inactive users are skipped to save writes.' },
     { from: 'graph', to: 'fanout', label: '3,200 follower IDs', detail: 'Batches of a few thousand IDs come back. Each batch can be handled by a different worker in parallel.' },
-    { from: 'fanout', to: 'redis', label: 'ZADD feed:777 1767117731 1873...848', detail: 'For each follower the post ID is added to their sorted set, scored by time. Commands are pipelined per Redis shard.' },
-    { from: 'fanout', to: 'redis', label: 'ZREMRANGEBYRANK feed:777 0 -301', tone: 'ok', detail: 'Each feed is trimmed to its newest 300 entries so memory stays bounded. Older history comes from the database on deep scroll.' },
+    { from: 'fanout', to: 'redis', label: 'ZADD feed:777 1767117731 1873...848', state: { redis: 'feed:777 +1 post' }, detail: 'For each follower the post ID is added to their sorted set, scored by time. Commands are pipelined per Redis shard.' },
+    { from: 'fanout', to: 'redis', label: 'ZREMRANGEBYRANK feed:777 0 -301', tone: 'ok', state: { redis: 'feed:777 ≤ 300 IDs' }, detail: 'Each feed is trimmed to its newest 300 entries so memory stays bounded. Older history comes from the database on deep scroll.' },
   ]}
 />
 
@@ -205,16 +205,16 @@ The read path assembles candidates from two sources, ranks them and then turns I
     { id: 'cdn', label: 'CDN', sub: 'images', x: 88, y: 78, kind: 'edge' },
   ]}
   steps={[
-    { from: 'client', to: 'feed', label: 'GET /v1/feed?limit=20', detail: 'The app opens and asks for the first page. There is no cursor, so this is the top of the feed.' },
-    { from: 'feed', to: 'redis', label: 'ZREVRANGE feed:777 0 199', detail: 'Read the newest 200 pushed post IDs with their scores from this user’s sorted set. One shard, one round trip.' },
-    { from: 'redis', to: 'feed', label: '200 post IDs + scores', tone: 'ok', detail: 'These are all posts from normal authors the user follows, already in time order.' },
-    { from: 'feed', to: 'posts', label: 'latest posts of 12 celebrities', detail: 'The user follows 12 accounts above the threshold. Their recent posts are fetched from the posts-by-author table, which is heavily cached because millions of readers ask for the same rows.' },
-    { from: 'posts', to: 'feed', label: '35 celebrity post IDs', detail: 'The celebrity posts are merged with the pushed ones to form about 235 candidates. Already-seen posts are filtered out.' },
-    { from: 'feed', to: 'rank', label: 'score 235 candidates', detail: 'The ranker scores each candidate using features like author affinity, post age, predicted like and comment probability. It returns the top 20 and the score to resume from.' },
-    { from: 'feed', to: 'objs', label: 'MGET post:... user:... x20', detail: 'Hydration: one multi-get fetches post bodies, author names, avatars and counters for just the 20 posts on this page.' },
-    { from: 'objs', to: 'feed', label: '20 posts + authors + counts', detail: 'Cache misses fall through to Cassandra and the user store, then refill the cache. Deleted or now-private posts are dropped here.' },
-    { from: 'feed', to: 'client', label: '200 OK items + nextCursor', tone: 'ok', detail: 'The response contains CDN URLs for media, never the media bytes, plus an opaque cursor for the next page.' },
-    { from: 'client', to: 'cdn', label: 'GET /img/m_8812_1080.jpg', tone: 'ok', detail: 'The app loads images straight from the nearest CDN edge, choosing the variant that fits the screen width.' },
+    { phase: 'Candidates', from: 'client', to: 'feed', label: 'GET /v1/feed?limit=20', ms: 40, detail: 'The app opens and asks for the first page. There is no cursor, so this is the top of the feed.' },
+    { from: 'feed', to: 'redis', label: 'ZREVRANGE feed:777 0 199', ms: 0.5, detail: 'Read the newest 200 pushed post IDs with their scores from this user’s sorted set. One shard, one round trip.' },
+    { from: 'redis', to: 'feed', label: '200 post IDs + scores', tone: 'ok', ms: 0.5, state: { feed: '200 candidates' }, detail: 'These are all posts from normal authors the user follows, already in time order.' },
+    { from: 'feed', to: 'posts', label: 'latest posts of 12 celebrities', ms: 1, detail: 'The user follows 12 accounts above the threshold. Their recent posts are fetched from the posts-by-author table, which is heavily cached because millions of readers ask for the same rows.' },
+    { from: 'posts', to: 'feed', label: '35 celebrity post IDs', ms: 3, state: { feed: '235 candidates' }, detail: 'The celebrity posts are merged with the pushed ones to form about 235 candidates. Already-seen posts are filtered out.' },
+    { phase: 'Ranking', from: 'feed', to: 'rank', label: 'score 235 candidates', ms: 20, state: { feed: 'top 20 ranked' }, detail: 'The ranker scores each candidate using features like author affinity, post age, predicted like and comment probability. It returns the top 20 and the score to resume from.' },
+    { phase: 'Hydration', from: 'feed', to: 'objs', label: 'MGET post:... user:... x20', ms: 0.5, detail: 'Hydration: one multi-get fetches post bodies, author names, avatars and counters for just the 20 posts on this page.' },
+    { from: 'objs', to: 'feed', label: '20 posts + authors + counts', ms: 1, state: { feed: '20 items hydrated' }, detail: 'Cache misses fall through to Cassandra and the user store, then refill the cache. Deleted or now-private posts are dropped here.' },
+    { from: 'feed', to: 'client', label: '200 OK items + nextCursor', tone: 'ok', ms: 40, state: { client: 'page 1 + cursor' }, detail: 'The response contains CDN URLs for media, never the media bytes, plus an opaque cursor for the next page.' },
+    { from: 'client', to: 'cdn', label: 'GET /img/m_8812_1080.jpg', tone: 'ok', ms: 20, detail: 'The app loads images straight from the nearest CDN edge, choosing the variant that fits the screen width.' },
   ]}
 />
 
@@ -349,6 +349,22 @@ next page = items with (score, id) strictly less than (1767116900, 1873449990000
 <Callout type="analogy">
 A **newspaper delivery service**. For most writers, the paper prints their article and drops a copy in every subscriber's mailbox overnight (fan-out on write). For a famous columnist with millions of readers, printing a copy per reader is too slow, so readers pick up that column at the newsstand when they want it (fan-out on read). Your morning bundle is the mailbox plus a stop at the newsstand, sorted by an editor who knows what you like (ranking).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="300 million daily users each have a cached feed of 300 post IDs with scores, about 16 bytes per entry, and sorted-set overhead roughly doubles that. About how much Redis memory is needed?"
+  options={['About 30 GB', 'About 300 GB', 'About 3 TB', 'About 30 TB']}
+  answer={2}
+  explain="300M × 300 × 16 bytes is about 1.4 TB, doubled to roughly 3 TB before replicas. Storing IDs instead of full posts is what keeps this affordable."
+/>
+
+<Quiz
+  q="Why does the post service return 201 Created before any follower feed is updated?"
+  options={['So posting latency stays constant regardless of follower count, with fan-out running asynchronously from Kafka', 'Because Redis is read-only for the post service', 'To give moderation time to delete the post', 'Because Cassandra writes are asynchronous']}
+  answer={0}
+  explain="Fan-out to thousands of feeds can take seconds. Decoupling it through a durable event keeps the write path fast and lets fan-out retry independently."
+/>
 
 ## Interview questions
 

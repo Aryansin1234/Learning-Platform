@@ -94,15 +94,15 @@ Why it matters: **file bytes never pass through your API servers**. Your app onl
     { id: 'worker', label: 'Thumbnail worker', sub: 'container', x: 89, y: 84, kind: 'worker' },
   ]}
   steps={[
-    { from: 'browser', to: 'api', label: 'POST /uploads (cat.jpg, image/jpeg)', detail: 'The signed-in user asks to upload a photo. The API checks auth, file type and size limits first.' },
-    { from: 'api', to: 'db', label: "INSERT media ... status='pending'", detail: 'The API reserves a record with a server-chosen key, uploads/u42/7c9e.jpg, so the client cannot pick or overwrite arbitrary paths.' },
-    { from: 'api', to: 'browser', label: '200 presigned PUT URL (15 min)', detail: 'The API signs a PUT for exactly that key and content type, valid for 15 minutes. Signing is a local computation; S3 is not called.' },
-    { from: 'browser', to: 's3', label: 'PUT /uploads/u42/7c9e.jpg?X-Amz-...', detail: 'The browser uploads the bytes straight to S3. The bucket CORS policy must allow PUT from the site origin. Large files would use presigned multipart parts instead.' },
-    { from: 's3', to: 'browser', label: '200 OK ETag', tone: 'ok', detail: 'S3 verifies the signature and expiry and stores the object. Thanks to strong consistency it is readable immediately.' },
-    { from: 's3', to: 'queue', label: 's3:ObjectCreated:Put event', detail: 'An event notification on the uploads/ prefix sends the bucket and key to SQS. Delivery is at least once, so the worker must be idempotent.' },
-    { from: 'queue', to: 'worker', label: 'ReceiveMessage', detail: 'A worker picks up the event. If it crashes, the message becomes visible again after the visibility timeout.' },
-    { from: 'worker', to: 's3', label: 'GET original, PUT thumbs/7c9e_256.jpg', detail: 'The worker downloads the original, resizes it and writes the thumbnail under a different prefix so it does not trigger itself again.' },
-    { from: 'worker', to: 'db', label: "UPDATE media SET status='ready' ...", tone: 'ok', detail: 'Size, dimensions and thumbnail key are saved. The app now lists the photo from the database, never by listing the bucket, and serves it through the CDN.' },
+    { phase: 'Authorise', from: 'browser', to: 'api', label: 'POST /uploads (cat.jpg, image/jpeg)', ms: 30, detail: 'The signed-in user asks to upload a photo. The API checks auth, file type and size limits first.' },
+    { from: 'api', to: 'db', label: "INSERT media ... status='pending'", ms: 3, state: { db: '7c9e pending' }, detail: 'The API reserves a record with a server-chosen key, uploads/u42/7c9e.jpg, so the client cannot pick or overwrite arbitrary paths.' },
+    { from: 'api', to: 'browser', label: '200 presigned PUT URL (15 min)', ms: 30, state: { browser: 'URL valid 15 min' }, detail: 'The API signs a PUT for exactly that key and content type, valid for 15 minutes. Signing is a local computation; S3 is not called.' },
+    { phase: 'Upload', from: 'browser', to: 's3', label: 'PUT /uploads/u42/7c9e.jpg?X-Amz-...', ms: 400, detail: 'The browser uploads the bytes straight to S3. The bucket CORS policy must allow PUT from the site origin. Large files would use presigned multipart parts instead.' },
+    { from: 's3', to: 'browser', label: '200 OK ETag', tone: 'ok', ms: 30, state: { s3: 'original stored', browser: null }, detail: 'S3 verifies the signature and expiry and stores the object. Thanks to strong consistency it is readable immediately.' },
+    { phase: 'Processing', from: 's3', to: 'queue', label: 's3:ObjectCreated:Put event', ms: 100, state: { queue: '1 message' }, detail: 'An event notification on the uploads/ prefix sends the bucket and key to SQS. Delivery is at least once, so the worker must be idempotent.' },
+    { from: 'queue', to: 'worker', label: 'ReceiveMessage', ms: 20, state: { queue: 'in flight (hidden)' }, detail: 'A worker picks up the event. If it crashes, the message becomes visible again after the visibility timeout.' },
+    { from: 'worker', to: 's3', label: 'GET original, PUT thumbs/7c9e_256.jpg', ms: 300, state: { s3: 'original + thumbnail' }, detail: 'The worker downloads the original, resizes it and writes the thumbnail under a different prefix so it does not trigger itself again.' },
+    { from: 'worker', to: 'db', label: "UPDATE media SET status='ready' ...", tone: 'ok', ms: 5, state: { db: '7c9e ready', queue: null }, detail: 'Size, dimensions and thumbnail key are saved. The app now lists the photo from the database, never by listing the bucket, and serves it through the CDN.' },
   ]}
 />
 
@@ -244,6 +244,22 @@ flowchart LR
 <Callout type="analogy">
 Object storage is a **giant valet warehouse**. You hand over a box and get a claim ticket (the key); you cannot open a box on the shelf and swap one item, you hand in a whole new box. The warehouse never loses anything, but it is not quick at answering "which boxes belong to Asha?", so you keep your own **ledger** (the metadata database). A **presigned URL** is a one-time pass that lets a courier drop off one specific box without being a member, and the **CDN** is a set of small local lockers holding copies of the most popular boxes.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Around what request rate on a single key prefix does S3 start returning 503 SlowDown for writes, before it scales out?"
+  options={['About 100 PUT requests per second', 'About 3,500 PUT requests per second', 'About 55,000 PUT requests per second', 'There is no per-prefix limit']}
+  answer={1}
+  explain="S3 supports at least 3,500 PUT/POST/DELETE and 5,500 GET/HEAD requests per second per prefix. Spreading keys over many prefixes raises the aggregate limit."
+/>
+
+<Quiz
+  q="A team moves 500 million 4 KB log objects from S3 Standard to Standard-IA to save money, and the bill goes up. Why?"
+  options={['Standard-IA has a higher price per GB stored', 'Standard-IA replicates objects to more regions', 'Standard-IA disables compression', 'Each IA object is billed as at least 128 KB, and every lifecycle transition is a paid request']}
+  answer={3}
+  explain="Small objects pay for 32 times their size in IA, plus per-object transition fees. Batch small files into larger archives before tiering them."
+/>
 
 ## Interview questions
 

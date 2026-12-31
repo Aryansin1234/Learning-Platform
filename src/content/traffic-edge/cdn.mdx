@@ -100,15 +100,15 @@ Here is the full path on CloudFront with Origin Shield enabled: the first user p
     { id: 'origin', label: 'Origin', sub: 'S3 / ALB us-east-1', x: 88, y: 66, kind: 'service' },
   ]}
   steps={[
-    { from: 'u1', to: 'edge', label: 'GET /img/hero.jpg', detail: 'DNS sent User A to the nearest PoP. The edge builds the cache key from host and path.' },
-    { from: 'edge', to: 'edge', label: 'cache lookup: MISS', tone: 'warn', detail: 'No copy at this PoP yet (or it expired). The edge does not go to the origin directly; it asks the shield.' },
-    { from: 'edge', to: 'shield', label: 'GET /img/hero.jpg', detail: 'All edges in the region miss to the same shield, so concurrent misses collapse into one request.' },
-    { from: 'shield', to: 'origin', label: 'GET /img/hero.jpg', tone: 'warn', detail: 'The shield has no copy either. This is the only request the origin sees for this object.' },
-    { from: 'origin', to: 'shield', label: '200 OK · Cache-Control: max-age=86400', detail: 'The origin returns the image and says it may be cached for one day.' },
-    { from: 'shield', to: 'edge', label: '200 OK (stored at shield)', detail: 'The shield keeps a copy, so other edges that miss later are served from here.' },
-    { from: 'edge', to: 'u1', label: '200 · X-Cache: Miss from cloudfront', detail: 'The edge stores its own copy and answers. User A paid the full round trip to us-east-1.' },
-    { from: 'u2', to: 'edge', label: 'GET /img/hero.jpg', detail: 'A few minutes later another user in the same area requests the same object.' },
-    { from: 'edge', to: 'u2', label: '200 · X-Cache: Hit from cloudfront', tone: 'ok', detail: 'Served from the PoP in a few milliseconds. The Age header shows how long the copy has been cached.' },
+    { phase: 'Cache miss', from: 'u1', to: 'edge', label: 'GET /img/hero.jpg', ms: 5, detail: 'DNS sent User A to the nearest PoP. The edge builds the cache key from host and path.' },
+    { from: 'edge', to: 'edge', label: 'cache lookup: MISS', tone: 'warn', ms: 1, detail: 'No copy at this PoP yet (or it expired). The edge does not go to the origin directly; it asks the shield.' },
+    { from: 'edge', to: 'shield', label: 'GET /img/hero.jpg', ms: 5, detail: 'All edges in the region miss to the same shield, so concurrent misses collapse into one request.' },
+    { phase: 'Origin fetch', from: 'shield', to: 'origin', label: 'GET /img/hero.jpg', tone: 'warn', ms: 80, detail: 'The shield has no copy either. This is the only request the origin sees for this object.' },
+    { from: 'origin', to: 'shield', label: '200 OK · Cache-Control: max-age=86400', ms: 80, detail: 'The origin returns the image and says it may be cached for one day.' },
+    { from: 'shield', to: 'edge', label: '200 OK (stored at shield)', ms: 5, state: { shield: 'hero.jpg, 1 day' }, detail: 'The shield keeps a copy, so other edges that miss later are served from here.' },
+    { from: 'edge', to: 'u1', label: '200 · X-Cache: Miss from cloudfront', ms: 5, state: { edge: 'hero.jpg cached', u1: 'got it in ~180 ms' }, detail: 'The edge stores its own copy and answers. User A paid the full round trip to us-east-1.' },
+    { phase: 'Cache hit', from: 'u2', to: 'edge', label: 'GET /img/hero.jpg', ms: 5, detail: 'A few minutes later another user in the same area requests the same object.' },
+    { from: 'edge', to: 'u2', label: '200 · X-Cache: Hit from cloudfront', tone: 'ok', ms: 5, state: { u2: 'HIT in ~10 ms' }, detail: 'Served from the PoP in a few milliseconds. The Age header shows how long the copy has been cached.' },
   ]}
 />
 
@@ -253,6 +253,22 @@ A typical stack uses all of them: CDN → load balancer → app servers, with th
 <Callout type="analogy">
 A **central warehouse vs local grocery stores**. Without a CDN, every customer drives to the one warehouse (origin) across the country. With a CDN, popular items are stocked in local stores (PoPs) in every town. If a store runs out (cache miss), it reorders from a regional distribution centre (origin shield), which reorders from the warehouse only if it is out too.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your CDN hit ratio improves from 95% to 99%. Roughly how does the request load on the origin change?"
+  options={['It drops by about 4%', 'It drops by about 20%', 'It drops by a factor of 5, from 5% to 1% of requests', 'It does not change, only latency improves']}
+  answer={2}
+  explain="The origin only sees misses. Going from 5 misses per 100 requests to 1 per 100 cuts origin traffic fivefold, which is why the last few percent of hit ratio matter so much."
+/>
+
+<Quiz
+  q="The origin starts sending `Vary: User-Agent` on every image response. What is the most likely effect on the CDN?"
+  options={['The hit ratio collapses, because each distinct User-Agent string gets its own cache entry', 'Nothing, CDNs ignore Vary', 'Images are compressed better per browser', 'Only mobile users are served from cache']}
+  answer={0}
+  explain="Vary adds the named header to the cache key, and there are thousands of User-Agent strings. Normalise the header into a few device classes or drop Vary."
+/>
 
 ## Interview questions
 

@@ -295,14 +295,14 @@ HDFS added append later with stricter single-writer semantics and **hflush** and
     { id: 'dn2', label: 'DataNode B', sub: 'other rack', x: 80, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'cache', label: 'lookup /logs/day.parquet', detail: 'The client library first checks its own cache of block locations. This is a cold read, so nothing is cached.' },
+    { phase: 'Locate', from: 'client', to: 'cache', label: 'lookup /logs/day.parquet', state: { cache: 'empty' }, detail: 'The client library first checks its own cache of block locations. This is a cold read, so nothing is cached.' },
     { from: 'client', to: 'master', label: 'getBlockLocations(0, 1 GB)', detail: 'The client asks the master for the blocks covering the byte range. One request covers eight 128 MB blocks.' },
     { from: 'master', to: 'master', label: 'resolve path in RAM', detail: 'The master walks the in-memory namespace, checks permissions, and maps the file to its block ids and the live replicas of each, sorted by network distance from the client.' },
-    { from: 'master', to: 'client', label: 'blocks + replica lists', tone: 'ok', detail: 'The answer is cached in the client. The master is now out of the picture for the data transfer. Note the edit log is not touched: reads change no metadata.' },
-    { from: 'client', to: 'dn1', label: 'readBlock(b1)', detail: 'The client streams block 1 from the closest replica, ideally on the same node or rack. Schedulers place tasks near data to make this local.' },
+    { from: 'master', to: 'client', label: 'blocks + replica lists', tone: 'ok', state: { cache: '8 blocks located' }, detail: 'The answer is cached in the client. The master is now out of the picture for the data transfer. Note the edit log is not touched: reads change no metadata.' },
+    { phase: 'Stream', from: 'client', to: 'dn1', label: 'readBlock(b1)', detail: 'The client streams block 1 from the closest replica, ideally on the same node or rack. Schedulers place tasks near data to make this local.' },
     { from: 'dn1', to: 'client', label: 'bytes + checksums', tone: 'ok', detail: 'The DataNode sends data with checksums. The client verifies them as it reads.' },
-    { from: 'client', to: 'dn2', label: 'checksum fail, retry b1', tone: 'warn', detail: 'If a checksum fails or the node is slow, the client retries the block on another replica and reports the corrupt replica to the master.' },
-    { from: 'dn2', to: 'master', label: 'block report', detail: 'Separately, every DataNode sends heartbeats and periodic block reports. The master schedules re-replication of the corrupt block from the good copy.' },
+    { from: 'client', to: 'dn2', label: 'checksum fail, retry b1', tone: 'warn', state: { dn1: 'b1 replica corrupt' }, detail: 'If a checksum fails or the node is slow, the client retries the block on another replica and reports the corrupt replica to the master.' },
+    { phase: 'Repair', from: 'dn2', to: 'master', label: 'block report', state: { master: 're-replicate b1' }, detail: 'Separately, every DataNode sends heartbeats and periodic block reports. The master schedules re-replication of the corrupt block from the good copy.' },
   ]}
 />
 
@@ -427,6 +427,22 @@ Common policy: **write hot data replicated, convert to erasure coding when it go
 <Callout type="analogy">
 A DFS is a **giant library with one head librarian and many warehouses**. The librarian keeps the card catalog in her head (metadata in RAM): which book is split into which volumes and which warehouses hold copies. You ask her once where the volumes are, then drive to the warehouses yourself (direct reads). Each volume is kept in three warehouses, at least two in different towns (racks). Warehouses phone in every few seconds; if one goes silent for ten minutes, she orders new copies from the surviving ones. When the catalog gets too big for one librarian, the library hires one per wing (federation).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A team stores 500 million 10 KB files in HDFS. What fails first?"
+  options={['NameNode heap, because every file and block is a metadata object held in RAM', 'DataNode disk space', 'Network bandwidth between racks', 'The edit log quorum runs out of disk']}
+  answer={0}
+  explain="Metadata cost is per object, not per byte. Roughly 150 bytes per object means a billion objects need hundreds of GB of heap, so small files are packed into larger containers."
+/>
+
+<Quiz
+  q="You must store 10 PB of logical data. How much raw disk does 3x replication need, compared with Reed-Solomon RS(6,3) erasure coding?"
+  options={['30 PB vs 20 PB', '20 PB vs 15 PB', '30 PB vs 15 PB', '30 PB vs 10 PB']}
+  answer={2}
+  explain="3x replication costs 3 × 10 = 30 PB. RS(6,3) stores 9 cells per 6 data cells, a 1.5x overhead, so 15 PB, at the price of costlier reconstruction."
+/>
 
 ## Interview questions
 

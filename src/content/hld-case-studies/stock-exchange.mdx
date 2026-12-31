@@ -340,13 +340,13 @@ sequenceDiagram
     { id: 'md', label: 'Market data', sub: 'multicast', x: 90, y: 50, kind: 'queue' },
   ]}
   steps={[
-    { from: 'gw', to: 'seq', label: 'orders from many brokers', detail: 'Gateways forward risk-checked orders. The sequencer stamps each one with the next sequence number.' },
-    { from: 'seq', to: 'jr', label: 'append seq 1001 to 1005', detail: 'Each message is written to the journal and replicated before any output it causes is released.' },
-    { from: 'seq', to: 'p', label: 'deliver seq 1001 to 1005', detail: 'The primary applies messages to the books and publishes acks and market data.' },
-    { from: 'seq', to: 's', label: 'same stream to standby', detail: 'The standby applies the identical stream. Being deterministic, it reaches the identical state, but its outputs are suppressed.' },
-    { from: 'p', to: 'p', label: 'primary crashes after 1003', tone: 'bad', detail: 'Hardware failure. Heartbeats stop. Outputs for 1004 and 1005 may or may not have left the box.' },
-    { from: 's', to: 'seq', label: 'promote, last output seq 1003', tone: 'warn', detail: 'A failure detector, or an arbiter that guards against split brain, promotes the standby. It learns the last output sequence that was actually published.' },
-    { from: 's', to: 'md', label: 'resume publishing from 1004', tone: 'ok', detail: 'The new primary already computed 1004 and 1005. It publishes their outputs with the same sequence numbers, so receivers drop any duplicates they already saw.' },
+    { phase: 'Sequence', from: 'gw', to: 'seq', label: 'orders from many brokers', detail: 'Gateways forward risk-checked orders. The sequencer stamps each one with the next sequence number.' },
+    { from: 'seq', to: 'jr', label: 'append seq 1001 to 1005', state: { jr: 'journal at 1005' }, detail: 'Each message is written to the journal and replicated before any output it causes is released.' },
+    { from: 'seq', to: 'p', label: 'deliver seq 1001 to 1005', state: { p: 'applying 1001–1005' }, detail: 'The primary applies messages to the books and publishes acks and market data.' },
+    { from: 'seq', to: 's', label: 'same stream to standby', state: { s: 'applied 1005, muted' }, detail: 'The standby applies the identical stream. Being deterministic, it reaches the identical state, but its outputs are suppressed.' },
+    { phase: 'Failure', from: 'p', to: 'p', label: 'primary crashes after 1003', tone: 'bad', state: { p: 'down · out 1003' }, detail: 'Hardware failure. Heartbeats stop. Outputs for 1004 and 1005 may or may not have left the box.' },
+    { phase: 'Failover', from: 's', to: 'seq', label: 'promote, last output seq 1003', tone: 'warn', state: { s: 'primary · resume 1004' }, detail: 'A failure detector, or an arbiter that guards against split brain, promotes the standby. It learns the last output sequence that was actually published.' },
+    { from: 's', to: 'md', label: 'resume publishing from 1004', tone: 'ok', state: { md: 'published to 1005' }, detail: 'The new primary already computed 1004 and 1005. It publishes their outputs with the same sequence numbers, so receivers drop any duplicates they already saw.' },
     { from: 'gw', to: 'seq', label: 'traffic continues', tone: 'ok', detail: 'Brokers see a pause of milliseconds. No acknowledged order is lost and no trade is executed twice. A new standby is rebuilt from snapshot and journal.' },
   ]}
 />
@@ -466,6 +466,22 @@ Thousands of subscribers need the same updates at the same instant. TCP per subs
 <Callout type="analogy">
 A **deli counter with a ticket machine**. Every customer takes a numbered ticket (sequencer), and the one clerk (single-threaded engine) serves strictly in ticket order, best offer first. A second clerk behind the counter watches the same tickets and silently does the same work on a notepad (hot standby), so if the first clerk faints, the second steps forward already knowing exactly where things stand. The ticket roll itself is kept (journal), so anyone can reconstruct the whole day. Announcements are made over a loudspeaker everyone hears at once (multicast), and each announcement is numbered so you know if you missed one.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A single-threaded matching engine spends about 1 microsecond per message. Roughly what is its ceiling per instrument partition?"
+  options={['About 1,000 messages per second', 'About 100,000 messages per second', 'About 1 million messages per second', 'About 1 billion messages per second']}
+  answer={2}
+  explain="1 / 1 µs is 1 million per second. Throughput scales by partitioning symbols across engines, not by adding threads to one book."
+/>
+
+<Quiz
+  q="Why must the matching engine avoid reading the wall clock or iterating hash maps with randomized order while matching?"
+  options={['Both are too slow for microsecond latency', 'Replicas replaying the same sequenced input must reach identical state, and any nondeterminism makes standby and replay diverge', 'Regulators forbid timestamps inside the engine', 'They break UDP multicast']}
+  answer={1}
+  explain="Hot standby and journal recovery both rely on determinism. Timestamps come from the sequencer as part of the input, never from the local clock."
+/>
 
 ## Interview questions
 

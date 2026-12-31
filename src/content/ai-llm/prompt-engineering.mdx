@@ -279,15 +279,15 @@ stateDiagram-v2
     { id: 'q', label: 'Review queue', sub: 'humans', x: 90, y: 85, kind: 'queue' },
   ]}
   steps={[
-    { from: 'svc', to: 'reg', label: 'get triage_prompt@v14', detail: 'The service loads a pinned prompt version, including template, model name, temperature and output schema.' },
-    { from: 'reg', to: 'svc', label: 'template + schema + params', detail: 'The ticket text is inserted into the template inside ticket tags, separated from the instructions.' },
-    { from: 'svc', to: 'llm', label: 'messages, schema, temp 0', detail: 'The request includes the JSON schema so the API constrains output to valid shape.' },
-    { from: 'llm', to: 'svc', label: 'order_id: 88213', detail: 'The JSON is well formed and matches the schema types, but the order ID lacks the required ORD- prefix.' },
-    { from: 'svc', to: 'val', label: 'validate business rules', detail: 'Schema conformance is not enough. Code checks formats, ranges and cross-field rules.' },
-    { from: 'val', to: 'svc', label: 'order_id must start with ORD-', tone: 'warn', detail: 'Validation fails with a precise, human-readable error message.' },
-    { from: 'svc', to: 'llm', label: 'retry with error message', detail: 'The previous output and the error are appended, asking for corrected JSON only. Retries are capped, usually at one or two.' },
-    { from: 'llm', to: 'svc', label: 'order_id: ORD-88213', tone: 'ok', detail: 'The corrected output passes validation and is stored with the prompt version and model for traceability.' },
-    { from: 'svc', to: 'q', label: 'low confidence cases only', detail: 'If retries are exhausted or severity is needs_info, the ticket goes to a human queue instead of failing silently.' },
+    { phase: 'Prepare', from: 'svc', to: 'reg', label: 'get triage_prompt@v14', ms: 5, detail: 'The service loads a pinned prompt version, including template, model name, temperature and output schema.' },
+    { from: 'reg', to: 'svc', label: 'template + schema + params', ms: 1, state: { svc: 'prompt v14 loaded' }, detail: 'The ticket text is inserted into the template inside ticket tags, separated from the instructions.' },
+    { phase: 'Generate', from: 'svc', to: 'llm', label: 'messages, schema, temp 0', ms: 20, detail: 'The request includes the JSON schema so the API constrains output to valid shape.' },
+    { from: 'llm', to: 'svc', label: 'order_id: 88213', ms: 800, state: { svc: 'draft 1 received' }, detail: 'The JSON is well formed and matches the schema types, but the order ID lacks the required ORD- prefix.' },
+    { phase: 'Validate', from: 'svc', to: 'val', label: 'validate business rules', ms: 2, detail: 'Schema conformance is not enough. Code checks formats, ranges and cross-field rules.' },
+    { from: 'val', to: 'svc', label: 'order_id must start with ORD-', tone: 'warn', ms: 1, state: { val: 'invalid: ID prefix' }, detail: 'Validation fails with a precise, human-readable error message.' },
+    { phase: 'Repair', from: 'svc', to: 'llm', label: 'retry with error message', ms: 20, state: { svc: 'retry 1 of 1' }, detail: 'The previous output and the error are appended, asking for corrected JSON only. Retries are capped, usually at one or two.' },
+    { from: 'llm', to: 'svc', label: 'order_id: ORD-88213', tone: 'ok', ms: 700, state: { svc: 'valid, stored', val: null }, detail: 'The corrected output passes validation and is stored with the prompt version and model for traceability.' },
+    { from: 'svc', to: 'q', label: 'low confidence cases only', ms: 10, detail: 'If retries are exhausted or severity is needs_info, the ticket goes to a human queue instead of failing silently.' },
   ]}
 />
 
@@ -443,6 +443,22 @@ flowchart LR
 <Callout type="analogy">
 Prompting is **briefing a brilliant contractor who has never met you**. The system prompt is the contract and house rules. Instructions are the brief: goal, audience, constraints. Few-shot examples are "here are three past jobs we loved". Chain of thought is asking them to sketch before they build. Structured output is a form they must fill in rather than a letter. Validation is the inspector who sends back an incomplete form with a note saying what is missing. Versioning and testing are keeping copies of every brief and checking the work each time you change one.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="You want the model to reason before giving a severity label, and you parse the result with schema mode. Where should the reasoning field go?"
+  options={['After the severity field, as a justification', 'Before the severity field, because tokens are generated in order', 'Nowhere, schema mode cannot include free text', 'In the system prompt only']}
+  answer={1}
+  explain="The model writes fields in schema order. A reasoning field placed first lets the label be conditioned on that reasoning; placed last, it can only rationalise a decision already made."
+/>
+
+<Quiz
+  q="Your validator rejects 3 percent of outputs, and one retry with the error message fixes 90 percent of those. What share of tickets ends up in the human review queue?"
+  options={['3 percent', '2.7 percent', '0.03 percent', '0.3 percent']}
+  answer={3}
+  explain="3 percent fail first, and 10 percent of those still fail after the retry: 0.03 x 0.1 = 0.003, or 0.3 percent. One capped retry removes most failures at a small extra cost."
+/>
 
 ## Interview questions
 

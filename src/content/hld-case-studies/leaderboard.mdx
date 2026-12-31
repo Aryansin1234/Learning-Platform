@@ -247,13 +247,13 @@ Partitioning Kafka by `player_id` keeps one player's updates in order, which mat
     { id: 'c', label: 'Player app', sub: 'board screen', x: 72, y: 82, kind: 'client' },
   ]}
   steps={[
-    { from: 'gs', to: 'api', label: 'POST score p_42 +35', detail: 'The authoritative game server reports the result with key match_88123-player_42. The client never reports its own score.' },
-    { from: 'api', to: 'db', label: 'INSERT score_event', detail: 'The unique key on player and match makes a retried request a no-op. The event is durable before anything else happens.' },
-    { from: 'api', to: 'k', label: 'publish ScoreAdded', detail: 'Keyed by player_id so updates for one player stay ordered on one partition.' },
-    { from: 'k', to: 'w', label: 'consume batch', detail: 'Workers read batches of events and group them by board key to reduce round trips.' },
-    { from: 'w', to: 'r', label: 'ZINCRBY x4 pipelined', tone: 'ok', detail: 'One event updates all-time, daily, weekly and regional boards. A Lua script can also record the applied event offset so replays do not double count.' },
-    { from: 'c', to: 'r', label: 'ZREVRANK p_42', detail: 'The read API asks for the 0-based rank and adds one. Cost is O(log N), about 27 levels for 100M members.' },
-    { from: 'r', to: 'c', label: 'rank 1204551', tone: 'ok', detail: 'The player sees the new rank within about a second of the match ending.' },
+    { phase: 'Record', from: 'gs', to: 'api', label: 'POST score p_42 +35', detail: 'The authoritative game server reports the result with key match_88123-player_42. The client never reports its own score.' },
+    { from: 'api', to: 'db', label: 'INSERT score_event', state: { db: 'event stored' }, detail: 'The unique key on player and match makes a retried request a no-op. The event is durable before anything else happens.' },
+    { from: 'api', to: 'k', label: 'publish ScoreAdded', state: { k: 'ScoreAdded p_42' }, detail: 'Keyed by player_id so updates for one player stay ordered on one partition.' },
+    { phase: 'Fan-out', from: 'k', to: 'w', label: 'consume batch', detail: 'Workers read batches of events and group them by board key to reduce round trips.' },
+    { from: 'w', to: 'r', label: 'ZINCRBY x4 pipelined', tone: 'ok', state: { k: null, r: 'p_42 +35 on 4 boards' }, detail: 'One event updates all-time, daily, weekly and regional boards. A Lua script can also record the applied event offset so replays do not double count.' },
+    { phase: 'Read', from: 'c', to: 'r', label: 'ZREVRANK p_42', detail: 'The read API asks for the 0-based rank and adds one. Cost is O(log N), about 27 levels for 100M members.' },
+    { from: 'r', to: 'c', label: 'rank 1204551', tone: 'ok', state: { c: 'new rank shown' }, detail: 'The player sees the new rank within about a second of the match ending.' },
     { from: 'c', to: 'r', label: 'ZREVRANGE rank-5 rank+5', detail: 'The around-me view is a second range query using the rank just returned. Names and avatars come from the profile store.' },
   ]}
 />
@@ -433,6 +433,22 @@ Treat Redis as a **fast, rebuildable index**, not the system of record.
 <Callout type="analogy">
 A **marathon results board**. Runners cross timing mats (score events), and the timing system writes every chip read to a durable log before updating the big screen (Redis). The screen shows the top finishers, and anyone can type their bib number to see their place and the runners just ahead and behind. Each race day has its own board (time windows). If the screen crashes, it is rebuilt from the chip log. When two runners finish in the same second, the official rule decides who is ahead (tie-breaking), not the alphabet.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="One Redis sorted set holds 100 million players, and each entry costs roughly 100 bytes including skip list and hash overhead. About how much memory does the board need?"
+  options={['About 1 GB', 'About 10 GB', 'About 100 GB', 'About 1 TB']}
+  answer={1}
+  explain="100M × 100 bytes is about 10 GB, which fits on one node. Multiply by the number of boards (daily, weekly, regional) and replicas when sizing."
+/>
+
+<Quiz
+  q="Why are ScoreAdded events keyed by player_id in Kafka?"
+  options={['To spread hot players evenly over all partitions', 'Because Redis shards by player_id', 'So the updater can skip the database', 'So all updates for one player stay ordered on one partition and replay offsets apply in sequence']}
+  answer={3}
+  explain="Per-key ordering means a player’s increments and any corrections are applied in the order they happened, and recorded offsets make replays safe."
+/>
 
 ## Interview questions
 

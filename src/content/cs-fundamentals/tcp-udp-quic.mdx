@@ -1,0 +1,318 @@
+export const meta = {
+  title: 'TCP, UDP & QUIC',
+  summary: 'How bytes actually cross the network: reliable streams, fire-and-forget datagrams, and the UDP-based transport behind HTTP/3.',
+  level: 'Core',
+  tags: ['TCP', 'UDP', 'QUIC', 'HTTP/3', 'congestion control', 'BBR', 'CUBIC', 'TIME_WAIT'],
+  order: 2,
+};
+
+<Callout type="tldr">
+**TCP** gives you a reliable, ordered byte stream at the cost of a handshake, retransmissions and head-of-line blocking. **UDP** gives you raw datagrams with no guarantees and no setup. **QUIC** rebuilds TCP's reliability plus TLS 1.3 on top of UDP, in user space, with independent streams, 0-RTT resumption and connection migration. It is the transport under HTTP/3.
+</Callout>
+
+## Definition
+
+Transport protocols (L4) move data between **processes**, identified by ports, on top of IP, which only moves packets between hosts and may drop, duplicate or reorder them.
+
+- **TCP** (Transmission Control Protocol, RFC 793 in 1981, consolidated as RFC 9293 in 2022): connection-oriented, reliable, ordered, with flow control and congestion control.
+- **UDP** (User Datagram Protocol, RFC 768, 1980): connectionless, unreliable, unordered, 8-byte header. Just ports and a checksum on top of IP.
+- **QUIC** (RFC 9000, May 2021): a secure, multiplexed, reliable transport built on UDP, originally from Google (2012). HTTP/3 (RFC 9114, 2022) runs on it.
+
+## Why it matters
+
+- **Latency is mostly round trips.** A new HTTPS connection over TCP + TLS 1.3 costs 2 RTTs before the first byte of request; at 150 ms intercontinental RTT that is 300 ms of pure waiting. QUIC cuts it to 1 RTT, or 0 on resumption.
+- **Throughput is set by congestion control**, not by link speed. A bad algorithm on a lossy mobile link can use a fraction of the available bandwidth.
+- **Production incidents** often trace to transport details: ephemeral port exhaustion from TIME_WAIT, 40 ms stalls from Nagle plus delayed ACKs, SYN floods, or retransmission storms.
+- **Protocol choice** shapes systems: databases and RPC use TCP; DNS, video calls, games and telemetry use UDP; browsers and CDNs increasingly use QUIC.
+
+## How it works
+
+### The TCP three-way handshake and teardown
+
+```mermaid
+%% TCP needs 1 RTT to connect and TLS 1.3 adds another before the request goes out
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant S as Server
+  C->>S: SYN seq=x, MSS, window scale, SACK permitted
+  S-->>C: SYN-ACK seq=y ack=x+1
+  C->>S: ACK ack=y+1 plus TLS ClientHello
+  S-->>C: ServerHello, certificate, Finished
+  C->>S: Finished plus GET /index.html
+  S-->>C: 200 OK data
+  C->>S: FIN
+  S-->>C: ACK then FIN
+  C->>S: ACK
+  Note over C: Active closer enters TIME_WAIT for 60 s on Linux
+```
+
+The SYN carries options that shape the whole connection: **MSS**, **window scaling** (to go beyond 64 KB windows), **SACK** (selective acknowledgements) and **timestamps** (for RTT measurement and PAWS).
+
+<Walkthrough
+  title="A TCP + TLS 1.3 request with one lost segment"
+  height={320}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'Linux · CUBIC', x: 10, y: 28, kind: 'client' },
+    { id: 'router', label: 'Router queue', sub: 'bottleneck link', x: 50, y: 80, kind: 'edge' },
+    { id: 'server', label: 'Server', sub: 'nginx :443', x: 90, y: 28, kind: 'service' },
+  ]}
+  steps={[
+    { phase: 'Handshake', from: 'client', to: 'server', label: 'SYN (MSS 1460, wscale 7)', ms: 20, detail: 'The client proposes options. A SYN costs one packet and starts a retransmission timer of about 1 s.' },
+    { from: 'server', to: 'client', label: 'SYN-ACK', ms: 20, state: { server: 'SYN received' }, detail: 'The server allocates connection state once the handshake completes (SYN cookies protect it under flood).' },
+    { phase: 'TLS', from: 'client', to: 'server', label: 'ACK + TLS ClientHello', ms: 20, state: { server: 'ESTABLISHED' }, detail: 'TLS 1.3 piggybacks on the final ACK. One RTT spent so far.' },
+    { from: 'server', to: 'client', label: 'ServerHello … Finished', ms: 20, state: { client: 'TLS keys ready' }, detail: 'Keys are agreed. After the second RTT the client can send the encrypted request.' },
+    { phase: 'Data', from: 'server', to: 'router', label: 'segments 1–10 (initcwnd)', ms: 10, state: { server: 'cwnd 10' }, detail: 'The server sends up to the initial congestion window, 10 segments or about 14.6 KB, without waiting for ACKs.' },
+    { phase: 'Loss recovery', from: 'router', to: 'router', label: 'queue full: drop seg 7', tone: 'bad', ms: 1, state: { router: 'seg 7 dropped' }, detail: 'A full buffer at the bottleneck drops one segment. IP does not tell anyone.' },
+    { from: 'client', to: 'server', label: 'dup ACK 6 ×3 (SACK 8–10)', tone: 'warn', ms: 30, state: { client: '8–10 held: HOL' }, detail: 'The client keeps acking the last in-order byte and reports the later segments via SACK. Its app sees nothing past 6: head-of-line blocking.' },
+    { from: 'server', to: 'client', label: 'fast retransmit seg 7', ms: 20, state: { server: 'cwnd 7' }, detail: 'Three duplicate ACKs trigger a retransmit without waiting for the timeout. CUBIC cuts the window by 30%.' },
+    { from: 'client', to: 'server', label: 'ACK 10', tone: 'ok', ms: 20, state: { client: 'delivered 1–10', router: null }, detail: 'The gap is filled and segments 7–10 are delivered to the app at once.' },
+  ]}
+/>
+
+### Flow control vs congestion control
+
+<Compare items={[
+  { title: 'Flow control', tagline: 'Protects the receiver', points: ['Receiver advertises a window: how much free buffer it has', 'Sender never has more unacked bytes than that window', 'Zero window means stop, the app is not reading', 'Tuned by `net.ipv4.tcp_rmem` and autotuning'] },
+  { title: 'Congestion control', tagline: 'Protects the network', points: ['Sender keeps a congestion window (cwnd) it guesses is safe', 'Grows cwnd while things go well, shrinks on loss or delay', 'Effective window is the smaller of cwnd and receive window', 'Algorithm chosen per host: Reno, CUBIC, BBR'] },
+]} />
+
+Throughput of a single connection is bounded by **window / RTT**. With a 64 KB window and a 100 ms RTT you cannot exceed about 5 Mbit/s however fat the pipe is. That is why window scaling and the **bandwidth-delay product** (BDP = bandwidth × RTT) matter: a 1 Gbit/s link at 100 ms needs about 12.5 MB in flight.
+
+### Congestion control algorithms
+
+| Algorithm | Signal | Behaviour | Where |
+| --- | --- | --- | --- |
+| Reno / NewReno | Packet loss | Slow start, then additive increase, halve on loss (AIMD) | Historical default, teaching baseline |
+| CUBIC | Packet loss | Window grows as a cubic function of time since last loss; less sensitive to RTT; cut by 30% | Linux default since 2.6.19 (2006), Windows, macOS |
+| BBR v1 | Bandwidth and min RTT model | Paces at estimated bottleneck bandwidth, keeps queues short, mostly ignores random loss | Google 2016, YouTube, many CDNs |
+| BBR v2 / v3 | Model plus loss and ECN | Fairer to CUBIC, reacts to sustained loss | Google internal and QUIC stacks, 2023+ |
+| DCTCP / Prague (L4S) | ECN marks | Tiny queues, sub-millisecond queueing delay | Data centres, L4S rollouts |
+
+```mermaid
+%% Loss-based control: probe up until something breaks, then back off
+stateDiagram-v2
+  [*] --> SlowStart
+  SlowStart --> CongestionAvoidance: cwnd reaches ssthresh
+  SlowStart --> FastRecovery: 3 duplicate ACKs
+  CongestionAvoidance --> FastRecovery: 3 duplicate ACKs
+  FastRecovery --> CongestionAvoidance: lost segment acked
+  CongestionAvoidance --> SlowStart: retransmission timeout
+  FastRecovery --> SlowStart: retransmission timeout
+```
+
+Switching a Linux server to BBR:
+
+```bash
+sysctl net.ipv4.tcp_available_congestion_control
+sudo sysctl -w net.core.default_qdisc=fq          # pacing for BBR
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+ss -ti dst 203.0.113.10   # per-connection cwnd, rtt, retrans, delivery rate
+```
+
+### Head-of-line blocking
+
+TCP delivers one ordered byte stream. If segment 7 is lost, segments 8–10 sit in the kernel until 7 is retransmitted, even if they belong to an unrelated HTTP/2 stream. HTTP/2 fixed HOL blocking at the HTTP layer (many streams on one connection) but made TCP-level HOL worse, since one loss now stalls every stream. QUIC solves it by tracking loss **per stream**: a lost packet only blocks the streams whose data it carried.
+
+### TIME_WAIT, Nagle and other gotchas
+
+- **TIME_WAIT**: whoever closes first keeps the 4-tuple reserved for 2 × MSL (hard-coded to 60 s on Linux) so late packets from the old connection cannot corrupt a new one. A client making thousands of short connections to one backend can exhaust its roughly 28,000 ephemeral ports (32768–60999). Fixes: connection pooling and keep-alive, `net.ipv4.tcp_tw_reuse=1` for outgoing connections, more source IPs, widening `ip_local_port_range`. Never use the removed `tcp_tw_recycle`.
+- **Nagle's algorithm** holds small writes until earlier data is acked, to avoid floods of tiny packets. Combined with **delayed ACK** (the receiver waits up to 40 ms on Linux, 200 ms on Windows) it produces mysterious 40 ms stalls for request-response protocols. Latency-sensitive apps set `TCP_NODELAY`; most RPC frameworks, Redis clients and Go's net package do by default.
+- **SYN floods**: attackers fill the SYN backlog. Linux SYN cookies (`net.ipv4.tcp_syncookies=1`) encode state in the sequence number instead.
+- **Accept queue overflow**: if the app does not call `accept()` fast enough, the listen backlog (`somaxconn`, 4096 by default since kernel 5.4) fills and new SYNs are dropped. Watch `ListenOverflows` in `nstat`.
+- **Keep-alive**: TCP keep-alive probes default to 2 hours idle on Linux; cloud NAT and LBs drop idle flows after 350 s (AWS NAT) or so. Use app-level pings or lower `tcp_keepalive_time`.
+
+<KeyNumbers items={[
+  { value: '2 RTT', label: 'TCP + TLS 1.3 before the first request byte' },
+  { value: '1 / 0 RTT', label: 'QUIC new connection / resumed connection' },
+  { value: '10 MSS', label: 'Initial congestion window (~14.6 KB, RFC 6928)' },
+  { value: '60 s', label: 'TIME_WAIT duration on Linux' },
+  { value: '~28k', label: 'Default ephemeral ports per source IP on Linux' },
+  { value: '40 ms', label: 'Linux minimum delayed ACK timer (Nagle stall)' },
+  { value: '8 B', label: 'UDP header, vs 20–60 B for TCP' },
+  { value: '~30%+', label: 'Share of web requests on HTTP/3 at major CDNs (2025)' },
+]} />
+
+### UDP: when no guarantees is the feature
+
+UDP adds only ports and a checksum, so the application decides what reliability it needs:
+
+- **DNS**: one question, one answer; retrying is cheaper than a handshake.
+- **Real-time media** (WebRTC, VoIP, Zoom, game state): a late packet is useless, so retransmitting it is wasted effort. Forward error correction and jitter buffers are used instead.
+- **Telemetry and logs** (StatsD, syslog, NetFlow): losing a few samples is fine; blocking the app is not.
+- **Tunnels and VPNs** (WireGuard, VXLAN, Geneve): carrying TCP inside TCP causes nested retransmission meltdowns, so tunnels use UDP.
+- **New transports**: QUIC, and data-centre protocols for AI clusters, build their own reliability on top.
+
+The cost: no congestion control (an app can flood a network), no built-in ordering, and many firewalls and NATs treat UDP with suspicion and short timeouts.
+
+### QUIC and HTTP/3
+
+```mermaid
+%% Same features, different layering: QUIC merges transport and TLS and lives in user space
+flowchart LR
+  subgraph Classic ["HTTP/2 stack"]
+    direction TB
+    H2["HTTP/2 streams"] --> TLS["TLS 1.3"] --> TCPk["TCP (kernel)"] --> IP1["IP"]
+  end
+  subgraph Modern ["HTTP/3 stack"]
+    direction TB
+    H3["HTTP/3"] --> Q["QUIC: streams, reliability, TLS 1.3 (user space)"] --> U["UDP (kernel)"] --> IP2["IP"]
+  end
+```
+
+<Steps items={[
+  { title: 'Combined handshake', detail: 'Transport and TLS 1.3 negotiate together, so a fresh connection is ready after 1 RTT.' },
+  { title: '0-RTT resumption', detail: 'A returning client sends a request in its first flight using a resumption ticket. Only for idempotent requests, because 0-RTT data can be replayed.' },
+  { title: 'Independent streams', detail: 'Loss on one stream does not block others, removing transport head-of-line blocking.' },
+  { title: 'Connection IDs', detail: 'Connections are identified by an ID, not the 4-tuple, so a phone moving from Wi-Fi to 5G keeps the same connection (connection migration).' },
+  { title: 'Encrypted headers', detail: 'Almost all transport metadata is encrypted, so middleboxes cannot ossify the protocol.' },
+  { title: 'User-space stacks', detail: 'Implementations (quiche, msquic, quic-go, ngtcp2) ship with apps and iterate faster than kernels.' },
+]} />
+
+Trade-offs: QUIC costs more CPU per byte than kernel TCP (no mature hardware offload, more syscalls, crypto per packet), though GSO/GRO for UDP and `sendmmsg` have narrowed the gap. Some enterprise networks block UDP 443, so clients always keep a TCP fallback advertised via the `Alt-Svc` header or the DNS HTTPS record.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'RTT', def: 'Round-trip time: time for a packet to go and its reply to come back. The unit of handshake cost.' },
+  { term: 'cwnd', def: 'Congestion window: sender’s estimate of how many unacked bytes the network can take.' },
+  { term: 'rwnd', def: 'Receive window: free buffer space the receiver advertises for flow control.' },
+  { term: 'BDP', def: 'Bandwidth-delay product: bytes that must be in flight to fill a link.' },
+  { term: 'SACK', def: 'Selective acknowledgement: receiver reports which later blocks arrived so only gaps are resent.' },
+  { term: 'RTO', def: 'Retransmission timeout: fallback timer when no ACK comes, minimum 200 ms on Linux.' },
+  { term: 'ECN', def: 'Explicit congestion notification: routers mark packets instead of dropping them.' },
+  { term: 'Pacing', def: 'Spreading packets evenly over time instead of bursting, required by BBR (fq qdisc).' },
+  { term: 'Connection ID', def: 'QUIC identifier that survives IP and port changes, enabling migration.' },
+  { term: 'Bufferbloat', def: 'Oversized router queues that add huge latency under load without dropping packets.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'TCP: universal, kernel-optimised, hardware offload (TSO, GRO), every middlebox understands it',
+    'UDP: no setup, no head-of-line blocking, app controls timing, tiny header',
+    'QUIC: faster setup, per-stream loss recovery, migration across networks, always encrypted',
+    'QUIC: evolves in user space, so new congestion control ships with an app update',
+  ]}
+  cons={[
+    'TCP: handshake latency, HOL blocking, protocol ossified by middleboxes',
+    'UDP: you must build reliability, ordering and congestion control yourself',
+    'QUIC: higher CPU cost, sometimes blocked on UDP 443, harder to observe on the wire',
+    'QUIC: L4 load balancers must route by connection ID, not the 5-tuple',
+  ]}
+/>
+
+## Best practices
+
+- **Reuse connections.** Keep-alive and pooling avoid handshake cost and TIME_WAIT pile-ups. Size pools per backend, not per request.
+- **Enable HTTP/3 at the edge** (CDN or proxy) with TCP fallback; keep internal service-to-service traffic on HTTP/2 or gRPC over TCP unless you have a measured reason.
+- **Use BBR with the fq qdisc** for servers that send bulk data to the internet over lossy or long paths; benchmark before rolling out internally.
+- **Set `TCP_NODELAY`** for request-response protocols; batch writes in the app instead of relying on Nagle.
+- **Tune for high BDP** paths: allow large `tcp_rmem` / `tcp_wmem` maxima so autotuning can grow windows.
+- **Watch the right counters**: retransmits (`nstat -az TcpRetransSegs`), listen overflows, `ss -s` for TIME_WAIT counts, and per-connection `ss -ti`.
+- **Only allow 0-RTT for idempotent requests** (GET, HEAD) to avoid replay attacks.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google** deployed QUIC across Search and YouTube before standardisation and reported lower search latency and fewer video rebuffers, especially on poor mobile networks.
+- **Cloudflare, Fastly and Akamai** serve HTTP/3 by default; Cloudflare's open-source `quiche` and Microsoft's `msquic` power many deployments.
+- **Meta** moved most app traffic (Facebook, Instagram) to QUIC and runs its own `mvfst` stack.
+- **Discord, Zoom and online games** send voice and game state over UDP with their own loss handling.
+- **Netflix** tunes TCP heavily on its Open Connect appliances (FreeBSD, RACK and BBR) to stream at scale.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '1981', title: 'TCP specified', detail: 'RFC 793. Congestion control is added after the 1986 internet congestion collapse (Jacobson, 1988).' },
+  { when: '2006', title: 'CUBIC default on Linux', detail: 'Better for high bandwidth, long RTT paths than Reno.' },
+  { when: '2016', title: 'BBR released', detail: 'Google’s model-based congestion control, merged into Linux 4.9.' },
+  { when: '2021', title: 'QUIC RFC 9000', detail: 'IETF QUIC standardised, differing from Google’s original gQUIC.' },
+  { when: '2022', title: 'HTTP/3 RFC 9114', detail: 'All major browsers support it. TCP gets a refreshed spec in RFC 9293.' },
+  { when: '2023–25', title: 'BBRv3, L4S, MASQUE', detail: 'BBRv3 published, low-latency L4S deployed by some ISPs, MASQUE proxies UDP over QUIC (used by Apple iCloud Private Relay).' },
+]} />
+
+<Callout type="trend">
+- **QUIC is going beyond HTTP**: DNS over QUIC (RFC 9250), SMB over QUIC in Windows Server, Media over QUIC (MoQ) for live streaming, and WebTransport in browsers.
+- **Multipath** is maturing: Multipath TCP is in Linux and iOS (Siri, Apple Maps), and Multipath QUIC is in IETF drafts.
+- **Kernel QUIC** work is under way in Linux to get the offload benefits TCP enjoys.
+- **AI cluster networking** (Ultra Ethernet, RoCE) is pushing new transports with packet spraying and hardware congestion control, because one slow flow stalls a whole training step.
+</Callout>
+
+## Comparison with related concepts
+
+| | TCP | UDP | QUIC |
+| --- | --- | --- | --- |
+| Connection setup | 1 RTT (+1 for TLS 1.3) | None | 1 RTT including TLS, 0 RTT on resume |
+| Reliability and order | Yes, one stream | No | Yes, per stream |
+| Head-of-line blocking | Yes | No | Only within a stream |
+| Encryption | Optional (TLS on top) | Optional (DTLS) | Mandatory, built in |
+| Congestion control | Kernel (CUBIC, BBR) | None | User space, pluggable |
+| Connection identity | 4-tuple | None | Connection ID, survives IP change |
+| Typical uses | Databases, RPC, HTTP/1.1–2 | DNS, media, games, tunnels | HTTP/3, mobile apps, CDNs |
+
+## Analogy
+
+<Callout type="analogy">
+**TCP** is a phone call: you dial and wait for "hello" (handshake), every sentence is heard in order, and if the line crackles you repeat yourself while everything else waits. **UDP** is shouting across a crowded room: instant, but some words get lost and nobody repeats them. **QUIC** is a group video call on a good app: one quick connect, several conversations at once where one person's glitch does not freeze the others, and it keeps going when you walk from Wi-Fi to mobile data.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A single TCP connection must fill a 10 Gbit/s link with a 20 ms RTT. Roughly how much unacknowledged data must be in flight?"
+  options={['64 KB', '2.5 MB', '250 MB', '25 MB']}
+  answer={3}
+  explain="The bandwidth-delay product is 10 Gbit/s × 0.02 s = 200 Mbit, about 25 MB. Both the congestion window and the receive window must reach that size."
+/>
+
+<Quiz
+  q="A phone switches from Wi-Fi to LTE in the middle of a download. Why can a QUIC connection survive this while a TCP connection breaks?"
+  options={['QUIC identifies connections by a connection ID instead of the IP and port 4-tuple', 'QUIC retransmits faster than TCP', 'LTE carriers proxy TCP but not UDP', 'QUIC keeps a second TCP connection as a backup']}
+  answer={0}
+  explain="A TCP connection is bound to its 4-tuple, so a new client IP means a new connection. QUIC packets carry a connection ID, so the server can validate the new path and continue."
+/>
+
+## Interview questions
+
+<QA q="Explain the TCP three-way handshake and why it needs three messages.">
+SYN (client sends its initial sequence number and options), SYN-ACK (server acknowledges it and sends its own sequence number), ACK (client acknowledges the server's). Three messages are the minimum for **both** sides to learn and confirm each other's random initial sequence number, which protects against old duplicate packets and blind spoofing. It costs one RTT before data can flow (TCP Fast Open can put data in the SYN, but it is rarely deployed).
+</QA>
+
+<QA q="What is the difference between flow control and congestion control?">
+Flow control protects the **receiver**: it advertises a receive window of free buffer and the sender never exceeds it. Congestion control protects the **network**: the sender maintains a congestion window based on signals like loss (CUBIC) or measured bandwidth and RTT (BBR). The sender uses the smaller of the two. A slow consumer app causes zero-window stalls (flow control); a congested router causes loss and cwnd cuts (congestion control).
+</QA>
+
+<QA q="Your service makes many short outgoing connections and starts failing with 'cannot assign requested address'. What is happening?">
+Ephemeral port exhaustion from **TIME_WAIT**. Each closed connection to the same destination IP and port holds its local port for 60 s on Linux. At roughly 28,000 ports, anything over about 470 new connections per second to one backend runs out. Fix by **reusing connections** (keep-alive, pooling), enabling `net.ipv4.tcp_tw_reuse`, widening `ip_local_port_range`, adding source IPs, or letting the server close first so TIME_WAIT lands on the server.
+</QA>
+
+<QA q="Why does HTTP/3 use QUIC over UDP instead of improving TCP?">
+TCP lives in OS kernels and is inspected by countless middleboxes, so changing it takes a decade and new options often get stripped (ossification). Building on UDP lets QUIC ship in user space with apps, encrypt its headers so middleboxes cannot interfere, fix head-of-line blocking with per-stream loss recovery, merge the TLS handshake to save a round trip, and add connection migration. UDP is the only other transport that reliably passes through the internet.
+</QA>
+
+<QA q="What is head-of-line blocking and how do HTTP/2 and HTTP/3 differ on it?">
+HOL blocking is when one delayed item stalls everything queued behind it. HTTP/1.1 has it at the request level (one request at a time per connection). HTTP/2 multiplexes streams over one TCP connection, removing application HOL, but a single lost TCP segment still stalls all streams because TCP delivers bytes strictly in order. HTTP/3 over QUIC tracks streams independently, so a lost packet only delays the streams it carried.
+</QA>
+
+<QA q="When would you choose UDP over TCP for an application?">
+When **timeliness beats completeness** or the app wants its own reliability: real-time voice and video, multiplayer game state, DNS lookups, metrics and logging, VPN tunnels, and custom transports like QUIC. You then handle loss (FEC, ignore, or retry), ordering, and you must add congestion control or rate limits so you do not flood the network. Also check that NATs and firewalls on the path allow it.
+</QA>
+
+<QA q="What is BBR and when does it outperform CUBIC?">
+BBR models the path by measuring **bottleneck bandwidth** and **minimum RTT**, then paces sending at that rate with a small queue, instead of treating every loss as congestion like CUBIC. It shines on long, lossy paths (mobile, intercontinental, Wi-Fi) where random loss would make CUBIC back off unnecessarily, and it reduces bufferbloat. Downsides: BBRv1 could be unfair to CUBIC flows and ignore real congestion; BBRv2/v3 add loss and ECN signals to fix this. It needs pacing (fq qdisc) on Linux.
+</QA>
+
+<QA q="Why might a small request-response protocol see 40 ms latency spikes over TCP?">
+**Nagle plus delayed ACK.** The client writes a request in two small writes; Nagle holds the second until the first is acked; the server delays its ACK by up to 40 ms hoping to piggyback it on a response that cannot be generated until the second part arrives. Fix by setting `TCP_NODELAY`, or by writing the whole message in one call (or with `writev`), which also saves syscalls.
+</QA>
+
+<QA q="What are the risks of QUIC 0-RTT?">
+0-RTT data is encrypted with keys from a previous session and is sent before the server can prove freshness, so an attacker can **replay** it. Servers should accept 0-RTT only for idempotent, safe requests (GET without side effects), use anti-replay mechanisms, and reject or defer anything that changes state. It also offers weaker forward secrecy for that first flight.
+</QA>
+
+<Callout type="key">
+TCP = **reliable ordered stream** (1 RTT setup, kernel congestion control, HOL blocking). UDP = **bare datagrams** for when timing matters more than completeness. QUIC = **TCP's guarantees plus TLS over UDP**, with per-stream recovery, 0-RTT and migration. In interviews, talk in RTTs, name a congestion algorithm, and know TIME_WAIT and Nagle.
+</Callout>

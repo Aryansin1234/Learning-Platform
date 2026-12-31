@@ -305,14 +305,14 @@ sequenceDiagram
     { id: 'rs', label: 'Result store', sub: 'Redis', x: 91, y: 50, kind: 'cache' },
   ]}
   steps={[
-    { from: 'app', to: 'k1', label: '500K posts/s with tag', tone: 'warn', detail: 'A live event makes one hashtag appear in a large fraction of posts. Raw events are spread over partitions without regard to the tag.' },
+    { phase: 'Ingest', from: 'app', to: 'k1', label: '500K posts/s with tag', tone: 'warn', detail: 'A live event makes one hashtag appear in a large fraction of posts. Raw events are spread over partitions without regard to the tag.' },
     { from: 'k1', to: 'pre', label: 'consume all partitions', detail: 'Hundreds of pre-aggregator tasks each see a slice of the traffic, including some of the viral tag.' },
-    { from: 'pre', to: 'pre', label: 'local count for 2 s', detail: 'Each task accumulates counts in memory. 500K events per second collapse into one partial count per task every 2 seconds.' },
-    { from: 'pre', to: 'k2', label: 'emit tag count 2,500', detail: 'Partial counts are re-keyed by hashtag, so one tag maps to one partition. The hot key now carries hundreds of messages per second, not hundreds of thousands.' },
-    { from: 'k2', to: 'cnt', label: 'sum partials', detail: 'The owning counter task adds partials into the current minute bucket and updates its local top K.' },
+    { phase: 'Pre-aggregate', from: 'pre', to: 'pre', label: 'local count for 2 s', state: { pre: 'partial counts in RAM' }, detail: 'Each task accumulates counts in memory. 500K events per second collapse into one partial count per task every 2 seconds.' },
+    { from: 'pre', to: 'k2', label: 'emit tag count 2,500', state: { pre: null, k2: 'hundreds msgs/s' }, detail: 'Partial counts are re-keyed by hashtag, so one tag maps to one partition. The hot key now carries hundreds of messages per second, not hundreds of thousands.' },
+    { phase: 'Count', from: 'k2', to: 'cnt', label: 'sum partials', state: { cnt: 'tag leads minute' }, detail: 'The owning counter task adds partials into the current minute bucket and updates its local top K.' },
     { from: 'cnt', to: 'mrg', label: 'local top K at watermark', detail: 'When the watermark passes the minute, each counter sends its local top K for that bucket.' },
-    { from: 'mrg', to: 'mrg', label: 'merge buckets and tasks', detail: 'The merger unions local lists, which is exact because each tag lives on one counter, and merges the last 60 buckets for the hourly view.' },
-    { from: 'mrg', to: 'rs', label: 'write top K asOf 10:15', tone: 'ok', detail: 'The ranked list is written atomically to a result key. Readers and the edge cache now see the tag at number one.' },
+    { phase: 'Merge', from: 'mrg', to: 'mrg', label: 'merge buckets and tasks', state: { mrg: '60 buckets merged' }, detail: 'The merger unions local lists, which is exact because each tag lives on one counter, and merges the last 60 buckets for the hourly view.' },
+    { from: 'mrg', to: 'rs', label: 'write top K asOf 10:15', tone: 'ok', state: { rs: 'tag #1 · asOf 10:15' }, detail: 'The ranked list is written atomically to a result key. Readers and the edge cache now see the tag at number one.' },
   ]}
 />
 
@@ -419,6 +419,22 @@ A pragmatic design: the **stream path** is approximate and fast and labels resul
 <Callout type="analogy">
 Counting **votes in a national election**. Each polling station tallies its own ballots first (local pre-aggregation) instead of sending every ballot to the capital. Tallies are sent to the district office responsible for each candidate list (shuffle by key). The national office only combines district summaries (global merge). Early-night projections are fast and approximate (stream path); the official certified result comes days later from a full recount (batch path).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A Count-Min Sketch has width 2,000,000 and depth 5, with 4-byte counters. About how much memory does it use?"
+  options={['About 4 MB', 'About 40 MB', 'About 400 MB', 'About 4 GB']}
+  answer={1}
+  explain="2M × 5 × 4 bytes is 40 MB, fixed no matter how many distinct items arrive. That bounded size is the whole point versus an exact hash map."
+/>
+
+<Quiz
+  q="Pre-aggregators flush partial counts every 2 seconds. What is the main trade-off?"
+  options={['Counts become approximate', 'Kafka storage doubles', 'The viral tag must already be on one partition', 'Results gain up to about 2 seconds of extra staleness, in exchange for cutting hot-key traffic by orders of magnitude']}
+  answer={3}
+  explain="Combining before the shuffle is exact, it only delays. 500K events per second for one tag shrink to one message per task per flush."
+/>
 
 ## Interview questions
 

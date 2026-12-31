@@ -203,12 +203,12 @@ The backend must serve every supported client version at once:
     { id: 'api', label: 'Backend API', sub: 'serves 9.0 to 9.14', x: 12, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'rel', to: 'store', label: 'approved, start phased release', detail: 'Version 9.14 passed review. The new video player is in the binary but behind a remote flag that is on for 9.14 only.' },
-    { from: 'store', to: 'phone', label: 'automatic updates begin', detail: 'Day one covers a small share of auto-updating users, plus anyone who updates manually from the store page.' },
-    { from: 'phone', to: 'crash', label: 'crash reports from 9.14', tone: 'bad', detail: 'Crash-free users drops from 99.8% to 99.1% on 9.14. Stack traces point at the new video player on one Android OS version.' },
-    { from: 'rel', to: 'store', label: 'pause rollout via API', tone: 'warn', detail: 'The automated check sees a drop far beyond the 0.2 point tolerance and pauses. Users who already have 9.14 keep it.' },
-    { from: 'rel', to: 'cfg', label: 'new_player off for 9.14', tone: 'ok', detail: 'Because the feature is remotely controllable, the team turns it off for affected devices without shipping a binary.' },
-    { from: 'cfg', to: 'phone', label: 'config refresh on next launch', tone: 'ok', detail: 'Phones fetch the new config and fall back to the old player. Crash-free users recover within hours.' },
+    { phase: 'Rollout', from: 'rel', to: 'store', label: 'approved, start phased release', state: { store: 'phased release on' }, detail: 'Version 9.14 passed review. The new video player is in the binary but behind a remote flag that is on for 9.14 only.' },
+    { from: 'store', to: 'phone', label: 'automatic updates begin', state: { phone: '9.14 installed' }, detail: 'Day one covers a small share of auto-updating users, plus anyone who updates manually from the store page.' },
+    { phase: 'Detection', from: 'phone', to: 'crash', label: 'crash reports from 9.14', tone: 'bad', state: { crash: 'crash-free 99.1%' }, detail: 'Crash-free users drops from 99.8% to 99.1% on 9.14. Stack traces point at the new video player on one Android OS version.' },
+    { from: 'rel', to: 'store', label: 'pause rollout via API', tone: 'warn', state: { store: 'paused' }, detail: 'The automated check sees a drop far beyond the 0.2 point tolerance and pauses. Users who already have 9.14 keep it.' },
+    { phase: 'Remote fix', from: 'rel', to: 'cfg', label: 'new_player off for 9.14', tone: 'ok', state: { cfg: 'new_player: off' }, detail: 'Because the feature is remotely controllable, the team turns it off for affected devices without shipping a binary.' },
+    { from: 'cfg', to: 'phone', label: 'config refresh on next launch', tone: 'ok', state: { phone: '9.14, old player', crash: 'recovering' }, detail: 'Phones fetch the new config and fall back to the old player. Crash-free users recover within hours.' },
     { from: 'phone', to: 'api', label: 'X-App-Version: 9.14', detail: 'The backend keeps serving 9.0 through 9.14, because every change was additive. The fixed player ships in 9.15 on the next train.' },
   ]}
 />
@@ -360,6 +360,22 @@ Web specifics:
 <Callout type="analogy">
 A server deploy is like changing the menu in **your own restaurant**: you can swap a dish tonight and swap it back tomorrow. A mobile release is like **printing a cookbook**. Once copies are sold, you cannot recall them; people keep cooking from last year's edition for years. So you print a small run first (phased rollout), listen for complaints (crash reports), keep a hotline that can say "skip the recipe on page 40" (remote config), make sure your ingredients still work with every edition in circulation (backward-compatible APIs), and eventually stop supporting very old editions with a clear notice (minimum supported version).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An app has 10 million daily users. A new build at 2% rollout has crash-free users of 99.1% versus 99.8% on the previous build. Roughly how many extra users crash each day because of it?"
+  options={['About 140', 'About 1,400', 'About 14,000', 'About 70,000']}
+  answer={1}
+  explain="2% of 10 million is 200,000 users, and 0.7 points more of them crash: about 1,400 per day. At 100% that would be about 70,000, which is why rollouts pause early."
+/>
+
+<Quiz
+  q="Why ship the new video player dark behind a remote flag when it is already in the binary?"
+  options={['It makes the binary smaller', 'Store rules require all new features to be flagged', 'It speeds up app startup', 'It can be turned off for affected versions or devices without waiting for review and user updates']}
+  answer={3}
+  explain="Binaries already on phones cannot be recalled. A remote kill switch is the only fast fix, while the real fix rides the next release train."
+/>
 
 ## Interview questions
 

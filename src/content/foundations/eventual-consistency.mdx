@@ -126,15 +126,15 @@ The walkthrough follows one update in a Cassandra-style cluster (three replicas)
     { id: 'r3', label: 'Replica 3', sub: 'lagging', x: 78, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'a', to: 'coord', label: 'UPDATE name=Ana (CL ONE)', detail: 'Client A changes a user name from Ann to Ana with consistency level ONE: one replica ack is enough.' },
+    { phase: 'Write with CL ONE', from: 'a', to: 'coord', label: 'UPDATE name=Ana (CL ONE)', state: { r1: 'Ann @t1', r2: 'Ann @t1', r3: 'Ann @t1' }, detail: 'Client A changes a user name from Ann to Ana with consistency level ONE: one replica ack is enough.' },
     { from: 'coord', to: 'r1', label: 'mutation name=Ana ts=t2', detail: 'The coordinator sends the write to all three replicas, stamped with timestamp t2.' },
-    { from: 'r1', to: 'coord', label: 'ack', tone: 'ok', detail: 'Replica 1 acknowledges first. That satisfies CL ONE.' },
+    { from: 'r1', to: 'coord', label: 'ack', tone: 'ok', state: { r1: 'Ana @t2' }, detail: 'Replica 1 acknowledges first. That satisfies CL ONE.' },
     { from: 'coord', to: 'a', label: 'OK', tone: 'ok', detail: 'Client A gets success right away, without waiting for the other replicas.' },
-    { from: 'coord', to: 'r3', label: 'mutation → dropped', tone: 'bad', detail: 'Replica 2 applies the write, but replica 3 is overloaded and drops it. It still holds Ann at t1.' },
-    { from: 'b', to: 'coord', label: 'SELECT name (CL ONE)', detail: 'Client B reads with CL ONE. The coordinator asks just one replica, and picks replica 3.' },
+    { from: 'coord', to: 'r3', label: 'mutation → dropped', tone: 'bad', state: { r2: 'Ana @t2' }, detail: 'Replica 2 applies the write, but replica 3 is overloaded and drops it. It still holds Ann at t1.' },
+    { phase: 'Stale read', from: 'b', to: 'coord', label: 'SELECT name (CL ONE)', detail: 'Client B reads with CL ONE. The coordinator asks just one replica, and picks replica 3.' },
     { from: 'coord', to: 'b', label: 'Ann (stale, ts=t1)', tone: 'warn', detail: 'A stale read: the write is acknowledged, but this reader does not see it yet. This is the window eventual consistency allows.' },
-    { from: 'b', to: 'coord', label: 'SELECT name (CL QUORUM)', detail: 'A later read uses QUORUM. The coordinator asks replica 1 for data and replica 3 for a digest.' },
-    { from: 'coord', to: 'r3', label: 'repair: name=Ana ts=t2', tone: 'ok', detail: 'The digests differ. The newest timestamp (t2) wins, and the coordinator writes it back to replica 3 before answering.' },
+    { phase: 'Quorum read and repair', from: 'b', to: 'coord', label: 'SELECT name (CL QUORUM)', detail: 'A later read uses QUORUM. The coordinator asks replica 1 for data and replica 3 for a digest.' },
+    { from: 'coord', to: 'r3', label: 'repair: name=Ana ts=t2', tone: 'ok', state: { r3: 'Ana @t2' }, detail: 'The digests differ. The newest timestamp (t2) wins, and the coordinator writes it back to replica 3 before answering.' },
     { from: 'coord', to: 'b', label: 'Ana', tone: 'ok', detail: 'Client B sees the new value and all three replicas have converged. Rows nobody reads are fixed later by anti-entropy repair.' },
   ]}
 />
@@ -205,6 +205,22 @@ When two replicas accept different writes for the same key, the system must pick
 <Callout type="analogy">
 **WhatsApp profile pictures**. You change your picture. Your phone shows it immediately (read-your-writes). Some friends see the new one right away, others still see the old one for a little while. Nobody is harmed by the delay, and after a short time everyone sees the same picture. That is eventual consistency.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Cassandra with replication factor 3: you write with ONE and read with ONE. Can you read stale data?"
+  options={['No, Cassandra is strongly consistent', 'Yes, because 1 + 1 is not greater than 3', 'Only if a node is down', 'Only on multi-region clusters']}
+  answer={1}
+  explain="`R + W = 2`, not above `N = 3`, so the read can hit a replica that has not received the write yet. Use QUORUM for both to get overlap."
+/>
+
+<Quiz
+  q="Which mechanism fixes rows that nobody reads?"
+  options={['Read repair', 'Anti-entropy repair with Merkle trees', 'Hinted handoff only', 'Client retries']}
+  answer={1}
+  explain="Read repair only fixes what is read. Background anti-entropy compares Merkle tree hashes between replicas and streams the differences."
+/>
 
 ## Interview questions
 

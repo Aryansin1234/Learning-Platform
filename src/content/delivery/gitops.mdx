@@ -353,13 +353,13 @@ sequenceDiagram
     { id: 'mon', label: 'Monitoring', sub: 'SLO alerts', x: 94, y: 50, kind: 'external' },
   ]}
   steps={[
-    { from: 'ci', to: 'git', label: 'PR: orders digest -> 1.43.0', detail: 'CI built and signed the image, then opened a PR changing the digest in overlays/prod. A reviewer approved and merged it.' },
-    { from: 'argo', to: 'git', label: 'webhook, fetch commit 7a1c', detail: 'The Git host notifies Argo CD. It renders the Kustomize overlay and diffs it against live state: one Deployment image changed.' },
-    { from: 'argo', to: 'k8s', label: 'server-side apply Deployment', detail: 'Kubernetes starts a rolling update. Argo CD reports Synced and Progressing.' },
-    { from: 'k8s', to: 'mon', label: 'p99 latency 3x, errors rising', tone: 'bad', detail: 'Pods pass readiness but a slow query in 1.43.0 drags latency up. The SLO burn-rate alert fires.' },
-    { from: 'eng', to: 'git', label: 'git revert 7a1c, push', tone: 'warn', detail: 'The fastest safe action is reverting the commit, not editing the cluster. The revert is itself reviewed quickly or allowed by a break-glass rule.' },
-    { from: 'argo', to: 'k8s', label: 'apply previous digest', tone: 'ok', detail: 'The desired state is back to 1.42.0, an image still in the registry. Kubernetes rolls back the same way it rolled forward.' },
-    { from: 'k8s', to: 'mon', label: 'latency back to baseline', tone: 'ok', detail: 'The history shows exactly what was deployed, when, by whom, and when it was reverted. This is the audit trail for the postmortem.' },
+    { phase: 'Release', from: 'ci', to: 'git', label: 'PR: orders digest -> 1.43.0', state: { git: 'main @ 7a1c (1.43.0)' }, detail: 'CI built and signed the image, then opened a PR changing the digest in overlays/prod. A reviewer approved and merged it.' },
+    { from: 'argo', to: 'git', label: 'webhook, fetch commit 7a1c', state: { argo: 'OutOfSync' }, detail: 'The Git host notifies Argo CD. It renders the Kustomize overlay and diffs it against live state: one Deployment image changed.' },
+    { from: 'argo', to: 'k8s', label: 'server-side apply Deployment', state: { argo: 'Synced, Progressing', k8s: 'rolling to 1.43.0' }, detail: 'Kubernetes starts a rolling update. Argo CD reports Synced and Progressing.' },
+    { phase: 'Regression', from: 'k8s', to: 'mon', label: 'p99 latency 3x, errors rising', tone: 'bad', state: { mon: 'burn-rate alert' }, detail: 'Pods pass readiness but a slow query in 1.43.0 drags latency up. The SLO burn-rate alert fires.' },
+    { phase: 'Rollback', from: 'eng', to: 'git', label: 'git revert 7a1c, push', tone: 'warn', state: { git: 'revert → 1.42.0' }, detail: 'The fastest safe action is reverting the commit, not editing the cluster. The revert is itself reviewed quickly or allowed by a break-glass rule.' },
+    { from: 'argo', to: 'k8s', label: 'apply previous digest', tone: 'ok', state: { k8s: 'rolling to 1.42.0' }, detail: 'The desired state is back to 1.42.0, an image still in the registry. Kubernetes rolls back the same way it rolled forward.' },
+    { from: 'k8s', to: 'mon', label: 'latency back to baseline', tone: 'ok', state: { mon: 'OK', k8s: '1.42.0 running' }, detail: 'The history shows exactly what was deployed, when, by whom, and when it was reverted. This is the audit trail for the postmortem.' },
   ]}
 />
 
@@ -442,6 +442,22 @@ Caveats: reverting a config commit does not revert **data**. If 1.43.0 ran a des
 <Callout type="analogy">
 GitOps is like a **thermostat**. You do not turn the heater on and off yourself; you set the desired temperature (commit to Git) and the thermostat (the agent) keeps measuring the room and adjusting until it matches. If someone opens a window (manual drift), the thermostat notices and compensates. To undo a change, you set the dial back to the old number (git revert), and the log of dial changes tells you exactly who changed what and when.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="During an incident an engineer runs `kubectl edit` to raise memory limits in prod, with Argo CD self-heal enabled. What happens?"
+  options={['Argo CD detects the drift and reverts the change to what Git declares', 'The change persists and Git is updated to match', 'Argo CD deletes and recreates the namespace', 'The API server rejects edits to Argo-managed objects']}
+  answer={0}
+  explain="Self-heal treats any live difference from Git as drift. Emergency changes must go through a Git commit, or self-heal must be paused deliberately."
+/>
+
+<Quiz
+  q="Why pin images by digest rather than a tag such as `latest` in GitOps manifests?"
+  options={['Digests are shorter to type', 'Kubernetes cannot pull images by tag', 'A tag can be moved to a different image with no Git change, so Git no longer describes what runs', 'Digests skip image signing']}
+  answer={2}
+  explain="GitOps relies on Git being the full description of the system. A mutable tag lets the running image change without a commit, breaking audit and rollback."
+/>
 
 ## Interview questions
 

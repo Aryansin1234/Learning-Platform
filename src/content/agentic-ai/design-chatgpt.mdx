@@ -331,15 +331,15 @@ Engineering details:
     { id: 'search', label: 'Search tool', sub: 'web index', x: 80, y: 78, kind: 'external' },
   ]}
   steps={[
-    { from: 'client', to: 'edge', label: 'POST message (SSE)', detail: 'The user asks about today\u2019s news. The edge terminates TLS, validates the session and keeps the connection open for streaming.' },
-    { from: 'orch', to: 'rl', label: 'reserve 4K weighted tokens', tone: 'ok', detail: 'The paid user has budget left. Tokens are reserved now and settled after generation.' },
-    { from: 'orch', to: 'store', label: 'load branch + memories', detail: 'One partition read by user ID returns the active branch, rolling summary and a handful of memories.' },
-    { from: 'orch', to: 'gw', label: 'generate: model auto, P0', detail: 'The router picks the default large model. The gateway places the request in the P0 queue for that pool, preferring the replica holding this conversation\u2019s cached prefix.' },
-    { from: 'gpu', to: 'orch', label: 'tool call: web_search', tone: 'warn', detail: 'The model emits a structured tool call instead of text. The client receives a tool.call event so the UI shows Searching.' },
-    { from: 'orch', to: 'search', label: 'query, top results', detail: 'The orchestrator runs the search, fetches and cleans a few pages, and appends them with source URLs to the context.' },
-    { from: 'gw', to: 'gpu', label: 'continue with results', detail: 'The second model call reuses the KV cache for the shared prefix, so only the new tokens need prefill.' },
-    { from: 'orch', to: 'client', label: 'SSE deltas with citations', tone: 'ok', detail: 'Tokens stream to the client as they are produced, while an output scanner checks windows of text in parallel.' },
-    { from: 'orch', to: 'store', label: 'finalise message, usage', tone: 'ok', detail: 'The full message, citations, model and token usage are stored. Background jobs then update the title, summary and memory.' },
+    { phase: 'Admit', from: 'client', to: 'edge', label: 'POST message (SSE)', ms: 30, detail: 'The user asks about today\u2019s news. The edge terminates TLS, validates the session and keeps the connection open for streaming.' },
+    { from: 'orch', to: 'rl', label: 'reserve 4K weighted tokens', tone: 'ok', ms: 2, state: { rl: '4K reserved' }, detail: 'The paid user has budget left. Tokens are reserved now and settled after generation.' },
+    { from: 'orch', to: 'store', label: 'load branch + memories', ms: 5, state: { orch: 'context assembled' }, detail: 'One partition read by user ID returns the active branch, rolling summary and a handful of memories.' },
+    { phase: 'Generate', from: 'orch', to: 'gw', label: 'generate: model auto, P0', ms: 300, state: { gw: 'P0 queue' }, detail: 'The router picks the default large model. The gateway places the request in the P0 queue for that pool, preferring the replica holding this conversation\u2019s cached prefix.' },
+    { phase: 'Tool call', from: 'gpu', to: 'orch', label: 'tool call: web_search', tone: 'warn', ms: 400, state: { client: 'Searching…' }, detail: 'The model emits a structured tool call instead of text. The client receives a tool.call event so the UI shows Searching.' },
+    { from: 'orch', to: 'search', label: 'query, top results', ms: 600, state: { orch: 'results in context' }, detail: 'The orchestrator runs the search, fetches and cleans a few pages, and appends them with source URLs to the context.' },
+    { from: 'gw', to: 'gpu', label: 'continue with results', ms: 300, state: { gpu: 'prefix KV reused' }, detail: 'The second model call reuses the KV cache for the shared prefix, so only the new tokens need prefill.' },
+    { phase: 'Stream', from: 'orch', to: 'client', label: 'SSE deltas with citations', tone: 'ok', ms: 2000, state: { client: 'streaming' }, detail: 'Tokens stream to the client as they are produced, while an output scanner checks windows of text in parallel.' },
+    { from: 'orch', to: 'store', label: 'finalise message, usage', tone: 'ok', ms: 10, state: { store: 'message saved', rl: 'usage settled' }, detail: 'The full message, citations, model and token usage are stored. Background jobs then update the title, summary and memory.' },
   ]}
 />
 
@@ -506,6 +506,22 @@ flowchart LR
 <Callout type="analogy">
 A **busy restaurant with a small number of very expensive chefs**. The host (gateway) seats guests and checks reservations (tier limits). The waiter (orchestrator) collects the order history and allergies (context and memory) and writes a clear ticket. Tickets queue by priority; VIP tables go first and the kitchen can suggest a simpler dish (smaller model) when slammed. Chefs cook many dishes at once (batching), and dishes go out course by course as soon as each is ready (streaming). Nobody hires extra chefs in five minutes, so the manager plans capacity for Friday night.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The next turn of a long conversation lands on a different inference replica than the previous turn. What is the main cost?"
+  options={['The conversation history is lost', 'The prefix is not in that replica’s KV cache, so the whole context is prefilled again, raising TTFT and GPU cost', 'The SSE connection has to be reopened', 'The user’s rate limit bucket resets']}
+  answer={1}
+  explain="History lives in the database, but the KV cache lives on the GPU replica. Cache-aware routing avoids re-running prefill over thousands of tokens."
+/>
+
+<Quiz
+  q="Why does the orchestrator reserve tokens from the rate limiter before generation and settle them afterwards?"
+  options={['It makes generation faster', 'It lets the gateway cache the response', 'Redis buckets only support integer reservations', 'Output length is unknown upfront, so reserving an estimate stops concurrent requests overshooting the budget, and settling corrects to actual usage']}
+  answer={3}
+  explain="Charging only after generation lets many parallel requests pass a nearly empty bucket. Reserve then reconcile is the usual pattern for token-based limits."
+/>
 
 ## Interview questions
 

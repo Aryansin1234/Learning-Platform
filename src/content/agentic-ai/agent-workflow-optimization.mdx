@@ -397,14 +397,14 @@ The numbers are illustrative but the shape is typical: most of the win came from
     { id: 'pay', label: 'Refund API', sub: 'idempotent', x: 94, y: 50, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'orch', label: 'I want a refund for order 8812', detail: 'The run starts with a budget of 15 steps, $0.25 and a 45 second deadline, chosen from the p99 of successful refund runs.' },
-    { from: 'orch', to: 'small', label: 'merged triage call', detail: 'One schema-constrained small-model call returns intent, order ID, item and frustration score. This replaced three frontier calls.' },
-    { from: 'orch', to: 'tools', label: 'prefetch order, customer, policy', tone: 'ok', detail: 'As soon as the order ID is known, the three read-only lookups fire in parallel. Latency is the longest branch, about 400 ms.' },
-    { from: 'orch', to: 'rules', label: 'eligibility check', detail: 'Deterministic code decides whether the refund is within policy. No LLM call, no hallucinated policy.' },
-    { from: 'orch', to: 'big', label: 'plan with cached prefix', detail: 'The frontier model sees a byte-stable system prompt and tool list, so 7,000 of 9,000 input tokens are cache reads. TTFT drops noticeably.' },
-    { from: 'orch', to: 'pay', label: 'issue_refund with idempotency key', tone: 'ok', detail: 'The side effect runs exactly once even if the step is retried. It is never speculated.' },
-    { from: 'orch', to: 'big', label: 'draft reply, streamed', detail: 'The reply streams to the customer while it is generated. Perceived latency is time to first token.' },
-    { from: 'orch', to: 'small', label: 'verify draft vs decision', detail: 'A small judge checks the draft matches the rules-engine decision. On disagreement the run escalates to a human queue instead of retrying blindly.' },
+    { phase: 'Triage', from: 'user', to: 'orch', label: 'I want a refund for order 8812', ms: 20, state: { orch: '15 steps · $0.25 left' }, detail: 'The run starts with a budget of 15 steps, $0.25 and a 45 second deadline, chosen from the p99 of successful refund runs.' },
+    { from: 'orch', to: 'small', label: 'merged triage call', ms: 350, state: { orch: 'intent=refund 8812' }, detail: 'One schema-constrained small-model call returns intent, order ID, item and frustration score. This replaced three frontier calls.' },
+    { phase: 'Gather', from: 'orch', to: 'tools', label: 'prefetch order, customer, policy', tone: 'ok', ms: 400, state: { tools: '3 reads done' }, detail: 'As soon as the order ID is known, the three read-only lookups fire in parallel. Latency is the longest branch, about 400 ms.' },
+    { from: 'orch', to: 'rules', label: 'eligibility check', ms: 5, state: { rules: 'eligible' }, detail: 'Deterministic code decides whether the refund is within policy. No LLM call, no hallucinated policy.' },
+    { phase: 'Act', from: 'orch', to: 'big', label: 'plan with cached prefix', ms: 900, state: { big: '7K of 9K cached' }, detail: 'The frontier model sees a byte-stable system prompt and tool list, so 7,000 of 9,000 input tokens are cache reads. TTFT drops noticeably.' },
+    { from: 'orch', to: 'pay', label: 'issue_refund with idempotency key', tone: 'ok', ms: 250, state: { pay: 'refunded once' }, detail: 'The side effect runs exactly once even if the step is retried. It is never speculated.' },
+    { phase: 'Reply', from: 'orch', to: 'big', label: 'draft reply, streamed', ms: 1500, detail: 'The reply streams to the customer while it is generated. Perceived latency is time to first token.' },
+    { from: 'orch', to: 'small', label: 'verify draft vs decision', ms: 300, state: { small: 'draft verified' }, detail: 'A small judge checks the draft matches the rules-engine decision. On disagreement the run escalates to a human queue instead of retrying blindly.' },
   ]}
 />
 
@@ -512,6 +512,22 @@ For the infrastructure side, see [Scaling Agent Infrastructure](#/agentic-ai/sca
 <Callout type="analogy">
 Optimising an agent is like streamlining a **restaurant kitchen**. First you stop cooking dishes nobody orders (delete steps). Then you buy pre-chopped onions instead of asking the chef to chop them (code instead of LLM). You have one cook plate the starter and the sauce together (merge). Several cooks work at once on independent dishes (DAG). The prep cook starts the rice when a table of four sits down, before they order (speculation). The most popular dish gets a dedicated station (fast path), and only the unusual orders go to the head chef (model per step). A timer on each table makes sure no order sits for an hour (budgets).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Three independent read-only lookups take 120 ms, 400 ms and 250 ms when run one after another. Roughly how long does the stage take once they run in parallel?"
+  options={['770 ms', '400 ms', '250 ms', '123 ms']}
+  answer={1}
+  explain="Parallel branches finish when the slowest one does, so the stage drops from the sum (770 ms) to the longest branch, about 400 ms plus a little overhead."
+/>
+
+<Quiz
+  q="You move a per-request timestamp from the top of the system prompt to the end of the user message. What mainly improves?"
+  options={['Model output quality', 'Tool call accuracy', 'Refusal rate', 'Prompt cache hit rate, because the prefix stays byte-identical across runs']}
+  answer={3}
+  explain="Prompt caches match on an exact prefix. Any volatile value near the top invalidates everything after it, so moving it to the end keeps the long stable prefix cacheable."
+/>
 
 ## Interview questions
 

@@ -90,16 +90,16 @@ A first visit to a page over a new connection pays for several network round tri
     { id: 'db', label: 'PostgreSQL', sub: 'same AZ', x: 88, y: 30, kind: 'db' },
   ]}
   steps={[
-    { from: 'browser', to: 'dns', label: 'A? shop.example', detail: 'Cache miss, so the resolver walks the DNS hierarchy. About 20 ms here; zero if the answer is cached.' },
-    { from: 'dns', to: 'browser', label: 'A 203.0.113.7 (TTL 60)', detail: 'The browser now knows the load balancer address. Running total: 20 ms.' },
-    { from: 'browser', to: 'lb', label: 'TCP SYN → SYN-ACK', detail: 'The TCP handshake costs one round trip, 30 ms. Running total: 50 ms.' },
-    { from: 'browser', to: 'lb', label: 'TLS 1.3 ClientHello → Finished', detail: 'TLS 1.3 needs one more round trip (TLS 1.2 needed two). Running total: 80 ms. HTTP/3 over QUIC merges this with the transport handshake.' },
-    { from: 'browser', to: 'lb', label: 'GET /product/42 (HTTP/2)', detail: 'The actual request leaves the browser. Half a round trip until it arrives: about 15 ms.' },
-    { from: 'lb', to: 'app', label: 'GET /product/42', detail: 'Inside the datacenter a hop costs well under a millisecond, but a queue on a busy server can add much more.' },
-    { from: 'app', to: 'db', label: 'SELECT … WHERE id = 42', detail: 'An indexed lookup takes about 2 ms. An N+1 query loop here is the classic way to turn 2 ms into 200 ms.' },
-    { from: 'app', to: 'lb', label: '200 OK, 48 KB HTML', detail: 'Server time in total is about 25 ms: routing, queries and templating.' },
-    { from: 'lb', to: 'browser', label: '200 OK (first byte at ~135 ms)', tone: 'ok', detail: 'Time to first byte is around 135 ms. The rest of the 48 KB arrives over the next round trips as TCP slow start opens the window.' },
-    { from: 'browser', to: 'browser', label: 'parse, CSS, JS, paint', tone: 'warn', detail: 'Fetching CSS and JavaScript, layout and paint often take longer than everything before. The page becomes visible after roughly 300 to 500 ms.' },
+    { phase: 'Connection setup', from: 'browser', to: 'dns', label: 'A? shop.example', ms: 10, detail: 'Cache miss, so the resolver walks the DNS hierarchy. About 20 ms here; zero if the answer is cached.' },
+    { from: 'dns', to: 'browser', label: 'A 203.0.113.7 (TTL 60)', ms: 10, state: { browser: 'DNS cached 60 s' }, detail: 'The browser now knows the load balancer address. Running total: 20 ms.' },
+    { from: 'browser', to: 'lb', label: 'TCP SYN → SYN-ACK', ms: 30, state: { lb: 'TCP open' }, detail: 'The TCP handshake costs one round trip, 30 ms. Running total: 50 ms.' },
+    { from: 'browser', to: 'lb', label: 'TLS 1.3 ClientHello → Finished', ms: 30, state: { lb: 'TLS 1.3 session' }, detail: 'TLS 1.3 needs one more round trip (TLS 1.2 needed two). Running total: 80 ms. HTTP/3 over QUIC merges this with the transport handshake.' },
+    { phase: 'Request', from: 'browser', to: 'lb', label: 'GET /product/42 (HTTP/2)', ms: 15, detail: 'The actual request leaves the browser. Half a round trip until it arrives: about 15 ms.' },
+    { phase: 'Server work', from: 'lb', to: 'app', label: 'GET /product/42', ms: 1, detail: 'Inside the datacenter a hop costs well under a millisecond, but a queue on a busy server can add much more.' },
+    { from: 'app', to: 'db', label: 'SELECT … WHERE id = 42', ms: 2, detail: 'An indexed lookup takes about 2 ms. An N+1 query loop here is the classic way to turn 2 ms into 200 ms.' },
+    { from: 'app', to: 'lb', label: '200 OK, 48 KB HTML', ms: 22, detail: 'Server time in total is about 25 ms: routing, queries and templating.' },
+    { phase: 'Response', from: 'lb', to: 'browser', label: '200 OK (first byte at ~135 ms)', tone: 'ok', ms: 15, state: { browser: 'TTFB 135 ms' }, detail: 'Time to first byte is around 135 ms. The rest of the 48 KB arrives over the next round trips as TCP slow start opens the window.' },
+    { from: 'browser', to: 'browser', label: 'parse, CSS, JS, paint', tone: 'warn', ms: 250, state: { browser: 'painted ~385 ms' }, detail: 'Fetching CSS and JavaScript, layout and paint often take longer than everything before. The page becomes visible after roughly 300 to 500 ms.' },
   ]}
 />
 
@@ -185,6 +185,8 @@ flowchart LR
 
 The parallel formula assumes **independent** failures. Two replicas sharing a rack, a region, a config push or a bug fail together, so real numbers are lower.
 
+<AvailabilityCalc />
+
 ## Trade-offs between the three
 
 | Technique | Latency | Throughput | Availability | Notes |
@@ -252,6 +254,22 @@ The parallel formula assumes **independent** failures. Two replicas sharing a ra
 <Callout type="analogy">
 A **highway**: latency is how long your one car takes to get from A to B; throughput is how many cars pass a point per hour; bandwidth is the number of lanes; availability is how often the road is open. Near rush hour (high utilisation), adding a few more cars causes a jam and travel time explodes: that is the queueing knee.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A page calls three services in sequence, each 99.9% available. What is the best case availability of the page?"
+  options={['99.9%', 'About 99.7%', 'About 99.97%', '99.999%']}
+  answer={1}
+  explain="Serial dependencies multiply: `0.999^3 ≈ 0.997`. Every synchronous dependency you add lowers the ceiling."
+/>
+
+<Quiz
+  q="p50 latency is 40 ms but p99 is 2 s. Which cause is most likely?"
+  options={['The network round trip is too long for everyone', 'A small share of requests hits queueing, GC pauses, cold caches or a slow dependency', 'The CDN is misconfigured for all users', 'The database index is missing for every query']}
+  answer={1}
+  explain="A healthy median with a huge tail points at something that affects only some requests: queueing near saturation, garbage collection, cache misses or one slow downstream call. Fan-out makes tails worse."
+/>
 
 ## Interview questions
 

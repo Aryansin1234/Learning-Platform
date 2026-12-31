@@ -117,16 +117,16 @@ Tips: round every number to one significant digit, keep units in every step, and
     { id: 'servers', label: 'Servers', sub: 'app tier', x: 12, y: 78, kind: 'service' },
   ]}
   steps={[
-    { from: 'assume', to: 'qps', label: '100M new URLs/day, 10:1 reads', detail: 'Assume 100 million new short links a day, ten redirects per link created, 500 bytes per record and five years of retention.' },
-    { from: 'qps', to: 'qps', label: '~1.2K W/s, ~12K R/s', detail: '100M / 10^5 = 1,000, more precisely about 1,160 writes per second. Reads are ten times that. Peak at 2x: about 25K reads per second.' },
-    { from: 'qps', to: 'storage', label: '100M × 500 B = 50 GB/day', detail: 'Each record holds the short code, the long URL, timestamps and owner, rounded to 500 bytes including index overhead.' },
-    { from: 'storage', to: 'storage', label: '90 TB raw, 270 TB x3', detail: '50 GB × 365 ≈ 18 TB a year, about 90 TB over five years, or about 270 TB with three replicas. That means a sharded or distributed store.' },
+    { phase: 'Traffic', from: 'assume', to: 'qps', label: '100M new URLs/day, 10:1 reads', detail: 'Assume 100 million new short links a day, ten redirects per link created, 500 bytes per record and five years of retention.' },
+    { from: 'qps', to: 'qps', label: '~1.2K W/s, ~12K R/s', state: { qps: '25K peak reads/s' }, detail: '100M / 10^5 = 1,000, more precisely about 1,160 writes per second. Reads are ten times that. Peak at 2x: about 25K reads per second.' },
+    { phase: 'Storage', from: 'qps', to: 'storage', label: '100M × 500 B = 50 GB/day', detail: 'Each record holds the short code, the long URL, timestamps and owner, rounded to 500 bytes including index overhead.' },
+    { from: 'storage', to: 'storage', label: '90 TB raw, 270 TB x3', state: { storage: '270 TB replicated' }, detail: '50 GB × 365 ≈ 18 TB a year, about 90 TB over five years, or about 270 TB with three replicas. That means a sharded or distributed store.' },
     { from: 'storage', to: 'storage', label: '182B keys: 7 chars', detail: '100M × 365 × 5 ≈ 182 billion links. 62^7 is about 3.5 trillion codes, so seven characters leave plenty of room.' },
-    { from: 'storage', to: 'bw', label: '12K × 500 B ≈ 6 MB/s out', tone: 'ok', detail: 'Ingress is about 0.6 MB/s and egress about 6 MB/s, roughly 50 Mbit/s. Bandwidth is not the bottleneck here.' },
+    { phase: 'Network and memory', from: 'storage', to: 'bw', label: '12K × 500 B ≈ 6 MB/s out', tone: 'ok', state: { bw: '~50 Mbit/s' }, detail: 'Ingress is about 0.6 MB/s and egress about 6 MB/s, roughly 50 Mbit/s. Bandwidth is not the bottleneck here.' },
     { from: 'bw', to: 'cache', label: '20% × 1B reads × 500 B', detail: 'About 1 billion redirects a day. Caching the hottest 20% needs about 100 GB, an upper bound because popular links repeat.' },
-    { from: 'cache', to: 'cache', label: '100 GB: 3 Redis nodes', detail: 'Three nodes with 64 GB each, plus replicas, hold the hot set and absorb most of the 25K peak reads.' },
-    { from: 'cache', to: 'servers', label: '25K peak / 2K per server', detail: 'If one app server handles about 2,000 redirects per second, peak needs about 13 servers.' },
-    { from: 'servers', to: 'servers', label: '~20 servers, 3 AZs', tone: 'ok', detail: 'Add headroom to stay below the queueing knee and survive losing a whole zone: about 20 servers. The real bottleneck is storage, not compute.' },
+    { from: 'cache', to: 'cache', label: '100 GB: 3 Redis nodes', state: { cache: '100 GB hot set' }, detail: 'Three nodes with 64 GB each, plus replicas, hold the hot set and absorb most of the 25K peak reads.' },
+    { phase: 'Compute', from: 'cache', to: 'servers', label: '25K peak / 2K per server', detail: 'If one app server handles about 2,000 redirects per second, peak needs about 13 servers.' },
+    { from: 'servers', to: 'servers', label: '~20 servers, 3 AZs', tone: 'ok', state: { servers: '20 × app' }, detail: 'Add headroom to stay below the queueing knee and survive losing a whole zone: about 20 servers. The real bottleneck is storage, not compute.' },
   ]}
 />
 
@@ -138,6 +138,10 @@ Tips: round every number to one significant digit, keep units in every step, and
 | Bandwidth | ~0.6 MB/s in, ~6 MB/s out |
 | Cache | ~100 GB hot set |
 | App servers | ~20 including headroom |
+
+Now try your own numbers. Start from a preset, change one assumption at a time and see which resource becomes the bottleneck.
+
+<EstimationCalc />
 
 ## Worked example: Twitter-like timeline
 
@@ -241,6 +245,22 @@ flowchart TB
 <Callout type="analogy">
 Planning food for a party: 40 guests, about 3 slices of pizza each, 8 slices per pizza, so about 15 pizzas, plus a couple extra in case more people come. You do not count crumbs; you just make sure you are not off by a factor of ten.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="10 million users each make 10 requests a day. Roughly what is the average QPS?"
+  options={['About 100', 'About 1,000', 'About 10,000', 'About 100,000']}
+  answer={1}
+  explain="100M requests ÷ ~10⁵ seconds per day ≈ 1,000 requests per second. Multiply by 2-3× for the peak."
+/>
+
+<Quiz
+  q="You store 1 KB per write, 100M writes a day, for 5 years with 3 replicas. Roughly how much disk?"
+  options={['About 500 GB', 'About 18 TB', 'About 550 TB', 'About 5 PB']}
+  answer={2}
+  explain="100 GB a day × 365 ≈ 36 TB a year, × 5 ≈ 180 TB, × 3 replicas ≈ 550 TB."
+/>
 
 ## Interview questions
 

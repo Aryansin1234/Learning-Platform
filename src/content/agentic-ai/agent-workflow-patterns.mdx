@@ -240,15 +240,15 @@ stateDiagram-v2
     { id: 'mail', label: 'Email API', sub: 'send', x: 25, y: 82, kind: 'external' },
   ]}
   steps={[
-    { from: 'in', to: 'router', label: 'charged twice for A-77', detail: 'A new thread starts. The router, a cheap model, labels the ticket as refund.' },
+    { phase: 'Route', from: 'in', to: 'router', label: 'charged twice for A-77', state: { router: 'category=refund' }, detail: 'A new thread starts. The router, a cheap model, labels the ticket as refund.' },
     { from: 'router', to: 'gen', label: 'category=refund', detail: 'A conditional edge sends refund and technical tickets to drafting and everything else to a human queue.' },
-    { from: 'gen', to: 'judge', label: 'draft v1', detail: 'The large model drafts a reply. State now holds the draft and attempts=1.' },
-    { from: 'judge', to: 'gen', label: 'fix: cite refund window', tone: 'warn', detail: 'The evaluator finds a policy gap. Its feedback is written into state and the loop returns to drafting.' },
-    { from: 'gen', to: 'judge', label: 'draft v2', detail: 'The second draft uses the feedback. attempts=2, still under the cap of 3.' },
-    { from: 'judge', to: 'ckpt', label: 'PASS, interrupt for approval', tone: 'ok', detail: 'The draft passes. Because it is a refund, the graph hits interrupt. State is checkpointed and the worker is free.' },
-    { from: 'ckpt', to: 'human', label: 'approval request', detail: 'The UI shows the exact draft. The lead could approve, edit or reject. This can take minutes or hours.' },
-    { from: 'human', to: 'ckpt', label: 'resume: approve', tone: 'ok', detail: 'Resuming with the thread ID loads the checkpoint and continues from the approval node, not from the start.' },
-    { from: 'ckpt', to: 'mail', label: 'send reply (idempotent)', tone: 'ok', detail: 'The send node runs once. An idempotency key on the ticket ID makes a replay after a crash harmless.' },
+    { phase: 'Draft loop', from: 'gen', to: 'judge', label: 'draft v1', state: { gen: 'attempts=1' }, detail: 'The large model drafts a reply. State now holds the draft and attempts=1.' },
+    { from: 'judge', to: 'gen', label: 'fix: cite refund window', tone: 'warn', state: { judge: 'feedback in state' }, detail: 'The evaluator finds a policy gap. Its feedback is written into state and the loop returns to drafting.' },
+    { from: 'gen', to: 'judge', label: 'draft v2', state: { gen: 'attempts=2', judge: null }, detail: 'The second draft uses the feedback. attempts=2, still under the cap of 3.' },
+    { phase: 'Approval', from: 'judge', to: 'ckpt', label: 'PASS, interrupt for approval', tone: 'ok', state: { ckpt: 'checkpoint saved' }, detail: 'The draft passes. Because it is a refund, the graph hits interrupt. State is checkpointed and the worker is free.' },
+    { from: 'ckpt', to: 'human', label: 'approval request', state: { human: 'approval pending' }, detail: 'The UI shows the exact draft. The lead could approve, edit or reject. This can take minutes or hours.' },
+    { from: 'human', to: 'ckpt', label: 'resume: approve', tone: 'ok', state: { human: 'approved', ckpt: 'resumed' }, detail: 'Resuming with the thread ID loads the checkpoint and continues from the approval node, not from the start.' },
+    { phase: 'Send', from: 'ckpt', to: 'mail', label: 'send reply (idempotent)', tone: 'ok', state: { mail: 'sent once' }, detail: 'The send node runs once. An idempotency key on the ticket ID makes a replay after a crash harmless.' },
   ]}
 />
 
@@ -373,6 +373,22 @@ A practical process:
 <Callout type="analogy">
 Think of a **restaurant kitchen**. **Prompt chaining** is the line: prep, cook, plate. **Routing** is the host sending guests to the bar or the dining room. **Parallelization** is several cooks working different dishes for the same table. **Orchestrator-workers** is the head chef reading an unusual order and assigning stations on the fly. **Evaluator-optimizer** is the chef tasting and sending a dish back until it is right. **Human gates** are the manager signing off before comping a meal. You do not need a head chef improvising for a sandwich shop.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A cheap router classifies tickets well, but some arrive with low confidence or an unknown category. What is the safest default route for them?"
+  options={['The most capable drafting branch', 'Retry classification until it returns a confident label', 'A human queue or a general fallback branch', 'Drop them and log a warning']}
+  answer={2}
+  explain="Routing errors send input to a branch with the wrong prompt and tools. A conservative fallback for uncertain cases contains the damage of a misclassification."
+/>
+
+<Quiz
+  q="Why does the final send step carry an idempotency key on the ticket ID?"
+  options={['A crash after sending but before the checkpoint can replay the node, and the key turns the second send into a no-op', 'It makes the email API respond faster', 'It encrypts the message body', 'It lets the evaluator grade the sent email']}
+  answer={0}
+  explain="Checkpointed workflows give at-least-once execution of a node. Side effects must be idempotent so a replay after failure does not email the customer twice."
+/>
 
 ## Interview questions
 

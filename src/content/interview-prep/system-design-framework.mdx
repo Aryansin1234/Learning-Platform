@@ -235,13 +235,13 @@ sequenceDiagram
     { id: 'risk', label: 'Bottlenecks', sub: 'failures and scale', x: 92, y: 85, kind: 'queue' },
   ]}
   steps={[
-    { from: 'int', to: 'cand', label: 'minute 0: the prompt', detail: 'The interviewer gives a short, vague prompt such as Design Instagram. Do not start drawing. Take a breath and say you will begin by clarifying scope.' },
-    { from: 'cand', to: 'req', label: 'min 0-5: scope', detail: 'Ask 3 to 5 questions about users, core features, scale, latency and consistency. Write functional, non-functional and out-of-scope lists on the board. These become your checklist.' },
-    { from: 'req', to: 'est', label: 'min 5-10: numbers', tone: 'warn', detail: 'Turn daily active users into read and write QPS, storage per year and bandwidth. Round aggressively. Say the conclusion each number implies, for example that photos need object storage and a CDN.' },
-    { from: 'est', to: 'api', label: 'min 10-18: contract', detail: 'Sketch 3 to 6 endpoints with pagination and idempotency where relevant, then the core entities, keys and access patterns. Pick stores because of access patterns.' },
-    { from: 'api', to: 'hld', label: 'min 18-25: end to end', tone: 'ok', detail: 'Draw client, edge, load balancer, services, caches, queues and stores. Walk one write and one read through it out loud. Tick every functional requirement.' },
-    { from: 'int', to: 'deep', label: 'min 25-40: go deeper', detail: 'Offer two or three areas and let the interviewer choose, or pick the one where the naive design breaks. Use problem, options, trade-off, choice, failure mode.' },
-    { from: 'hld', to: 'risk', label: 'min 40-44: weak spots', tone: 'warn', detail: 'Name single points of failure, the first component to break at 10x load, what happens when the cache or a region dies, and what you would monitor.' },
+    { phase: 'Scope', from: 'int', to: 'cand', label: 'minute 0: the prompt', detail: 'The interviewer gives a short, vague prompt such as Design Instagram. Do not start drawing. Take a breath and say you will begin by clarifying scope.' },
+    { from: 'cand', to: 'req', label: 'min 0-5: scope', state: { req: 'FR, NFR, out of scope' }, detail: 'Ask 3 to 5 questions about users, core features, scale, latency and consistency. Write functional, non-functional and out-of-scope lists on the board. These become your checklist.' },
+    { from: 'req', to: 'est', label: 'min 5-10: numbers', tone: 'warn', state: { est: 'QPS, storage, bandwidth' }, detail: 'Turn daily active users into read and write QPS, storage per year and bandwidth. Round aggressively. Say the conclusion each number implies, for example that photos need object storage and a CDN.' },
+    { phase: 'Design', from: 'est', to: 'api', label: 'min 10-18: contract', state: { api: 'endpoints + entities' }, detail: 'Sketch 3 to 6 endpoints with pagination and idempotency where relevant, then the core entities, keys and access patterns. Pick stores because of access patterns.' },
+    { from: 'api', to: 'hld', label: 'min 18-25: end to end', tone: 'ok', state: { hld: 'read + write traced' }, detail: 'Draw client, edge, load balancer, services, caches, queues and stores. Walk one write and one read through it out loud. Tick every functional requirement.' },
+    { phase: 'Deep dive', from: 'int', to: 'deep', label: 'min 25-40: go deeper', state: { deep: 'area chosen' }, detail: 'Offer two or three areas and let the interviewer choose, or pick the one where the naive design breaks. Use problem, options, trade-off, choice, failure mode.' },
+    { phase: 'Wrap-up', from: 'hld', to: 'risk', label: 'min 40-44: weak spots', tone: 'warn', state: { risk: 'SPOFs named' }, detail: 'Name single points of failure, the first component to break at 10x load, what happens when the cache or a region dies, and what you would monitor.' },
     { from: 'cand', to: 'int', label: 'min 44-45: summary', tone: 'ok', detail: 'Three sentences: the core design, the main trade-off and what you would do next. Then hand over for questions.' },
   ]}
 />
@@ -422,6 +422,22 @@ For LLD practice see [Design patterns](#/low-level-design/design-patterns), [Par
 <Callout type="analogy">
 An architect meeting a client. A good architect does not start sketching a skyscraper when the client says "I need a building". They ask how many people, what budget, which city, how long it must last. They sketch the floor plan before choosing the door handles. Then they spend most of the meeting on the one hard part, such as the foundation on soft ground, and they finish by telling the client what could go wrong and what they would build in phase two.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A product has 100 million daily active users who each make 20 reads per day. Roughly what is the average read QPS?"
+  options={['About 2,300', 'About 23,000', 'About 230,000', 'About 2.3 million']}
+  answer={1}
+  explain="2 billion reads divided by about 86,400 seconds is roughly 23,000 per second. Peak is often 2 to 3 times higher."
+/>
+
+<Quiz
+  q="Your high-level design is done at minute 25 when the interviewer asks what happens if a celebrity posts. What is the best move?"
+  options={['Note it in the parking lot and continue with your own plan', 'Say it is out of scope for this round', 'Restart with a different architecture', 'Treat it as the deep dive they want and work through fan-out trade-offs']}
+  answer={3}
+  explain="Interviewer questions at this point are hints about where they want depth. Following them with options, a choice and failure modes earns the strongest signal."
+/>
 
 ## Interview questions
 

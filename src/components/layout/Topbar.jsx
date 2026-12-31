@@ -250,11 +250,9 @@ export default function Topbar({ onMenu, onSearch, isHome }) {
   return (
     <header className={`topbar island ${ctx.scrolled ? 'is-scrolled' : ''} ${contextual ? 'is-contextual' : ''} ${isHome ? 'is-home' : ''}`}>
       <div className="tb-left">
-        {!isHome && (
-          <button className="icon-btn menu-btn" onClick={onMenu} aria-label="Toggle navigation">
-            <MenuIcon />
-          </button>
-        )}
+        <button className="icon-btn menu-btn" onClick={onMenu} aria-label="Toggle navigation">
+          <MenuIcon />
+        </button>
         <Link to="/" className="brand">
           <BrandMark size={30} />
           <span className="brand-name">

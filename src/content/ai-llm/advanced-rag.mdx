@@ -239,14 +239,14 @@ stateDiagram-v2
     { id: 'grader', label: 'Grader', sub: 'small model', x: 66, y: 85, kind: 'worker' },
   ]}
   steps={[
-    { from: 'user', to: 'agent', label: 'Which on-call team owns the service in incident 4512?', detail: 'This needs two hops: find the service named in the incident, then find who owns it.' },
-    { from: 'agent', to: 'docs', label: 'search_docs("incident 4512 postmortem")', detail: 'The agent decides to search the postmortem index first. Hybrid search matches the exact incident number via BM25.' },
-    { from: 'docs', to: 'agent', label: '5 chunks: payments-ledger timeout', tone: 'ok', detail: 'The top chunk names the affected service: payments-ledger.' },
-    { from: 'agent', to: 'grader', label: 'grade chunks', detail: 'A small model checks whether the retrieved chunks actually mention the service. They do, so no rewrite is needed.' },
-    { from: 'agent', to: 'sql', label: 'owner_of("payments-ledger")', detail: 'Ownership lives in a service catalogue table, so the agent uses a SQL tool rather than document search.' },
-    { from: 'sql', to: 'agent', label: 'team: ledger-core', tone: 'ok', detail: 'Structured data gives an exact answer that vector search would struggle with.' },
-    { from: 'agent', to: 'agent', label: 'check budget, compose', detail: 'The agent has enough evidence after two tool calls and stays within its limit of four rounds.' },
-    { from: 'agent', to: 'user', label: 'ledger-core [postmortem, catalogue]', tone: 'ok', detail: 'The answer cites both the postmortem and the catalogue row, and the trace records every tool call for evaluation.' },
+    { phase: 'Plan', from: 'user', to: 'agent', label: 'Which on-call team owns the service in incident 4512?', ms: 50, detail: 'This needs two hops: find the service named in the incident, then find who owns it.' },
+    { phase: 'Hop 1', from: 'agent', to: 'docs', label: 'search_docs("incident 4512 postmortem")', ms: 700, state: { agent: 'round 1/4' }, detail: 'The agent decides to search the postmortem index first. Hybrid search matches the exact incident number via BM25.' },
+    { from: 'docs', to: 'agent', label: '5 chunks: payments-ledger timeout', tone: 'ok', ms: 120, state: { agent: 'svc: payments-ledger' }, detail: 'The top chunk names the affected service: payments-ledger.' },
+    { from: 'agent', to: 'grader', label: 'grade chunks', ms: 250, state: { grader: 'relevant, no rewrite' }, detail: 'A small model checks whether the retrieved chunks actually mention the service. They do, so no rewrite is needed.' },
+    { phase: 'Hop 2', from: 'agent', to: 'sql', label: 'owner_of("payments-ledger")', ms: 600, state: { agent: 'round 2/4' }, detail: 'Ownership lives in a service catalogue table, so the agent uses a SQL tool rather than document search.' },
+    { from: 'sql', to: 'agent', label: 'team: ledger-core', tone: 'ok', ms: 30, state: { agent: 'owner: ledger-core' }, detail: 'Structured data gives an exact answer that vector search would struggle with.' },
+    { phase: 'Answer', from: 'agent', to: 'agent', label: 'check budget, compose', ms: 900, state: { agent: '2 tool calls, done' }, detail: 'The agent has enough evidence after two tool calls and stays within its limit of four rounds.' },
+    { from: 'agent', to: 'user', label: 'ledger-core [postmortem, catalogue]', tone: 'ok', ms: 50, detail: 'The answer cites both the postmortem and the catalogue row, and the trace records every tool call for evaluation.' },
   ]}
 />
 
@@ -386,6 +386,22 @@ See [Caching](#/data-storage/caching) and [LLM Cost and Latency](#/ai-llm/llm-co
 <Callout type="analogy">
 Basic RAG is asking a librarian one question and taking the first five books handed over. Advanced RAG is a skilled researcher: they rephrase your question, check both the catalogue and the index of exact terms, skim the candidates and keep only the best, read the surrounding chapter rather than one paragraph, and, for hard questions, go back to the shelves several times until the picture is complete.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="With reciprocal rank fusion (k = 60), doc A is ranked 1st by BM25 but missing from the vector results, and doc B is ranked 2nd in both lists. Which ranks higher after fusion?"
+  options={['Doc A, because a first place always wins', 'They tie, because RRF ignores missing lists', 'Doc B, because it collects a score from both lists', 'It depends on the raw BM25 and cosine values']}
+  answer={2}
+  explain="RRF sums 1 / (k + rank). Doc A gets 1/61, about 0.016; doc B gets 2/62, about 0.032. Agreement across retrievers beats a single top rank, and raw scores are never compared."
+/>
+
+<Quiz
+  q="An agentic RAG system sometimes calls search a dozen times on vague questions, blowing the latency budget. What is the best first control?"
+  options={['Raise the temperature so it explores differently', 'Hard caps on rounds and tokens, with a grader or router that stops once evidence is sufficient', 'Switch to a larger embedding model', 'Remove the SQL tool so it has fewer choices']}
+  answer={1}
+  explain="Agent loops need explicit budgets and a stopping signal. Routing simple questions to the single-shot path also keeps the slow agent path for the questions that need it."
+/>
 
 ## Interview questions
 

@@ -184,15 +184,15 @@ Deeper techniques such as parent-child chunks, late chunking and contextual retr
     { id: 'rr', label: 'Reranker', sub: 'cross-encoder', x: 88, y: 80, kind: 'worker' },
   ]}
   steps={[
-    { from: 'src', to: 'chunk', label: 'new doc: API key policy', detail: 'An ingestion job picks up a new or changed document.' },
-    { from: 'chunk', to: 'emb', label: '14 chunks with title prefix', detail: 'The document is split by headings into chunks of a few hundred tokens with small overlap. Each chunk is prefixed with the document and section title.' },
-    { from: 'emb', to: 'vdb', label: 'upsert vector + text + metadata', tone: 'ok', detail: 'Each chunk becomes a normalised vector stored with its text, source ID, section and access labels. The HNSW graph links it to its nearest neighbours.' },
-    { from: 'user', to: 'api', label: 'when do api keys expire?', detail: 'A user searches in natural language. No document contains this exact phrase.' },
-    { from: 'api', to: 'emb', label: 'embed query (query mode)', detail: 'The query is embedded with the same model, using the query prefix or input type the model expects.' },
+    { phase: 'Indexing', from: 'src', to: 'chunk', label: 'new doc: API key policy', detail: 'An ingestion job picks up a new or changed document.' },
+    { from: 'chunk', to: 'emb', label: '14 chunks with title prefix', state: { chunk: '14 chunks' }, detail: 'The document is split by headings into chunks of a few hundred tokens with small overlap. Each chunk is prefixed with the document and section title.' },
+    { from: 'emb', to: 'vdb', label: 'upsert vector + text + metadata', tone: 'ok', state: { vdb: '+14 vectors indexed' }, detail: 'Each chunk becomes a normalised vector stored with its text, source ID, section and access labels. The HNSW graph links it to its nearest neighbours.' },
+    { phase: 'Query', from: 'user', to: 'api', label: 'when do api keys expire?', detail: 'A user searches in natural language. No document contains this exact phrase.' },
+    { from: 'api', to: 'emb', label: 'embed query (query mode)', state: { api: 'query embedded' }, detail: 'The query is embedded with the same model, using the query prefix or input type the model expects.' },
     { from: 'api', to: 'vdb', label: 'top 50, filter team = payments', detail: 'The ANN index walks the graph to the nearest vectors, applying the metadata filter so users only see documents they may access.' },
-    { from: 'vdb', to: 'api', label: '50 candidates with scores', detail: 'Candidates arrive in milliseconds. The relevant chunk says keys expire after 90 days of inactivity, though it never uses the word when.' },
-    { from: 'api', to: 'rr', label: 'score query + each candidate', detail: 'A cross-encoder reads the query and each candidate together, giving more accurate relevance scores than vector similarity alone.' },
-    { from: 'rr', to: 'api', label: 'top 5 reordered', tone: 'ok', detail: 'The best chunks are returned to the user, or passed to an LLM as context in a RAG system.' },
+    { from: 'vdb', to: 'api', label: '50 candidates with scores', state: { api: '50 candidates' }, detail: 'Candidates arrive in milliseconds. The relevant chunk says keys expire after 90 days of inactivity, though it never uses the word when.' },
+    { phase: 'Rerank', from: 'api', to: 'rr', label: 'score query + each candidate', detail: 'A cross-encoder reads the query and each candidate together, giving more accurate relevance scores than vector similarity alone.' },
+    { from: 'rr', to: 'api', label: 'top 5 reordered', tone: 'ok', state: { api: 'top 5 reranked' }, detail: 'The best chunks are returned to the user, or passed to an LLM as context in a RAG system.' },
   ]}
 />
 
@@ -397,6 +397,22 @@ Treat the embedding model as part of the index schema: store the model name and 
 <Callout type="analogy">
 Embeddings are like **placing every book in a giant library by what it is about**, not alphabetically. Cookbooks cluster in one corner, Italian cookbooks in a smaller patch inside it, and a book about pasta history sits nearby. To find something, you walk to the spot where your question would be shelved and look at the closest books (nearest neighbours). An ANN index is a set of signposts that gets you to the right aisle without walking past every shelf. BM25 is the old card catalogue that finds the exact title. A reranker is the librarian who reads your question and the ten books you grabbed and tells you which one actually answers it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="You plan to store 100 million chunks as 1024-dimensional float32 vectors. Roughly how much memory do the raw vectors need, before HNSW graph links?"
+  options={['About 41 GB', 'About 100 GB', 'About 410 GB', 'About 4 TB']}
+  answer={2}
+  explain="100M x 1024 x 4 bytes is about 410 GB. This is why teams use smaller Matryoshka dimensions, int8 or binary quantization, or disk-based indexes at this scale."
+/>
+
+<Quiz
+  q="Recall at 10 on your HNSW index is 0.88 and you need 0.95. Which change typically helps without rebuilding the index?"
+  options={['Raise efSearch, accepting higher query latency', 'Lower efSearch to reduce noise', 'Switch from cosine to Euclidean distance on normalised vectors', 'Reduce M on the existing graph']}
+  answer={0}
+  explain="efSearch is a query-time knob: a wider search beam finds more true neighbours at the cost of latency. M and efConstruction are build-time settings, and on normalised vectors cosine and Euclidean give the same ranking."
+/>
 
 ## Interview questions
 

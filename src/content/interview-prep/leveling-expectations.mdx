@@ -214,13 +214,13 @@ Step through the process many large companies commonly use after the loop.
     { id: 'recr', label: 'Recruiter', sub: 'communicates', x: 75, y: 80, kind: 'user' },
   ]}
   steps={[
-    { from: 'cand', to: 'int', label: 'design and discussion', detail: 'The interviewer records what you said and drew, focusing on evidence for each rubric dimension. Unspoken reasoning cannot be recorded.' },
-    { from: 'int', to: 'score', label: 'written feedback', detail: 'The interviewer writes evidence, a rating per dimension, an overall hire recommendation and often a suggested level.' },
-    { from: 'score', to: 'debrief', label: 'all scorecards', detail: 'Feedback from coding, design, LLD and behavioural rounds is read together. Conflicting signals are discussed.' },
+    { phase: 'Interview', from: 'cand', to: 'int', label: 'design and discussion', state: { int: 'evidence noted' }, detail: 'The interviewer records what you said and drew, focusing on evidence for each rubric dimension. Unspoken reasoning cannot be recorded.' },
+    { from: 'int', to: 'score', label: 'written feedback', state: { score: 'ratings + level' }, detail: 'The interviewer writes evidence, a rating per dimension, an overall hire recommendation and often a suggested level.' },
+    { phase: 'Decision', from: 'score', to: 'debrief', label: 'all scorecards', state: { debrief: 'all rounds read' }, detail: 'Feedback from coding, design, LLD and behavioural rounds is read together. Conflicting signals are discussed.' },
     { from: 'debrief', to: 'hc', label: 'packet and recommendation', tone: 'warn', detail: 'At some companies a committee that did not meet you calibrates the decision against the bar for each level. A strong design round often decides between two adjacent levels.' },
-    { from: 'hc', to: 'recr', label: 'decision and level', tone: 'ok', detail: 'The outcome may be hire at the target level, hire at a lower level, or no hire.' },
-    { from: 'recr', to: 'offer', label: 'offer prepared', tone: 'ok', detail: 'Level determines compensation band and scope of the role.' },
-    { from: 'recr', to: 'cand', label: 'feedback call', detail: 'Feedback detail varies by company. If down-levelled, ask which dimensions were below the target bar.' },
+    { from: 'hc', to: 'recr', label: 'decision and level', tone: 'ok', state: { hc: 'level decided' }, detail: 'The outcome may be hire at the target level, hire at a lower level, or no hire.' },
+    { phase: 'Outcome', from: 'recr', to: 'offer', label: 'offer prepared', tone: 'ok', state: { offer: 'band set by level' }, detail: 'Level determines compensation band and scope of the role.' },
+    { from: 'recr', to: 'cand', label: 'feedback call', state: { cand: 'feedback received' }, detail: 'Feedback detail varies by company. If down-levelled, ask which dimensions were below the target bar.' },
   ]}
 />
 
@@ -319,6 +319,22 @@ Weekly rhythm that works
 <Callout type="analogy">
 Three chefs are asked to cook the same dinner. The line cook follows the recipe well when the head chef checks in. The sous chef runs the kitchen, adjusts when the oven fails and knows why every step is there. The executive chef asks who the guests are and what the budget is, designs a menu the kitchen can deliver every night, and plans for next season. Same meal, three levels.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="After an interview loop, where is the level usually decided?"
+  options={['By the design interviewer alone', 'By the recruiter', 'In a debrief of all interviewers, sometimes with a separate hiring committee calibrating against the level bar', 'By the future manager after the offer']}
+  answer={2}
+  explain="Each interviewer submits evidence and a suggested level, but the decision comes from reading all scorecards together and calibrating them against each level bar."
+/>
+
+<Quiz
+  q="Why does a strong idea you thought of but never said out loud not help your level?"
+  options={['Scorecards record observed evidence, so unspoken reasoning cannot be cited in the debrief', 'Interviewers penalise any silence', 'Hiring committees review a recording instead of notes', 'It does help, as long as the final diagram is correct']}
+  answer={0}
+  explain="Debriefs and committees see only what the interviewer wrote down. Narrating trade-offs is what turns thinking into evidence."
+/>
 
 ## Interview questions
 

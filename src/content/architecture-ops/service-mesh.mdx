@@ -92,16 +92,16 @@ flowchart LR
     { id: 'prom', label: 'Prometheus', sub: 'metrics', x: 90, y: 54, kind: 'db' },
   ]}
   steps={[
-    { from: 'cp', to: 'ea', label: 'xDS: routes, endpoints + SDS cert', detail: 'Before any request, istiod pushes the orders endpoints, the retry policy and a short-lived X.509 certificate carrying the SPIFFE ID of the checkout service account.' },
-    { from: 'app', to: 'ea', label: 'GET http://orders:8080/o/7', detail: 'The app sends plain HTTP. iptables rules in the pod redirect the outbound connection to the sidecar on port 15001.' },
+    { phase: 'Config', from: 'cp', to: 'ea', label: 'xDS: routes, endpoints + SDS cert', state: { ea: 'routes + cert loaded' }, detail: 'Before any request, istiod pushes the orders endpoints, the retry policy and a short-lived X.509 certificate carrying the SPIFFE ID of the checkout service account.' },
+    { phase: 'mTLS call', from: 'app', to: 'ea', label: 'GET http://orders:8080/o/7', detail: 'The app sends plain HTTP. iptables rules in the pod redirect the outbound connection to the sidecar on port 15001.' },
     { from: 'ea', to: 'b1', label: 'TLS ClientHello + client cert', detail: 'The sidecar picks an endpoint and opens mutual TLS to the orders sidecar, presenting its own certificate.' },
-    { from: 'b1', to: 'ea', label: 'cert spiffe://…/sa/orders', tone: 'ok', detail: 'Both sides verify each other against the mesh CA. The client checks it reached orders; the server checks AuthorizationPolicy allows checkout.' },
+    { from: 'b1', to: 'ea', label: 'cert spiffe://…/sa/orders', tone: 'ok', state: { ea: 'mTLS to orders', b1: 'peer: checkout' }, detail: 'Both sides verify each other against the mesh CA. The client checks it reached orders; the server checks AuthorizationPolicy allows checkout.' },
     { from: 'ea', to: 'b1', label: 'GET /o/7 over mTLS', detail: 'The request travels encrypted. The receiving sidecar forwards it to the orders app on localhost.' },
-    { from: 'b1', to: 'ea', label: '503 Service Unavailable', tone: 'bad', detail: 'Pod 1 is overloaded and returns 503.' },
-    { from: 'ea', to: 'b2', label: 'retry 1: GET /o/7', tone: 'warn', detail: 'The VirtualService says attempts 3, perTryTimeout 2s, retryOn 5xx. Envoy waits a short jittered backoff and retries, normally on a different endpoint.' },
+    { phase: 'Retry', from: 'b1', to: 'ea', label: '503 Service Unavailable', tone: 'bad', state: { b1: 'overloaded' }, detail: 'Pod 1 is overloaded and returns 503.' },
+    { from: 'ea', to: 'b2', label: 'retry 1: GET /o/7', tone: 'warn', state: { ea: 'attempt 2 of 3' }, detail: 'The VirtualService says attempts 3, perTryTimeout 2s, retryOn 5xx. Envoy waits a short jittered backoff and retries, normally on a different endpoint.' },
     { from: 'b2', to: 'ea', label: '200 OK', tone: 'ok', detail: 'Pod 2 answers within the per-try timeout.' },
     { from: 'ea', to: 'app', label: '200 OK', tone: 'ok', detail: 'The app sees a single successful response and never knew about the retry.' },
-    { from: 'prom', to: 'ea', label: 'scrape :15020/stats/prometheus', detail: 'Both sidecars recorded istio_requests_total and request duration with source, destination and response code labels, and emitted trace spans.' },
+    { phase: 'Telemetry', from: 'prom', to: 'ea', label: 'scrape :15020/stats/prometheus', state: { prom: 'metrics + spans' }, detail: 'Both sidecars recorded istio_requests_total and request duration with source, destination and response code labels, and emitted trace spans.' },
   ]}
 />
 
@@ -240,6 +240,22 @@ Others: **Consul service mesh** (HashiCorp, works across VMs and Kubernetes), **
 <Callout type="analogy">
 Think of an office building where every employee has a **personal assistant** (sidecar) who handles all their calls: checks the caller's badge, redials if the line is busy, hangs up after a time limit and logs every call. **Head office** (control plane) gives all assistants the same phone book and rules. Ambient mode replaces personal assistants with a **switchboard on each floor**, plus a specialist receptionist only for departments that need one.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An AuthorizationPolicy allows only the checkout service account to call orders. How does the orders sidecar know who is calling?"
+  options={['From the source pod IP address', 'From the SPIFFE identity in the client certificate presented during mTLS', 'From an HTTP header that the app sets', 'From the namespace label on the request']}
+  answer={1}
+  explain="The mesh CA issues each workload a certificate tied to its service account. Pod IPs change and headers can be forged, but the verified certificate identity cannot."
+/>
+
+<Quiz
+  q="A new pod starts and its app makes an outbound call before the Envoy sidecar is ready. What happens?"
+  options={['The request succeeds unencrypted', 'The control plane buffers the request until Envoy starts', 'Kubernetes always delays the app until sidecars are ready', 'The call fails, because iptables redirects it to a proxy that is not listening yet']}
+  answer={3}
+  explain="Traffic interception is set up before the app starts. Native sidecar containers or the holdApplicationUntilProxyStarts setting make the app wait for the proxy."
+/>
 
 ## Interview questions
 

@@ -232,15 +232,15 @@ sequenceDiagram
     { id: 'exp', label: 'HoldExpiryScheduler', sub: 'delay queue', x: 90, y: 82, kind: 'queue' },
   ]}
   steps={[
-    { from: 'u1', to: 'svc', label: 'holdSeats(42, [F7, F8])', detail: 'Asha and Ben both see F7 as available on a seat map that was rendered a few seconds ago. Both click at almost the same time.' },
-    { from: 'svc', to: 'show', label: 'hold: lock, all AVAILABLE?', tone: 'ok', detail: 'Show 42 takes its lock, checks that every requested seat is AVAILABLE, and marks them HELD with hold id H1 and an expiry 8 minutes from now. All or nothing.' },
+    { phase: 'Hold', from: 'u1', to: 'svc', label: 'holdSeats(42, [F7, F8])', detail: 'Asha and Ben both see F7 as available on a seat map that was rendered a few seconds ago. Both click at almost the same time.' },
+    { from: 'svc', to: 'show', label: 'hold: lock, all AVAILABLE?', tone: 'ok', state: { show: 'F7, F8 HELD by H1' }, detail: 'Show 42 takes its lock, checks that every requested seat is AVAILABLE, and marks them HELD with hold id H1 and an expiry 8 minutes from now. All or nothing.' },
     { from: 'u2', to: 'svc', label: 'holdSeats(42, [F7])', detail: 'Ben request arrives a moment later and waits for the same show lock.' },
-    { from: 'show', to: 'svc', label: 'SeatUnavailableException(F7)', tone: 'bad', detail: 'Inside the lock Ben sees F7 is HELD, so his hold fails and nothing changes. The UI refreshes his seat map and asks him to pick another seat.' },
-    { from: 'svc', to: 'price', label: 'price(show, seat) x 2', detail: 'Gold seats at 30000 cents, plus a 1.15 weekend multiplier, gives 34500 each. Prices are computed and frozen at hold time, so the user pays what was shown.' },
-    { from: 'svc', to: 'exp', label: 'schedule expire(H1) at +8 min', detail: 'A DelayQueue entry or scheduled task will release H1 if it is still pending at expiry. Reads also treat expired holds as available, so a late scheduler is not a correctness problem.' },
-    { from: 'svc', to: 'pay', label: 'charge(69000, key=B1)', detail: 'Asha pays. The booking id is the idempotency key, so a retried request never charges twice.' },
-    { from: 'svc', to: 'show', label: 'confirm(H1): still held by H1?', tone: 'ok', detail: 'Under the lock: every seat must still be HELD by H1 and not expired. Only then do the seats become BOOKED. If not, the service refunds the payment.' },
-    { from: 'svc', to: 'u1', label: 'Booking B1 CONFIRMED, ticket', tone: 'ok', detail: 'The expiry task for H1 will later find the booking confirmed and do nothing.' },
+    { from: 'show', to: 'svc', label: 'SeatUnavailableException(F7)', tone: 'bad', state: { u2: 'pick another seat' }, detail: 'Inside the lock Ben sees F7 is HELD, so his hold fails and nothing changes. The UI refreshes his seat map and asks him to pick another seat.' },
+    { phase: 'Payment', from: 'svc', to: 'price', label: 'price(show, seat) x 2', state: { svc: '2 × 34500 frozen' }, detail: 'Gold seats at 30000 cents, plus a 1.15 weekend multiplier, gives 34500 each. Prices are computed and frozen at hold time, so the user pays what was shown.' },
+    { from: 'svc', to: 'exp', label: 'schedule expire(H1) at +8 min', state: { exp: 'H1 due at +8 min' }, detail: 'A DelayQueue entry or scheduled task will release H1 if it is still pending at expiry. Reads also treat expired holds as available, so a late scheduler is not a correctness problem.' },
+    { from: 'svc', to: 'pay', label: 'charge(69000, key=B1)', state: { pay: 'charged 69000' }, detail: 'Asha pays. The booking id is the idempotency key, so a retried request never charges twice.' },
+    { phase: 'Confirm', from: 'svc', to: 'show', label: 'confirm(H1): still held by H1?', tone: 'ok', state: { show: 'F7, F8 BOOKED' }, detail: 'Under the lock: every seat must still be HELD by H1 and not expired. Only then do the seats become BOOKED. If not, the service refunds the payment.' },
+    { from: 'svc', to: 'u1', label: 'Booking B1 CONFIRMED, ticket', tone: 'ok', state: { u1: 'booking B1' }, detail: 'The expiry task for H1 will later find the booking confirmed and do nothing.' },
   ]}
 />
 
@@ -623,6 +623,22 @@ Spend 5 minutes on requirements and say the hold window out loud. Draw the catal
 <Callout type="analogy">
 A **restaurant with a reservation book**. The tables are the seats and they never change. Each evening slot (the show) has its own page in the book. When you call, the host pencils your name next to a table for that slot and says "confirm within ten minutes or I give it away" (the hold). When you pay the deposit, the pencil becomes ink (booked). There is one book and one host per evening, so two callers never get the same table (the show lock).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Asha’s 8 minute hold has expired, but the expiry scheduler is late and F7 is still marked HELD. Ben tries to hold F7 at minute 9. What should happen?"
+  options={['Ben is rejected until the scheduler runs', 'The hold is extended automatically for Asha', 'Asha is charged anyway', 'Ben succeeds, because the hold check treats expired holds as available']}
+  answer={3}
+  explain="Correctness must not depend on the scheduler being on time. Checking the expiry timestamp inside the lock makes the scheduler a cleanup job, not a source of truth."
+/>
+
+<Quiz
+  q="Why does the design compute and freeze ticket prices at hold time?"
+  options={['To reduce database load', 'So the user pays exactly what was shown, even if a pricing rule changes before payment', 'Because PricingStrategy is not thread-safe', 'So refunds can skip the payment gateway']}
+  answer={1}
+  explain="Dynamic or weekend pricing can change between seat selection and payment. Freezing the price on the hold keeps the quoted amount and the charge consistent."
+/>
 
 ## Interview questions
 

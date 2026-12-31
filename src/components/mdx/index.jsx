@@ -1,6 +1,6 @@
 import CodeBlock from './CodeBlock.jsx';
 import Mermaid from './Mermaid.jsx';
-import { Callout, Compare, KeyNumbers, ProsCons, QA, Table } from './Blocks.jsx';
+import { Callout, Compare, KeyNumbers, Layers, ProsCons, QA, Quiz, Steps, Table, Terms, Timeline } from './Blocks.jsx';
 import Walkthrough from './Walkthrough.jsx';
 import ErrorBoundary from '../ErrorBoundary.jsx';
 import * as widgets from '../../widgets/index.js';
@@ -23,9 +23,14 @@ export const mdxComponents = {
   table: Table,
   Callout,
   QA,
+  Quiz,
   ProsCons,
   Compare,
   KeyNumbers,
+  Steps,
+  Layers,
+  Timeline,
+  Terms,
   Mermaid,
   Walkthrough,
   ...safeWidgets,

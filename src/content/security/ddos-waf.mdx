@@ -120,16 +120,16 @@ Limit requests per client key (IP, API key, session, ASN, JA3 or JA4 TLS fingerp
     { id: 'origin', label: 'Origin', sub: 'allows CDN IPs only', x: 88, y: 38, kind: 'service' },
   ]}
   steps={[
-    { from: 'bots', to: 'pop', label: 'GET /search?q=rand… ×3M rps', tone: 'bad', detail: 'Bots send valid-looking HTTPS requests with random query strings so the cache cannot help.' },
-    { from: 'pop', to: 'pop', label: 'anycast: load split over PoPs', detail: 'BGP routes each bot to its nearest PoP. No single location sees more than a fraction of the flood.' },
+    { phase: 'Attack', from: 'bots', to: 'pop', label: 'GET /search?q=rand… ×3M rps', tone: 'bad', state: { bots: 'flooding 3M rps' }, detail: 'Bots send valid-looking HTTPS requests with random query strings so the cache cannot help.' },
+    { from: 'pop', to: 'pop', label: 'anycast: load split over PoPs', state: { pop: 'load spread globally' }, detail: 'BGP routes each bot to its nearest PoP. No single location sees more than a fraction of the flood.' },
     { from: 'pop', to: 'waf', label: 'eval: rate, JA4, bot score', detail: 'Each request is scored: identical TLS fingerprints, no cookies, thousands of requests per second per IP range, low bot score.' },
-    { from: 'waf', to: 'bots', label: '429 / managed challenge / drop', tone: 'bad', detail: 'Rate limit rules return 429, suspicious clients get a JavaScript challenge that scripts fail, known bad sources are dropped.' },
-    { from: 'user', to: 'pop', label: 'GET /search?q=shoes', detail: 'A real shopper hits the same anycast IP at her nearest PoP.' },
-    { from: 'pop', to: 'waf', label: 'bot score 92, under limit', tone: 'ok', detail: 'Browser fingerprint, cookie history and behaviour look human, and she is under the rate limit, so no challenge is needed.' },
+    { from: 'waf', to: 'bots', label: '429 / managed challenge / drop', tone: 'bad', state: { waf: 'blocking flood' }, detail: 'Rate limit rules return 429, suspicious clients get a JavaScript challenge that scripts fail, known bad sources are dropped.' },
+    { phase: 'Real user', from: 'user', to: 'pop', label: 'GET /search?q=shoes', detail: 'A real shopper hits the same anycast IP at her nearest PoP.' },
+    { from: 'pop', to: 'waf', label: 'bot score 92, under limit', tone: 'ok', state: { user: 'human · no challenge' }, detail: 'Browser fingerprint, cookie history and behaviour look human, and she is under the rate limit, so no challenge is needed.' },
     { from: 'waf', to: 'origin', label: 'GET /search + CF-Connecting-IP', detail: 'Clean traffic is forwarded to the origin over a pooled connection, carrying the real client IP in a header.' },
-    { from: 'origin', to: 'waf', label: '200 OK', tone: 'ok', detail: 'The origin sees normal load, because nearly all attack traffic stopped at the edge.' },
-    { from: 'bots', to: 'origin', label: 'SYN → origin IP (bypass)', tone: 'bad', detail: 'Attackers discover the origin IP from old DNS records and try to go around the CDN.' },
-    { from: 'origin', to: 'origin', label: 'drop: src not in CDN ranges', tone: 'warn', detail: 'Security groups only allow the CDN’s published IP ranges (plus authenticated origin pulls), so direct traffic is dropped.' },
+    { from: 'origin', to: 'waf', label: '200 OK', tone: 'ok', state: { origin: 'normal load' }, detail: 'The origin sees normal load, because nearly all attack traffic stopped at the edge.' },
+    { phase: 'Bypass', from: 'bots', to: 'origin', label: 'SYN → origin IP (bypass)', tone: 'bad', detail: 'Attackers discover the origin IP from old DNS records and try to go around the CDN.' },
+    { from: 'origin', to: 'origin', label: 'drop: src not in CDN ranges', tone: 'warn', state: { origin: 'direct SYNs dropped' }, detail: 'Security groups only allow the CDN’s published IP ranges (plus authenticated origin pulls), so direct traffic is dropped.' },
   ]}
 />
 
@@ -214,6 +214,22 @@ Edge protection is useless if the origin is reachable directly.
 <Callout type="analogy">
 A DDoS is a **flash mob blocking the entrance of a shop**. Anycast is opening **hundreds of entrances around the city**, so the mob splits up. The WAF is a **door guard who checks bags** for weapons (malicious payloads). Bot management is the guard noticing that 500 people are wearing the same coat and walking in perfect rhythm. Origin protection is **bricking up the back door**, so the crowd cannot sneak in from the alley.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Bots flood a CDN-fronted site with `GET /search?q=` plus a random string. Why does the CDN cache not absorb the load?"
+  options={['CDNs never cache GET requests', 'HTTPS responses cannot be cached at the edge', 'Every random query string is a cache miss, so each request would be forwarded to the origin', 'Anycast disables caching while an attack is detected']}
+  answer={2}
+  explain="Cache keys include the query string, so unique URLs always miss. That is why L7 floods are stopped by rate limits, bot scoring and challenges rather than caching."
+/>
+
+<Quiz
+  q="Why does a rate limit keyed only on client IP work poorly against a 40k-device botnet HTTP flood?"
+  options={['Rate limits only work at layer 4', 'Each device can stay under the per-IP limit while the combined traffic still overwhelms the origin', 'Botnets spoof source IPs on established TCP connections', 'CDNs strip client IPs before rate limiting']}
+  answer={1}
+  explain="Distributed floods spread load thinly across many IPs. Effective defences add fingerprints, bot scores and per-path or global limits; spoofing is not possible once a TCP handshake is required."
+/>
 
 ## Interview questions
 

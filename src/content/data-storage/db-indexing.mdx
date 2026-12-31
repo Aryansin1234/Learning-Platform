@@ -167,15 +167,15 @@ Here is what happens inside PostgreSQL when that indexed query runs: the planner
     { id: 'heap', label: 'Table heap', sub: 'orders pages', x: 58, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'pg', label: 'SELECT * ... WHERE customer_id=1001', detail: 'The query arrives. The planner sees a filter on customer_id and an index on that column.' },
-    { from: 'pg', to: 'pg', label: 'estimate 37 rows → Index Scan', detail: 'Using table statistics, the planner estimates very few matching rows, so an index scan is far cheaper than reading the whole table.' },
-    { from: 'pg', to: 'root', label: 'seek customer_id = 1001', detail: 'The executor starts at the root page of the B-tree, usually already in shared buffers.' },
+    { phase: 'Planning', from: 'app', to: 'pg', label: 'SELECT * ... WHERE customer_id=1001', detail: 'The query arrives. The planner sees a filter on customer_id and an index on that column.' },
+    { from: 'pg', to: 'pg', label: 'estimate 37 rows → Index Scan', state: { pg: 'plan: Index Scan' }, detail: 'Using table statistics, the planner estimates very few matching rows, so an index scan is far cheaper than reading the whole table.' },
+    { phase: 'Index seek', from: 'pg', to: 'root', label: 'seek customer_id = 1001', detail: 'The executor starts at the root page of the B-tree, usually already in shared buffers.' },
     { from: 'root', to: 'inner', label: 'follow child for 1000-1999', detail: 'Each page holds sorted separator keys. A binary search picks the child pointer that covers 1001.' },
     { from: 'inner', to: 'leaf', label: 'follow child → leaf page', detail: 'Three or four levels are enough for hundreds of millions of rows, so this is only a few page reads.' },
-    { from: 'leaf', to: 'pg', label: 'TIDs (4521,7) (4521,9) ...', detail: 'The leaf holds entries for key 1001, each pointing to a tuple ID: heap page number and slot.' },
-    { from: 'pg', to: 'heap', label: 'read heap page 4521', detail: 'The executor follows each TID into the table. When many rows match, Postgres switches to a Bitmap Heap Scan to read each page once, in order.' },
-    { from: 'heap', to: 'pg', label: 'tuples + MVCC visibility check', detail: 'Postgres indexes do not store visibility, so each tuple is checked against the snapshot. An index-only scan can skip this when the visibility map says the page is all-visible.' },
-    { from: 'pg', to: 'app', label: '37 rows in 0.2 ms', tone: 'ok', detail: 'Rows stream back. Without the index this was a sequential scan of every page.' },
+    { from: 'leaf', to: 'pg', label: 'TIDs (4521,7) (4521,9) ...', state: { pg: '37 TIDs to fetch' }, detail: 'The leaf holds entries for key 1001, each pointing to a tuple ID: heap page number and slot.' },
+    { phase: 'Heap fetch', from: 'pg', to: 'heap', label: 'read heap page 4521', state: { heap: 'page 4521 in buffers' }, detail: 'The executor follows each TID into the table. When many rows match, Postgres switches to a Bitmap Heap Scan to read each page once, in order.' },
+    { from: 'heap', to: 'pg', label: 'tuples + MVCC visibility check', state: { pg: 'visible rows only' }, detail: 'Postgres indexes do not store visibility, so each tuple is checked against the snapshot. An index-only scan can skip this when the visibility map says the page is all-visible.' },
+    { from: 'pg', to: 'app', label: '37 rows in 0.2 ms', tone: 'ok', state: { app: '37 rows · 0.2 ms', pg: null }, detail: 'Rows stream back. Without the index this was a sequential scan of every page.' },
   ]}
 />
 
@@ -258,6 +258,22 @@ flowchart LR
 <Callout type="analogy">
 The **index at the back of a book**. To find every mention of "sharding" you don't read 600 pages; you look it up alphabetically and jump to the listed pages. A composite index is a **phone book** sorted by last name then first name: easy to find all the Sharmas, useless for finding everyone named Priya. Adding a new chapter means updating the index too, which is why writes get slower.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A table has a B-tree index on created_at, yet `WHERE date(created_at) = '2026-01-01'` does a sequential scan. Why?"
+  options={['The table statistics are out of date', 'B-tree indexes cannot store timestamps', 'Wrapping the column in a function hides it from the index; use a range predicate or an expression index', 'The index is only used for ORDER BY']}
+  answer={2}
+  explain="The index is sorted by created_at, not by date(created_at). Rewrite as created_at in a half-open day range, or create an index on the expression."
+/>
+
+<Quiz
+  q="95% of rows in a 50 million row table have status active. Why does the planner ignore the index on status for `WHERE status = 'active'`?"
+  options={['The index is corrupted and needs REINDEX', 'Fetching 95% of rows through random index lookups costs more than one sequential scan', 'B-tree indexes do not support equality on text', 'PostgreSQL never uses indexes on low-cardinality columns']}
+  answer={1}
+  explain="Indexes pay off for selective predicates. When most rows match, a sequential scan reads each page once in order, which is cheaper than millions of random heap fetches."
+/>
 
 ## Interview questions
 

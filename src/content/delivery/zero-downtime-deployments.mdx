@@ -293,14 +293,14 @@ db.Close()
     { id: 'syn', label: 'Synthetic probe', sub: 'every 5s', x: 8, y: 12, kind: 'external' },
   ]}
   steps={[
-    { from: 'ctl', to: 'new', label: 'create surge pod v2', detail: 'maxSurge allows one extra pod, so capacity goes to 13 instead of dropping to 11. The new pod starts, its startup probe holds off liveness.' },
-    { from: 'new', to: 'new', label: 'warm pools, load config, ready', tone: 'ok', detail: 'Readiness returns 200 only after the DB pool and config are loaded. minReadySeconds then waits 10 more seconds to catch an early crash.' },
-    { from: 'lb', to: 'new', label: 'added to endpoints, slow start', detail: 'The ingress begins routing to v2, ramping its share so a cold JIT and empty cache do not get a full share at once.' },
-    { from: 'ctl', to: 'old', label: 'terminate v1: preStop sleep 10s', tone: 'warn', detail: 'Endpoint removal and preStop start at the same time. The pod keeps serving while every proxy learns it is leaving.' },
-    { from: 'lb', to: 'old', label: 'removed from endpoints', detail: 'Within a few seconds no new requests are routed to v1. Requests already in flight continue.' },
-    { from: 'old', to: 'old', label: 'SIGTERM: finish in-flight, exit 0', tone: 'ok', detail: 'After preStop, the app stops accepting, completes in-flight requests, closes keep-alive and DB connections, and exits well within the 45 second grace period.' },
-    { from: 'syn', to: 'lb', label: 'checkout journey: 200, p99 normal', tone: 'ok', detail: 'Synthetic checks running throughout show no errors. Metrics split by version show v2 error rate equal to v1.' },
-    { from: 'ctl', to: 'ctl', label: 'repeat for remaining 11 pods', detail: 'The controller repeats until all pods run v2. If a new pod never becomes ready, the rollout stalls safely with full v1 capacity, and progressDeadlineSeconds flags it.' },
+    { phase: 'Surge', from: 'ctl', to: 'new', label: 'create surge pod v2', state: { ctl: '13 pods (12 + 1)' }, detail: 'maxSurge allows one extra pod, so capacity goes to 13 instead of dropping to 11. The new pod starts, its startup probe holds off liveness.' },
+    { from: 'new', to: 'new', label: 'warm pools, load config, ready', tone: 'ok', state: { new: 'Ready' }, detail: 'Readiness returns 200 only after the DB pool and config are loaded. minReadySeconds then waits 10 more seconds to catch an early crash.' },
+    { from: 'lb', to: 'new', label: 'added to endpoints, slow start', state: { lb: 'v2 ramping' }, detail: 'The ingress begins routing to v2, ramping its share so a cold JIT and empty cache do not get a full share at once.' },
+    { phase: 'Drain', from: 'ctl', to: 'old', label: 'terminate v1: preStop sleep 10s', tone: 'warn', state: { old: 'preStop 10 s' }, detail: 'Endpoint removal and preStop start at the same time. The pod keeps serving while every proxy learns it is leaving.' },
+    { from: 'lb', to: 'old', label: 'removed from endpoints', state: { lb: 'v1 removed' }, detail: 'Within a few seconds no new requests are routed to v1. Requests already in flight continue.' },
+    { from: 'old', to: 'old', label: 'SIGTERM: finish in-flight, exit 0', tone: 'ok', state: { old: 'exited 0' }, detail: 'After preStop, the app stops accepting, completes in-flight requests, closes keep-alive and DB connections, and exits well within the 45 second grace period.' },
+    { phase: 'Verify', from: 'syn', to: 'lb', label: 'checkout journey: 200, p99 normal', tone: 'ok', state: { syn: 'all checks 200' }, detail: 'Synthetic checks running throughout show no errors. Metrics split by version show v2 error rate equal to v1.' },
+    { from: 'ctl', to: 'ctl', label: 'repeat for remaining 11 pods', state: { ctl: '12/12 on v2' }, detail: 'The controller repeats until all pods run v2. If a new pod never becomes ready, the rollout stalls safely with full v1 capacity, and progressDeadlineSeconds flags it.' },
   ]}
 />
 
@@ -403,6 +403,22 @@ db.Close()
 <Callout type="analogy">
 Zero-downtime deployment is like **changing the crew of a restaurant during dinner service**. New cooks arrive and set up their stations before anyone leaves (surge). The host stops seating tables in a section before that waiter goes home (draining), and the waiter finishes serving the tables they already have (in-flight requests). The new cooks must use the same recipes and the same menu numbers (compatibility), because diners ordered from the old menu. And a manager who keeps tasting dishes from the pass (synthetic checks) knows whether service was really uninterrupted.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the ingress slow-start a new pod instead of giving it a full share of traffic right away?"
+  options={['To respect the maxSurge setting', 'Readiness probes require it', 'Cold caches, JIT and connection pools make a new pod slow at first, so a full share can spike its latency and errors', 'To save network bandwidth']}
+  answer={2}
+  explain="Ready only means able to serve, not warmed up. Ramping the weight over tens of seconds lets caches and JIT warm under a gentle load."
+/>
+
+<Quiz
+  q="With maxUnavailable 0, the first new pod never becomes ready. What happens?"
+  options={['Old pods are deleted anyway once progressDeadlineSeconds passes', 'The rollout stalls with all old pods serving and is reported as failing to progress', 'Kubernetes rolls back to the previous ReplicaSet automatically', 'The Deployment scales to zero']}
+  answer={1}
+  explain="No old pod is removed until a new one is available, so capacity is safe. Kubernetes only marks the Deployment as stuck; rolling back is up to you or your tooling."
+/>
 
 ## Interview questions
 

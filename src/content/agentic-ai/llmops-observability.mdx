@@ -264,14 +264,14 @@ Use the same machinery as [Feature Flags](#/architecture-ops/feature-flags) and 
     { id: 'eng', label: 'Engineer', sub: 'on-call', x: 90, y: 50, kind: 'user' },
   ]}
   steps={[
-    { from: 'user', to: 'app', label: 'Where is order 5521?', detail: 'The agent plans, calls the order tool, and composes an answer. Every step is a span in one trace.' },
+    { phase: 'Incident', from: 'user', to: 'app', label: 'Where is order 5521?', detail: 'The agent plans, calls the order tool, and composes an answer. Every step is a span in one trace.' },
     { from: 'app', to: 'llm', label: 'chat: plan + answer', detail: 'Two model calls with prompt version 14. Spans record model, tokens, finish reason and prompt version.' },
-    { from: 'app', to: 'user', label: 'It has shipped', tone: 'bad', detail: 'The tool actually returned status processing. The model misread a field. HTTP status is 200, so no error alarm fires.' },
-    { from: 'user', to: 'app', label: 'thumbs down + trace ID', tone: 'warn', detail: 'Feedback is posted with the trace ID that came back in a response header, so it attaches to the exact trace.' },
-    { from: 'app', to: 'coll', label: 'spans, feedback event', detail: 'The collector strips raw content attributes from the APM path, redacts PII, and keeps full content because the trace has negative feedback.' },
-    { from: 'coll', to: 'obs', label: 'store trace', detail: 'The trace store indexes by prompt version, tenant and feedback score.' },
-    { from: 'eng', to: 'obs', label: 'filter v14 + thumbs down', detail: 'A dashboard shows negative feedback for v14 is three times v13. Opening traces reveals the tool returns a new status enum the prompt does not explain.' },
-    { from: 'eng', to: 'app', label: 'flip label back to v13', tone: 'ok', detail: 'Rollback is a label change in the prompt registry, live in seconds. The failing traces are added to the regression eval set before v15 is drafted.' },
+    { from: 'app', to: 'user', label: 'It has shipped', tone: 'bad', state: { user: 'wrong answer' }, detail: 'The tool actually returned status processing. The model misread a field. HTTP status is 200, so no error alarm fires.' },
+    { phase: 'Feedback', from: 'user', to: 'app', label: 'thumbs down + trace ID', tone: 'warn', state: { app: 'feedback on trace' }, detail: 'Feedback is posted with the trace ID that came back in a response header, so it attaches to the exact trace.' },
+    { from: 'app', to: 'coll', label: 'spans, feedback event', state: { coll: 'full content kept' }, detail: 'The collector strips raw content attributes from the APM path, redacts PII, and keeps full content because the trace has negative feedback.' },
+    { from: 'coll', to: 'obs', label: 'store trace', state: { obs: 'indexed: v14, negative' }, detail: 'The trace store indexes by prompt version, tenant and feedback score.' },
+    { phase: 'Diagnose', from: 'eng', to: 'obs', label: 'filter v14 + thumbs down', state: { eng: 'v14 negatives 3x' }, detail: 'A dashboard shows negative feedback for v14 is three times v13. Opening traces reveals the tool returns a new status enum the prompt does not explain.' },
+    { phase: 'Rollback', from: 'eng', to: 'app', label: 'flip label back to v13', tone: 'ok', state: { app: 'prompt v13 live' }, detail: 'Rollback is a label change in the prompt registry, live in seconds. The failing traces are added to the regression eval set before v15 is drafted.' },
   ]}
 />
 
@@ -382,6 +382,22 @@ Important habits: have a **kill switch** per AI feature, keep a **non-AI fallbac
 <Callout type="analogy">
 Think of a **flight data recorder plus a cockpit dashboard** for a pilot who is creative but occasionally makes things up. The dashboard (metrics) shows speed, fuel burn (tokens and cost) and warnings in real time. The black box (traces with content) records every instruction and every action so investigators can replay a bad landing. The airline only lets a new pilot procedure (prompt version) fly after simulator checks (offline evals), then on a few routes first (canary), and can ground it with one call (rollback).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the agent service return the trace ID to the client, for example in a response header?"
+  options={['It is required for CORS', 'So a later feedback event can be attached to the exact trace that produced the answer', 'It lets the CDN cache the response', 'It signs the response body']}
+  answer={1}
+  explain="Feedback arrives seconds or minutes later as a separate request. Carrying the trace ID links the score to the prompt version, model and tool calls behind it."
+/>
+
+<Quiz
+  q="To save storage you keep a uniform random 1 percent of traces with full content. What is the main problem?"
+  options={['Dashboards stop showing token counts', 'Latency metrics become inaccurate', 'Almost all rare failures and negative-feedback traces are dropped, so tail-based sampling that keeps errors, low scores and slow runs works better', 'OpenTelemetry does not support sampling']}
+  answer={2}
+  explain="The traces you need for debugging are the unusual ones. Decide what to keep after the trace completes, based on outcome, rather than uniformly at the start."
+/>
 
 ## Interview questions
 

@@ -370,14 +370,14 @@ The read path, step by step, including a stale replica and read repair:
     { id: 'disk', label: 'LSM on A', sub: 'memtable + SSTables', x: 38, y: 88, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'coord', label: 'get cart:42 QUORUM', detail: 'The driver hashes the key, looks up the preference list A, B, C in its cached ring and sends the request directly to A, a replica, saving a hop.' },
-    { from: 'coord', to: 'disk', label: 'local read', detail: 'A checks its memtable, then uses Bloom filters to skip SSTables that cannot contain the key, and reads the matching block. Version vector A:5, B:3.' },
-    { from: 'coord', to: 'b', label: 'read cart:42', detail: 'A asks B for the full value. Some systems ask the remaining replicas for a digest only, to save bandwidth.' },
-    { from: 'coord', to: 'c', label: 'digest cart:42', detail: 'A also sends a digest request to C. With R=2 it needs only one of B or C, but asking both hides tail latency (speculative read).' },
-    { from: 'b', to: 'coord', label: 'value, A:5 B:3', tone: 'ok', detail: 'B matches A. Two matching responses satisfy R=2, so A can answer now.' },
-    { from: 'coord', to: 'client', label: 'value, context', tone: 'ok', detail: 'The client gets the value and an opaque context to pass back on its next write.' },
-    { from: 'c', to: 'coord', label: 'digest is A:4 B:3', tone: 'warn', detail: 'C arrives late with an older version: it missed one write, maybe during a brief outage after its hints expired.' },
-    { from: 'coord', to: 'c', label: 'read repair: write A:5 B:3', tone: 'ok', detail: 'A pushes the newest version to C in the background. Frequently read keys converge this way; cold keys rely on Merkle-tree anti-entropy.' },
+    { phase: 'Local read', from: 'client', to: 'coord', label: 'get cart:42 QUORUM', ms: 0.5, detail: 'The driver hashes the key, looks up the preference list A, B, C in its cached ring and sends the request directly to A, a replica, saving a hop.' },
+    { from: 'coord', to: 'disk', label: 'local read', ms: 1, state: { coord: 'A:5 B:3' }, detail: 'A checks its memtable, then uses Bloom filters to skip SSTables that cannot contain the key, and reads the matching block. Version vector A:5, B:3.' },
+    { phase: 'Quorum', from: 'coord', to: 'b', label: 'read cart:42', ms: 1, detail: 'A asks B for the full value. Some systems ask the remaining replicas for a digest only, to save bandwidth.' },
+    { from: 'coord', to: 'c', label: 'digest cart:42', ms: 0.1, detail: 'A also sends a digest request to C. With R=2 it needs only one of B or C, but asking both hides tail latency (speculative read).' },
+    { from: 'b', to: 'coord', label: 'value, A:5 B:3', tone: 'ok', ms: 2, state: { b: 'A:5 B:3', coord: '2 of 2 match' }, detail: 'B matches A. Two matching responses satisfy R=2, so A can answer now.' },
+    { from: 'coord', to: 'client', label: 'value, context', tone: 'ok', ms: 0.5, detail: 'The client gets the value and an opaque context to pass back on its next write.' },
+    { phase: 'Repair', from: 'c', to: 'coord', label: 'digest is A:4 B:3', tone: 'warn', ms: 15, state: { c: 'stale A:4 B:3' }, detail: 'C arrives late with an older version: it missed one write, maybe during a brief outage after its hints expired.' },
+    { from: 'coord', to: 'c', label: 'read repair: write A:5 B:3', tone: 'ok', ms: 1, state: { c: 'A:5 B:3' }, detail: 'A pushes the newest version to C in the background. Frequently read keys converge this way; cold keys rely on Merkle-tree anti-entropy.' },
   ]}
 />
 
@@ -453,6 +453,22 @@ The read path, step by step, including a stale replica and read repair:
 <Callout type="analogy">
 A chain of **libraries with no head office**. Every book is shelved in three branches chosen by its catalogue number. Any librarian can take your request and phone two of the three branches; if both agree, you get the answer. If a branch is closed, a neighbour holds the returned book with a sticky note saying where it belongs (hinted handoff). Once a month, branches compare checksummed inventory lists section by section and only recount the shelves that disagree (Merkle trees). Librarians learn which branches are open by chatting with a few colleagues each morning (gossip).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A shopping cart table runs with N=3, W=1, R=1 for lowest latency. What is the main consequence?"
+  options={['Writes block until all three replicas acknowledge', 'Reads may miss the latest write and concurrent writes create siblings the application must merge', 'The cluster becomes unavailable if one node fails', 'Hinted handoff is disabled']}
+  answer={1}
+  explain="R + W = 2 is not greater than N = 3, so read and write sets need not overlap. You trade freshness for latency and rely on versioning plus merge."
+/>
+
+<Quiz
+  q="Replicas for each key sit in three different zones, with N=3 and QUORUM reads and writes. One entire zone goes down. What happens?"
+  options={['All writes fail until the zone returns', 'Only reads succeed', 'Writes succeed only through hinted handoff and reads fail', 'Reads and writes both still succeed, because 2 of 3 replicas per key remain']}
+  answer={3}
+  explain="A quorum of 2 is still reachable for every key. Writes missed by the down zone are fixed later by hints, read repair and anti-entropy."
+/>
 
 ## Interview questions
 

@@ -224,15 +224,15 @@ What to notice:
     { id: 'kb', label: 'Policy search', sub: 'retrieval tool', x: 66, y: 88, kind: 'cache' },
   ]}
   steps={[
-    { from: 'user', to: 'host', label: 'Can I return order A-1042?', detail: 'The host builds the context: system prompt, tool schemas, and the user message.' },
-    { from: 'host', to: 'llm', label: 'messages + 2 tool schemas', detail: 'Step 1 of the loop. The model sees the goal and the available tools.' },
-    { from: 'llm', to: 'host', label: 'tool_call get_order(A-1042)', detail: 'The model decides it needs facts first. It returns a structured tool call, not an answer.' },
-    { from: 'host', to: 'crm', label: 'GET /orders/A-1042', detail: 'The host validates arguments, checks permissions for this user, and executes the call.' },
-    { from: 'crm', to: 'host', label: 'delivered 12 days ago', tone: 'ok', detail: 'The result is appended to the transcript as a tool message, the observation.' },
-    { from: 'host', to: 'llm', label: 'messages + observation', detail: 'Step 2. The model now knows the delivery date but not the return policy.' },
-    { from: 'llm', to: 'host', label: 'tool_call search_policy(returns)', detail: 'It chooses a second tool. The path was not hard-coded; the model picked it from what it learned.' },
-    { from: 'host', to: 'kb', label: 'search returns window', detail: 'Retrieval returns the relevant policy chunk: returns accepted within 30 days of delivery.' },
-    { from: 'host', to: 'user', label: 'Yes, 18 days left to return', tone: 'ok', detail: 'Step 3. With both facts in context the model returns a final answer with no tool calls, which ends the loop.' },
+    { phase: 'Context', from: 'user', to: 'host', label: 'Can I return order A-1042?', ms: 10, detail: 'The host builds the context: system prompt, tool schemas, and the user message.' },
+    { phase: 'Step 1', from: 'host', to: 'llm', label: 'messages + 2 tool schemas', ms: 20, state: { host: 'step 1' }, detail: 'Step 1 of the loop. The model sees the goal and the available tools.' },
+    { from: 'llm', to: 'host', label: 'tool_call get_order(A-1042)', ms: 800, detail: 'The model decides it needs facts first. It returns a structured tool call, not an answer.' },
+    { from: 'host', to: 'crm', label: 'GET /orders/A-1042', ms: 80, detail: 'The host validates arguments, checks permissions for this user, and executes the call.' },
+    { from: 'crm', to: 'host', label: 'delivered 12 days ago', tone: 'ok', ms: 2, state: { host: 'order fact stored' }, detail: 'The result is appended to the transcript as a tool message, the observation.' },
+    { phase: 'Step 2', from: 'host', to: 'llm', label: 'messages + observation', ms: 20, state: { host: 'step 2' }, detail: 'Step 2. The model now knows the delivery date but not the return policy.' },
+    { from: 'llm', to: 'host', label: 'tool_call search_policy(returns)', ms: 700, detail: 'It chooses a second tool. The path was not hard-coded; the model picked it from what it learned.' },
+    { from: 'host', to: 'kb', label: 'search returns window', ms: 120, state: { host: 'policy chunk stored' }, detail: 'Retrieval returns the relevant policy chunk: returns accepted within 30 days of delivery.' },
+    { phase: 'Answer', from: 'host', to: 'user', label: 'Yes, 18 days left to return', tone: 'ok', ms: 900, state: { host: 'done · 3 LLM calls' }, detail: 'Step 3. With both facts in context the model returns a final answer with no tool calls, which ends the loop.' },
   ]}
 />
 
@@ -380,6 +380,22 @@ flowchart TB
 <Callout type="analogy">
 A **workflow** is a recipe card: follow steps 1 to 6 in order. An **agent** is a cook who is told "make dinner from what is in the fridge". The cook looks in the fridge (observe), decides what to make (think), chops and tastes (act), and adjusts based on how it tastes (feedback), stopping when dinner is ready or the guests arrive (stopping condition). The kitchen owner still decides which knives the cook may use and asks to be consulted before anything goes in the expensive oven (permissions and approval gates).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An agent re-sends the full transcript on every step and each step adds about 2K tokens. Going from 10 to 20 steps, roughly how do total input tokens change?"
+  options={['They double', 'They roughly quadruple', 'They stay about the same', 'They grow by about 10 percent']}
+  answer={1}
+  explain="Step i re-sends about i x 2K tokens, so the total grows with n squared. Twice the steps means about four times the input tokens unless you cache or compact."
+/>
+
+<Quiz
+  q="The model emits a tool call to fetch an order that belongs to a different customer. Where should this be stopped?"
+  options={['In the system prompt, by telling the model to only use the current user', 'By the model itself on the next step', 'By the user noticing the wrong answer', 'In the host, which validates arguments and checks permissions before executing the tool']}
+  answer={3}
+  explain="The model only proposes calls. Your code executes them, so authorisation must be enforced there with the real user identity, not trusted to the prompt."
+/>
 
 ## Interview questions
 

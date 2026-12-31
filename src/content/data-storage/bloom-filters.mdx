@@ -140,14 +140,14 @@ LSM-tree databases (RocksDB, Cassandra, HBase, LevelDB, ScyllaDB) keep a Bloom f
     { id: 'sst3', label: 'SSTable L2', sub: 'oldest', x: 78, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'mem', label: 'lookup user:991', detail: 'Reads check the in-memory memtable first because it holds the newest writes.' },
-    { from: 'mem', to: 'client', label: 'not in memtable', tone: 'warn', detail: 'The key was written long ago, so it has already been flushed to an SSTable on disk.' },
-    { from: 'client', to: 'bf', label: 'probe filter for L0', detail: 'Instead of reading the L0 file, the engine hashes the key k times and checks the bits in the in-memory Bloom filter for that file.' },
-    { from: 'bf', to: 'bf', label: 'L0: a bit is 0, definitely absent', tone: 'ok', detail: 'One zero bit is proof the key was never written to this file. A disk read is skipped entirely.' },
-    { from: 'bf', to: 'bf', label: 'L1: all bits 1, maybe present', tone: 'warn', detail: 'All probed bits are set. This could be a real hit or a 1% false positive, so the engine must check the file.' },
-    { from: 'bf', to: 'sst2', label: 'read index block + data block', detail: 'One disk or page-cache read for the L1 file. It turns out to be a false positive: the key is not there.' },
-    { from: 'bf', to: 'sst3', label: 'L2: maybe present, read block', detail: 'The L2 filter also says maybe. This time the data block really contains user:991.' },
-    { from: 'sst3', to: 'client', label: 'value found', tone: 'ok', detail: 'Two disk reads instead of three. With dozens of SSTables, filters cut point-lookup I/O to roughly one read per query, which is why LSM engines always keep them in memory.' },
+    { phase: 'Memtable', from: 'client', to: 'mem', label: 'lookup user:991', detail: 'Reads check the in-memory memtable first because it holds the newest writes.' },
+    { from: 'mem', to: 'client', label: 'not in memtable', tone: 'warn', state: { mem: 'no user:991' }, detail: 'The key was written long ago, so it has already been flushed to an SSTable on disk.' },
+    { phase: 'Filter probes', from: 'client', to: 'bf', label: 'probe filter for L0', detail: 'Instead of reading the L0 file, the engine hashes the key k times and checks the bits in the in-memory Bloom filter for that file.' },
+    { from: 'bf', to: 'bf', label: 'L0: a bit is 0, definitely absent', tone: 'ok', state: { bf: 'L0 skipped' }, detail: 'One zero bit is proof the key was never written to this file. A disk read is skipped entirely.' },
+    { from: 'bf', to: 'bf', label: 'L1: all bits 1, maybe present', tone: 'warn', state: { bf: 'L0 skipped · L1 maybe' }, detail: 'All probed bits are set. This could be a real hit or a 1% false positive, so the engine must check the file.' },
+    { phase: 'Disk reads', from: 'bf', to: 'sst2', label: 'read index block + data block', state: { sst2: 'false positive' }, detail: 'One disk or page-cache read for the L1 file. It turns out to be a false positive: the key is not there.' },
+    { from: 'bf', to: 'sst3', label: 'L2: maybe present, read block', state: { sst3: 'user:991 found' }, detail: 'The L2 filter also says maybe. This time the data block really contains user:991.' },
+    { from: 'sst3', to: 'client', label: 'value found', tone: 'ok', state: { client: '2 disk reads, not 3' }, detail: 'Two disk reads instead of three. With dozens of SSTables, filters cut point-lookup I/O to roughly one read per query, which is why LSM engines always keep them in memory.' },
   ]}
 />
 
@@ -358,6 +358,22 @@ Related: [Storage Engines](#/data-storage/storage-engines), [Caching](#/data-sto
 <Callout type="analogy">
 A Bloom filter is a **nightclub bouncer with a checklist of tick marks** rather than names. When someone arrives, the bouncer checks a few boxes derived from their name. If any box is unticked, that person was definitely never on the list. If all are ticked, they are probably on it, so the bouncer calls the manager (the real database) to confirm. The bouncer never forgets a real guest, and only occasionally sends a stranger to the manager by mistake.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A Bloom filter was sized for 10 million items at 1% false positives (about 9.6 bits per item, 7 hash functions). You insert 20 million items instead. Roughly what false positive rate do you now get?"
+  options={['Still about 1%', 'About 2%', 'About 15%', 'About 50%']}
+  answer={2}
+  explain="With 4.8 bits per item and k = 7, the rate is about (1 - e^-1.46)^7, roughly 15%. Error grows much faster than linearly once a filter is overfilled."
+/>
+
+<Quiz
+  q="Two services each keep a Bloom filter of seen ids, with the same size and the same hash functions. How do you get a filter for the union of both sets?"
+  options={['Bitwise AND of the two bit arrays', 'You cannot; rebuild from the original items', 'Add the bit arrays as integers', 'Bitwise OR of the two bit arrays']}
+  answer={3}
+  explain="An item sets the same bit positions in both filters, so OR-ing them gives exactly the filter you would get by inserting both sets. AND only approximates the intersection."
+/>
 
 ## Interview questions
 

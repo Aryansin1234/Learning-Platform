@@ -352,14 +352,14 @@ These tools can be exposed over MCP so any compliant agent framework can use the
     { id: 'tms', label: 'TMS', sub: 'system of record', x: 85, y: 15, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'agent', label: 'Which late shipments hurt key accounts this week?', detail: 'The agent receives tools generated from the ontology, filtered to what this planner is allowed to see and do.' },
+    { phase: 'Query', from: 'user', to: 'agent', label: 'Which late shipments hurt key accounts this week?', state: { agent: 'planner-scoped tools' }, detail: 'The agent receives tools generated from the ontology, filtered to what this planner is allowed to see and do.' },
     { from: 'agent', to: 'onto', label: 'search_shipment is_late=true region=EU', detail: 'A typed search on the derived is_late property. The ontology applies the planner row filter automatically.' },
-    { from: 'onto', to: 'wh', label: 'query backing dataset', detail: 'The ontology compiles the filter into SQL on core.shipments and returns the first 20 matches with key properties.' },
-    { from: 'agent', to: 'onto', label: 'get_shipment_orders, get_order_customer', detail: 'The agent follows links to find affected orders and customers instead of guessing joins.' },
-    { from: 'agent', to: 'sem', label: 'metric_net_revenue by customer, trailing 12 months', detail: 'Account importance comes from the governed revenue metric, so it matches the finance dashboard.' },
-    { from: 'agent', to: 'user', label: 'Proposes rerouting SH-4471 to DHLX', tone: 'warn', detail: 'reroute_shipment is marked high impact, so the agent proposes it with reasoning and waits for confirmation.' },
-    { from: 'user', to: 'agent', label: 'Approve', tone: 'ok', detail: 'The planner confirms. The agent calls the action as the planner, not as a service account.' },
-    { from: 'onto', to: 'tms', label: 'reroute via TMS API, audit logged', tone: 'ok', detail: 'The same action code the app uses validates, writes back to the TMS with an idempotency key, updates the object and records an audit entry tagged with agent and user.' },
+    { from: 'onto', to: 'wh', label: 'query backing dataset', state: { onto: '20 late shipments' }, detail: 'The ontology compiles the filter into SQL on core.shipments and returns the first 20 matches with key properties.' },
+    { phase: 'Reasoning', from: 'agent', to: 'onto', label: 'get_shipment_orders, get_order_customer', detail: 'The agent follows links to find affected orders and customers instead of guessing joins.' },
+    { from: 'agent', to: 'sem', label: 'metric_net_revenue by customer, trailing 12 months', state: { agent: 'key accounts ranked' }, detail: 'Account importance comes from the governed revenue metric, so it matches the finance dashboard.' },
+    { phase: 'Action', from: 'agent', to: 'user', label: 'Proposes rerouting SH-4471 to DHLX', tone: 'warn', state: { agent: 'awaiting approval' }, detail: 'reroute_shipment is marked high impact, so the agent proposes it with reasoning and waits for confirmation.' },
+    { from: 'user', to: 'agent', label: 'Approve', tone: 'ok', state: { agent: 'approved by planner' }, detail: 'The planner confirms. The agent calls the action as the planner, not as a service account.' },
+    { from: 'onto', to: 'tms', label: 'reroute via TMS API, audit logged', tone: 'ok', state: { tms: 'SH-4471 via DHLX', agent: null }, detail: 'The same action code the app uses validates, writes back to the TMS with an idempotency key, updates the object and records an audit entry tagged with agent and user.' },
   ]}
 />
 
@@ -456,6 +456,22 @@ Start with the **three to five object types** the first workflow needs. Ontologi
 <Callout type="analogy">
 Raw tables are like the **wiring and plumbing behind the walls** of a building. An ontology is the **floor plan and the labelled controls**: rooms (objects), doors between them (links), and switches, thermostats and locks (actions), each with rules about who may use them. Visitors and staff navigate by the floor plan, not by tracing pipes. A semantic layer is the **building's meter panel**: everyone reads electricity and water usage from the same calibrated meters instead of estimating it themselves. An AI agent is a new staff member: hand it the floor plan and a keycard with the right access, not a wrench and the blueprints of the pipes.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An agent answering a question about net revenue writes its own SUM over the orders table and gets a different number from the finance dashboard. What is the right fix?"
+  options={['Add more SQL examples to the prompt', 'Raise the model temperature so it explores other queries', 'Cache the agent answer so it is at least consistent', 'Have the agent call the governed revenue metric in the semantic layer, so the definition matches finance']}
+  answer={3}
+  explain="Metric definitions such as returns, currency and date rules belong in one governed place. Agents should consume them, not reinvent them."
+/>
+
+<Quiz
+  q="Why should the ops app and the agent both call the same reroute_shipment action code?"
+  options={['So validation, idempotency, write-back and audit behave the same whoever the caller is', 'Because agents cannot call REST APIs directly', 'Because it makes the agent respond faster', 'So the agent can skip the approval step when the app already validated']}
+  answer={0}
+  explain="One action implementation means one set of rules. A separate agent path would drift and become a back door around validation and audit."
+/>
 
 ## Interview questions
 

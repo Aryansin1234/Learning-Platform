@@ -267,15 +267,15 @@ flowchart LR
     { id: 'tts', label: 'TTS', sub: 'streaming voice', x: 84, y: 18, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'sfu', label: 'Opus frames: where is my order', detail: 'Audio arrives in 20 ms frames over UDP. The media server forwards them to the agent worker in the same region.' },
-    { from: 'sfu', to: 'stt', label: 'audio stream', detail: 'Streaming STT emits partial transcripts while the caller is still speaking. VAD tracks speech and silence.' },
-    { from: 'stt', to: 'orc', label: 'end of turn + final transcript', tone: 'ok', detail: 'A semantic turn detector decides the sentence is complete after a short pause, instead of waiting for a long silence timeout.' },
-    { from: 'orc', to: 'llm', label: 'prompt + tool schema', detail: 'The orchestrator sends the cached system prompt, conversation history and the new transcript. The model calls get_order_status.' },
-    { from: 'orc', to: 'tts', label: 'One moment, checking now', detail: 'While the tool runs, the agent speaks a short filler so the caller does not hear dead air.' },
-    { from: 'llm', to: 'tts', label: 'stream: Your order shipped...', detail: 'With the tool result, the LLM streams its answer. TTS starts synthesising from the first phrase, so audio begins before the full answer exists.' },
-    { from: 'tts', to: 'user', label: 'audio playback', detail: 'Audio flows back through the media server. Time from end of speech to first answer audio is the key latency metric.' },
-    { from: 'user', to: 'orc', label: 'barge-in: wait, which address', tone: 'warn', detail: 'The caller interrupts. Echo-cancelled audio is detected as real speech, TTS playback is stopped and the LLM stream is cancelled.' },
-    { from: 'orc', to: 'orc', label: 'truncate history to heard text', tone: 'ok', detail: 'The assistant message in history is cut to what was actually played, so the next reply does not assume the caller heard the rest.' },
+    { phase: 'Listen', from: 'user', to: 'sfu', label: 'Opus frames: where is my order', ms: 30, detail: 'Audio arrives in 20 ms frames over UDP. The media server forwards them to the agent worker in the same region.' },
+    { from: 'sfu', to: 'stt', label: 'audio stream', ms: 100, state: { stt: 'partial transcript' }, detail: 'Streaming STT emits partial transcripts while the caller is still speaking. VAD tracks speech and silence.' },
+    { from: 'stt', to: 'orc', label: 'end of turn + final transcript', tone: 'ok', ms: 200, state: { stt: 'turn ended' }, detail: 'A semantic turn detector decides the sentence is complete after a short pause, instead of waiting for a long silence timeout.' },
+    { phase: 'Think', from: 'orc', to: 'llm', label: 'prompt + tool schema', ms: 350, state: { llm: 'tool: get_order_status' }, detail: 'The orchestrator sends the cached system prompt, conversation history and the new transcript. The model calls get_order_status.' },
+    { from: 'orc', to: 'tts', label: 'One moment, checking now', ms: 150, state: { tts: 'speaking filler' }, detail: 'While the tool runs, the agent speaks a short filler so the caller does not hear dead air.' },
+    { phase: 'Speak', from: 'llm', to: 'tts', label: 'stream: Your order shipped...', ms: 400, state: { tts: 'speaking answer' }, detail: 'With the tool result, the LLM streams its answer. TTS starts synthesising from the first phrase, so audio begins before the full answer exists.' },
+    { from: 'tts', to: 'user', label: 'audio playback', ms: 200, detail: 'Audio flows back through the media server. Time from end of speech to first answer audio is the key latency metric.' },
+    { phase: 'Barge-in', from: 'user', to: 'orc', label: 'barge-in: wait, which address', tone: 'warn', ms: 100, state: { tts: 'stopped', llm: 'stream cancelled' }, detail: 'The caller interrupts. Echo-cancelled audio is detected as real speech, TTS playback is stopped and the LLM stream is cancelled.' },
+    { from: 'orc', to: 'orc', label: 'truncate history to heard text', tone: 'ok', ms: 5, state: { orc: 'history truncated' }, detail: 'The assistant message in history is cut to what was actually played, so the next reply does not assume the caller heard the rest.' },
   ]}
 />
 
@@ -377,6 +377,22 @@ Text-to-image models are mostly **diffusion** (or the closely related flow-match
 <Callout type="analogy">
 A cascaded voice agent is a **relay team with an interpreter**: one runner listens and writes notes, the next thinks, the last reads the answer aloud. You can read every note, but each hand-off costs time and the tone of voice is lost on paper. A speech-to-speech model is **one person who listens and replies directly**: faster and more natural, but you cannot read their notes before they speak.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your voice agent ends a turn after a fixed 1.2 s of silence. Callers find it sluggish, but shorter timeouts make it cut people off mid-thought. What is the best fix?"
+  options={['A semantic end-of-turn model that combines a short pause with whether the utterance sounds complete', 'Send uncompressed PCM instead of Opus', 'Use a larger LLM so answers are better', 'Play a filler phrase after every caller turn']}
+  answer={0}
+  explain="Silence alone cannot tell a finished question from a pause to think. Turn-detection models use the transcript and prosody, allowing a few hundred milliseconds of pause when the sentence is clearly complete."
+/>
+
+<Quiz
+  q="Why can one high-resolution screenshot cost more input tokens than a page of text when sent to a vision-language model?"
+  options={['Images are billed at a flat per-pixel rate', 'VLMs always run a separate paid OCR step first', 'The image is split into patches or tiles and each becomes visual tokens in the context', 'Images force the provider to switch to a larger model']}
+  answer={2}
+  explain="Visual encoders turn image patches into embeddings that occupy context like text tokens. Higher resolution means more tiles and more tokens; downscaling or a low-detail mode reduces cost when fine detail is not needed."
+/>
 
 ## Interview questions
 

@@ -1,0 +1,364 @@
+export const meta = {
+  title: 'Data Quality, Contracts & Lineage',
+  summary: 'Keeping data trustworthy at scale: producer-owned data contracts, schema registries and safe evolution, automated quality checks, lineage with OpenLineage, data observability and data mesh ownership.',
+  level: 'Intermediate',
+  tags: ['data contracts', 'schema registry', 'schema evolution', 'Great Expectations', 'Soda', 'dbt tests', 'OpenLineage', 'data observability', 'data mesh'],
+  order: 4,
+};
+
+<Callout type="tldr">
+Most data incidents are not crashes; they are **silent wrong numbers** caused by an upstream change nobody announced. **Data contracts** make producers own a versioned schema and guarantees, a **schema registry** blocks breaking changes before deploy, **quality checks** test freshness, volume, schema and distributions on every run, and **lineage** shows exactly which dashboards and models a bad table affects.
+</Callout>
+
+## Definition
+
+- **Data quality**: how fit data is for its use, measured along dimensions such as **freshness, completeness, validity, uniqueness, consistency and accuracy**.
+- **Data contract**: an explicit, versioned agreement between a data **producer** and its **consumers**: schema, semantics, quality rules, freshness SLA, ownership and change policy. It is enforced in code and CI, not just written in a wiki.
+- **Schema registry**: a service that stores versioned schemas (Avro, Protobuf, JSON Schema) for event streams and checks every new version against a **compatibility** rule.
+- **Data lineage**: the graph of which jobs read which datasets and wrote which others, ideally down to the column.
+- **Data observability**: continuous, automated monitoring of data health (freshness, volume, schema, distribution, lineage), the data equivalent of APM.
+
+```mermaid
+%% Quality is enforced at every hop, not only at the dashboard
+flowchart LR
+  P["Producer service"] -->|"contract: schema + SLA"| REG{{"Schema registry: compatibility check"}}
+  REG -->|"accepted"| K[("Kafka topic")]
+  K --> ING["Ingestion / CDC"] --> RAW[("raw tables")]
+  RAW --> DBT["dbt models + tests"] --> MART[("marts")]
+  MART --> BI["Dashboards"]
+  MART --> ML["ML features"]
+  OBS["Observability: freshness, volume, distribution"] -.-> RAW
+  OBS -.-> MART
+  LIN["OpenLineage events"] -.-> CAT[("Catalog + lineage graph")]
+  ING -.-> LIN
+  DBT -.-> LIN
+```
+
+## Why it matters
+
+- **Silent failures are the expensive ones.** A pipeline that crashes gets fixed in an hour. A pipeline that writes plausible but wrong numbers can drive weeks of bad decisions, bad ML models or misreported revenue.
+- **Producers don’t know who depends on them.** A backend engineer renames `amount` to `total_cents` in a refactor and breaks 40 downstream models they never heard of.
+- **Scale breaks manual checking.** Thousands of tables and pipelines cannot be eyeballed; checks and anomaly detection must be automatic.
+- **Regulation and AI raise the stakes.** GDPR, SOX and the EU AI Act require knowing where data came from and how it was transformed; LLM and ML systems amplify bad training data.
+
+<KeyNumbers items={[
+  { value: '5', label: 'Pillars of data observability: freshness, volume, schema, distribution, lineage' },
+  { value: 'BACKWARD', label: 'Default compatibility mode in Confluent Schema Registry' },
+  { value: '1 owner', label: 'Every production dataset should have exactly one accountable team' },
+  { value: 'minutes', label: 'Target time to detect a freshness or volume incident' },
+  { value: '~40%', label: 'Share of data team time often reported as spent firefighting quality issues' },
+  { value: 'v3', label: 'Current major version of the Open Data Contract Standard (ODCS)' },
+]} />
+
+## How it works
+
+### Data contracts
+
+A contract captures what consumers may rely on. It lives in the producer’s repository, next to the code that emits the data, and CI fails if the code and the contract diverge.
+
+```yaml
+# orders.contract.yaml (ODCS-style, simplified)
+apiVersion: v3.0.0
+kind: DataContract
+id: urn:datacontract:checkout:orders
+name: orders
+version: 2.1.0
+status: active
+owner: team-checkout            # paged when SLAs break
+description: One row per placed order, emitted on OrderPlaced.
+schema:
+  - name: orders
+    physicalName: checkout.orders.v2
+    properties:
+      - name: order_id
+        logicalType: string
+        required: true
+        unique: true
+      - name: customer_id
+        logicalType: string
+        required: true
+        classification: internal
+      - name: total_cents
+        logicalType: integer
+        required: true
+        quality:
+          - rule: range
+            mustBeGreaterOrEqualTo: 0
+      - name: currency
+        logicalType: string
+        quality:
+          - rule: validValues
+            validValues: [USD, EUR, GBP, INR]
+      - name: placed_at
+        logicalType: timestamp
+        required: true
+slaProperties:
+  - property: freshness
+    value: 15
+    unit: minutes
+  - property: retention
+    value: 3
+    unit: years
+```
+
+<Steps items={[
+  { title: 'Producer proposes', detail: 'The owning team writes or changes the contract in a pull request, alongside the code change.' },
+  { title: 'CI validates', detail: 'Schema compatibility is checked against the registry and the previous contract version; breaking changes fail the build.' },
+  { title: 'Consumers are notified', detail: 'Lineage shows who reads the dataset; a breaking change needs a new major version and a migration window.' },
+  { title: 'Runtime enforces', detail: 'Producers serialize with the registered schema; quality rules run in the pipeline or at the broker.' },
+  { title: 'Violations route to the owner', detail: 'Failed checks quarantine bad records or block publishing, and page the producer, not the analyst.' },
+]} />
+
+### Schema registry and evolution
+
+Each message carries a small **schema ID**; consumers fetch the schema from the registry to deserialize. When a producer registers a new version, the registry checks compatibility:
+
+| Mode | Guarantee | Allowed changes (Avro) | Upgrade order |
+| --- | --- | --- | --- |
+| BACKWARD (default) | New schema can read data written with the previous one | Delete fields, add optional fields with defaults | Consumers first |
+| FORWARD | Previous schema can read data written with the new one | Add fields, delete optional fields | Producers first |
+| FULL | Both directions | Add or delete optional fields with defaults only | Any order |
+| `*_TRANSITIVE` | Same check against all earlier versions, not just the last | As above | As above |
+| NONE | No check | Anything | Coordinate manually (avoid) |
+
+Safe evolution rules: **add optional fields with defaults**, never reuse a field name or Protobuf tag number with a new meaning, never change a type in place, and use a **new topic or major version** for genuinely breaking changes, with a dual-write migration period.
+
+<Walkthrough
+  title="A breaking schema change is caught before it ships"
+  height={340}
+  nodes={[
+    { id: 'dev', label: 'Producer team', sub: 'checkout service', x: 10, y: 50, kind: 'user' },
+    { id: 'ci', label: 'CI pipeline', sub: 'contract checks', x: 36, y: 18, kind: 'service' },
+    { id: 'reg', label: 'Schema Registry', sub: 'BACKWARD_TRANSITIVE', x: 36, y: 82, kind: 'service' },
+    { id: 'kafka', label: 'Kafka', sub: 'checkout.orders.v2', x: 64, y: 50, kind: 'queue' },
+    { id: 'flink', label: 'Consumer job', sub: 'revenue pipeline', x: 90, y: 18, kind: 'worker' },
+    { id: 'obs', label: 'Lineage + monitors', sub: 'OpenLineage', x: 90, y: 82, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'CI check', from: 'dev', to: 'ci', label: 'PR: rename amount → total_cents', detail: 'A refactor renames a field. To the producer it looks harmless.' },
+    { from: 'ci', to: 'reg', label: 'POST /compatibility/…/versions/latest', detail: 'CI asks the registry whether the new schema is compatible with every previous version.' },
+    { from: 'reg', to: 'ci', label: 'is_compatible: false', tone: 'bad', state: { ci: 'build failed' }, detail: 'Removing amount without a default breaks readers. The build fails and lists 14 downstream consumers from lineage.' },
+    { phase: 'Fix', from: 'dev', to: 'ci', label: 'PR v2: add total_cents, keep amount', detail: 'The team adds the new field as optional with a default and deprecates the old one for 90 days.' },
+    { from: 'reg', to: 'ci', label: 'compatible · schema id 117', tone: 'ok', state: { reg: 'latest: id 117', ci: 'build passed' }, detail: 'The new version is registered. Producers will tag messages with ID 117.' },
+    { phase: 'Runtime', from: 'dev', to: 'kafka', label: 'produce OrderPlaced (schema 117)', state: { kafka: 'msgs on schema 117' }, detail: 'Messages are serialized with the registered schema; unregistered schemas are rejected by the serializer.' },
+    { from: 'kafka', to: 'flink', label: 'consume, resolve schema 117', tone: 'ok', state: { flink: 'still reads amount' }, detail: 'The old consumer still reads amount; the new field is ignored until it upgrades.' },
+    { from: 'flink', to: 'obs', label: 'RunEvent COMPLETE + facets', detail: 'The job emits OpenLineage events with input and output datasets, schema and row counts.' },
+    { from: 'obs', to: 'obs', label: 'fresh 3 min · volume in range', tone: 'ok', state: { obs: 'healthy' }, detail: 'Monitors compare freshness and volume with learned baselines; nothing to page.' },
+  ]}
+/>
+
+### Quality checks
+
+Checks belong at **three points**: on ingest (reject or quarantine bad records), in transformation (dbt tests before publishing), and on the final tables (monitors and anomaly detection).
+
+<Layers title="Kinds of data checks" items={[
+  { title: 'Freshness', detail: 'Did the table update when expected? max(updated_at) within the SLA.', tags: ['SLA', 'dbt source freshness'] },
+  { title: 'Volume', detail: 'Row counts per partition within an expected band; catches empty loads and duplicates.', tags: ['row count', 'anomaly'] },
+  { title: 'Schema', detail: 'Columns, types and nullability match the contract; alerts on drift.', tags: ['contract', 'registry'] },
+  { title: 'Validity and integrity', detail: 'Not null, unique keys, accepted values, ranges, referential integrity.', tags: ['dbt tests', 'GX', 'Soda'] },
+  { title: 'Distribution', detail: 'Mean, null rate, cardinality and category mix stay close to history; catches subtle logic bugs.', tags: ['drift', 'ML monitors'] },
+  { title: 'Business rules', detail: 'Cross-table reconciliations: revenue in the warehouse equals the payment ledger within 0.1%.', tags: ['reconciliation'] },
+]} />
+
+```yaml
+# Soda (SodaCL) checks on a daily partition
+checks for fct_orders:
+  - freshness(placed_at) < 2h
+  - row_count between 80000 and 250000
+  - missing_count(customer_id) = 0
+  - duplicate_count(order_id) = 0
+  - invalid_percent(currency) < 0.1%:
+      valid values: [USD, EUR, GBP, INR]
+  - avg(total_cents) between 2500 and 9000
+  - schema:
+      fail:
+        when required column missing: [order_id, customer_id, total_cents]
+```
+
+```python
+# Great Expectations (GX Core 1.x)
+import great_expectations as gx
+
+ctx = gx.get_context()
+batch = ctx.data_sources.pandas_default.read_parquet("s3://lake/marts/fct_orders/dt=2026-03-14/")
+suite = gx.ExpectationSuite(name="fct_orders")
+suite.add_expectation(gx.expectations.ExpectColumnValuesToBeUnique(column="order_id"))
+suite.add_expectation(gx.expectations.ExpectColumnValuesToNotBeNull(column="customer_id"))
+suite.add_expectation(gx.expectations.ExpectColumnValuesToBeBetween(column="total_cents", min_value=0))
+print(batch.validate(suite).success)
+```
+
+### Lineage with OpenLineage
+
+**OpenLineage** is an open standard (LF AI & Data) for lineage events. Each job run emits `START`, `COMPLETE` or `FAIL` events naming its input and output datasets, plus **facets** such as schema, row counts, SQL and column-level lineage. Integrations exist for Airflow, Spark, Flink, dbt and Dagster; Marquez is the reference backend, and DataHub, OpenMetadata, Atlan, Unity Catalog and cloud catalogs consume it.
+
+```mermaid
+%% Column-level lineage answers: who breaks if this column changes?
+flowchart LR
+  A["orders.amount"] --> B["stg_orders.total_cents"]
+  B --> C["fct_orders.revenue"]
+  C --> D["Finance dashboard: Revenue"]
+  C --> E["ML feature: user_30d_spend"]
+  E --> F["Churn model v12"]
+```
+
+Lineage powers **impact analysis** (who is affected before I change this), **root cause analysis** (which upstream run caused this anomaly), and **compliance** (where does this PII flow).
+
+### Data mesh and ownership
+
+**Data mesh** (Zhamak Dehghani, 2019) is an organisational model with four principles: **domain ownership** of data, **data as a product**, a **self-serve data platform**, and **federated computational governance**. Contracts are how it becomes practical: each domain publishes data products with contracts and SLAs, the platform team provides the registry, checks, catalog and lineage tooling, and global policies (PII tagging, naming, retention) are enforced automatically.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Data contract', def: 'Versioned, enforced agreement on schema, semantics, quality and SLA between producer and consumers.' },
+  { term: 'Schema evolution', def: 'Changing a schema over time while old and new readers and writers keep working.' },
+  { term: 'Compatibility mode', def: 'Registry rule (BACKWARD, FORWARD, FULL, TRANSITIVE) deciding which changes are allowed.' },
+  { term: 'Freshness', def: 'How recent the newest data is relative to its SLA.' },
+  { term: 'Quarantine', def: 'Routing invalid records to a separate table or dead-letter topic instead of dropping or publishing them.' },
+  { term: 'Write-audit-publish', def: 'Write to a staging branch or table, run checks, then atomically publish.' },
+  { term: 'Lineage facet', def: 'Extra metadata attached to an OpenLineage event: schema, stats, SQL, column lineage.' },
+  { term: 'Data product', def: 'A dataset owned by a domain team, with docs, contract, SLA and support like an API.' },
+  { term: 'Data observability', def: 'Automated monitoring of freshness, volume, schema, distribution and lineage across all tables.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Breaking changes are caught in CI, before they reach production data',
+    'Clear ownership: failures page the producer who can actually fix them',
+    'Lineage turns hours of incident archaeology into a graph query',
+    'Automated anomaly detection catches issues no one wrote a test for',
+    'Consumers can build on data with the same confidence as on a versioned API',
+  ]}
+  cons={[
+    'Contracts add process; producers may see them as friction without leadership support',
+    'Too many noisy checks cause alert fatigue and get ignored',
+    'Anomaly detection needs history and tuning; seasonal data produces false positives',
+    'Lineage coverage is only as good as integrations; ad-hoc scripts and notebooks leave gaps',
+    'Data mesh needs mature domain teams and a strong platform; small companies rarely need it',
+  ]}
+/>
+
+## Best practices
+
+- **Start with the 10–20 most critical datasets** (revenue, core entities, ML training data), not all of them.
+- **Put contracts in the producer’s repo and CI**, enforced by the schema registry; documentation-only contracts drift.
+- **Prefer BACKWARD_TRANSITIVE or FULL_TRANSITIVE** compatibility for long-lived topics.
+- **Use write-audit-publish**: build into a staging table or Iceberg branch, run checks, then publish atomically.
+- **Severity levels**: blocking checks (keys, nulls on required fields) stop publishing; warning checks (distribution shifts) alert only.
+- **Route alerts to owners with context**: which check, which partition, lineage of affected assets.
+- **Quarantine, don’t drop**: invalid rows go to a dead-letter table with a reason, so they can be replayed.
+- **Emit lineage automatically** from orchestrators and engines rather than maintaining it by hand.
+- **Track data SLOs** (freshness met 99.5% of days) like service SLOs and review incidents with postmortems.
+
+## Real-world examples
+
+<Callout type="example">
+- **Uber** built Databook and data quality monitors after finding that bad data in its marketplace pipelines caused costly decisions.
+- **GoCardless and PayPal** published early practical writeups on data contracts; PayPal open-sourced a contract template that seeded the Open Data Contract Standard.
+- **Airbnb** introduced a Midas certification process for core metrics and tables with named owners and quality guarantees.
+- **Netflix and Lyft** built lineage and metadata platforms (Netflix Metacat, Lyft Amundsen) to answer who uses what.
+- **Zalando** was an early adopter of data mesh, giving domain teams ownership of their data products.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2014', title: 'Confluent Schema Registry', detail: 'Avro schemas with compatibility checks for Kafka topics.' },
+  { when: '2017–2019', title: 'Great Expectations and data mesh', detail: 'Tests for data become a library; Dehghani publishes the data mesh principles.' },
+  { when: '2020–2022', title: 'Data observability vendors', detail: 'Monte Carlo, Bigeye, Metaplane and Soda popularise automated monitors; OpenLineage launches.' },
+  { when: '2023', title: 'Contracts go mainstream', detail: 'dbt model contracts, Confluent data contract rules, and the Bitol project for an open contract standard.' },
+  { when: '2024', title: 'Open catalogs', detail: 'Unity Catalog is open-sourced and Apache Polaris launches for Iceberg; GX Core 1.0 ships.' },
+  { when: '2025', title: 'Observability consolidates', detail: 'Datadog acquires Metaplane; ODCS v3 matures under the Linux Foundation.' },
+]} />
+
+<Callout type="trend">
+- **AI-assisted quality**: LLMs propose checks from table profiles, explain anomalies and draft contracts from existing schemas.
+- **Contracts as code across tools**: the `datacontract` CLI tests a contract against Snowflake, Databricks or Kafka and exports dbt, Avro or SQL from one source.
+- **Catalog-native quality**: Unity Catalog, Snowflake Horizon and BigQuery data quality scans bring checks and lineage into the platform itself.
+- **Unstructured data quality** for RAG and training corpora: deduplication, PII detection and freshness of document stores.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Tests (dbt, GX, Soda)', tagline: 'Known rules, written by people', points: ['Deterministic pass or fail', 'Cheap and explicit', 'Catch only what you thought of', 'Run inside pipelines'] },
+  { title: 'Data observability', tagline: 'Learned baselines, automatic', points: ['Freshness, volume, distribution anomalies', 'Covers thousands of tables with no code', 'Some false positives, needs tuning', 'Runs outside pipelines on metadata'] },
+  { title: 'Data contracts', tagline: 'Agreements enforced at the source', points: ['Prevent issues rather than detect them', 'Shift ownership to producers', 'Need registry and CI integration', 'Organisational change, not just a tool'] },
+]} />
+
+| | Schema registry | Data catalog | Lineage system |
+| --- | --- | --- | --- |
+| Answers | Is this message shape valid and compatible? | What datasets exist, who owns them, what do they mean? | What feeds what, down to the column? |
+| Scope | Streams (Kafka, Pulsar) | All data assets | Jobs and datasets |
+| Examples | Confluent, Apicurio, AWS Glue Schema Registry | DataHub, OpenMetadata, Atlan, Unity Catalog | OpenLineage + Marquez, DataHub, Unity Catalog |
+
+## Analogy
+
+<Callout type="analogy">
+A **food supply chain**. The contract is the spec sheet a supplier signs with a restaurant: size, temperature, delivery time. The schema registry is the loading-dock inspector who refuses a pallet that doesn’t match the spec. Quality checks are the kitchen tasting each batch. Lineage is the lot number that lets you recall every dish made from a contaminated shipment within minutes.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A null customer_id appears in about 0.2 percent of incoming order events. What is the best handling for a revenue pipeline?"
+  options={['Route those records to a quarantine table with an alert, let valid records flow, and fail only if the bad rate exceeds a threshold', 'Fail the entire pipeline on the first bad record', 'Drop the bad records silently', 'Replace the null with a random customer ID']}
+  answer={0}
+  explain="Quarantine keeps good data flowing while preserving bad records for repair and replay. A rate threshold turns a systemic break into a hard stop without paging on every stray row."
+/>
+
+<Quiz
+  q="A table’s freshness check passes this morning, yet the latest partition contains zero rows. How can both be true?"
+  options={['Freshness checks always inspect row counts', 'The schema registry blocked the rows', 'Freshness only checks that a load happened recently; an empty load still updates the timestamp, so a volume check is needed too', 'Zero rows is impossible if freshness passed']}
+  answer={2}
+  explain="Each check type covers one failure mode. Freshness, volume, schema and validity checks together catch late, empty, drifted and wrong data respectively."
+/>
+
+## Interview questions
+
+<QA q="What is a data contract and how is it different from a schema?">
+A schema only describes structure. A **data contract** adds semantics (what each field means), quality rules, freshness and availability SLAs, ownership, classification (PII) and a **change policy** with versioning. Crucially it is **enforced**: CI checks compatibility, runtime validates data, and violations go to the producer. A schema is one part of a contract.
+</QA>
+
+<QA q="Explain BACKWARD vs FORWARD compatibility in a schema registry.">
+
+**BACKWARD**: consumers using the new schema can read data written with the old one. You may delete fields or add fields with defaults. Upgrade **consumers first**.
+
+**FORWARD**: consumers using the old schema can read data written with the new one. You may add fields or delete optional fields. Upgrade **producers first**.
+
+**FULL** requires both. The `_TRANSITIVE` variants check against all previous versions, which matters when consumers replay old data from a long-retention topic.
+
+</QA>
+
+<QA q="A dashboard shows revenue down 30% this morning. How do you investigate?">
+
+1. **Freshness and volume** of the underlying tables: did yesterday’s partition load fully?
+2. **Lineage**: walk upstream from the revenue metric to find which job or source changed; check recent run failures and schema changes.
+3. **Distribution checks**: null rate of amount, currency mix, duplicates, a new filter.
+4. **Compare with a source of truth** (payments ledger) to decide if it is a data bug or a real business drop.
+5. If it is a data bug, **mark the dashboard as stale**, fix, backfill the affected partitions and add a check that would have caught it.
+
+</QA>
+
+<QA q="Where in the pipeline should data quality checks run?">
+At several layers. **At ingest**: schema validation and quarantine of malformed records. **In transformation**: blocking tests on keys, nulls and referential integrity before publishing (write-audit-publish). **On published tables**: observability monitors for freshness, volume and distribution drift. **At the producer**: contract checks in CI. The earlier a check runs, the cheaper the fix; the later, the more it reflects what users actually see.
+</QA>
+
+<QA q="What is OpenLineage and why use a standard?">
+OpenLineage is an open specification for lineage events: each job run reports its inputs, outputs and facets (schema, row counts, column lineage). A standard means Airflow, Spark, Flink and dbt can all emit the same format to any backend (Marquez, DataHub, a vendor), instead of each catalog scraping logs or parsing SQL in its own way. It gives runtime lineage (what actually ran), not just static lineage parsed from code.
+</QA>
+
+<QA q="What is data mesh, and when is it a bad idea?">
+Data mesh decentralises data ownership to domain teams who publish **data products**, supported by a self-serve platform and federated governance. It helps large organisations where a central data team has become a bottleneck. It is a bad idea for small companies, for domains without engineering capacity, or without a strong platform: you end up with inconsistent, unowned datasets and duplicated tooling. Many teams adopt the useful parts (ownership, contracts, products) without a full reorganisation.
+</QA>
+
+<QA q="How do you avoid alert fatigue from data quality monitors?">
+Cover critical assets first; classify checks as **blocking** or **warning**; tune thresholds to seasonality (day-of-week baselines); **deduplicate** alerts along lineage so one upstream failure produces one incident, not fifty; route to owners with context; and review noisy checks regularly, deleting or fixing them like flaky tests.
+</QA>
+
+<Callout type="key">
+Trustworthy data needs **prevention, detection and traceability**: contracts and a schema registry prevent breaking changes, tests and observability detect bad data quickly, and lineage tells you who is affected. In interviews, stress producer ownership, compatibility modes, write-audit-publish and impact analysis through lineage.
+</Callout>

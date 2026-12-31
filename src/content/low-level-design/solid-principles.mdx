@@ -205,14 +205,14 @@ Here is the same idea at runtime with a payment dependency. `OrderService` only 
     { id: 'stripe', label: 'Stripe API', sub: 'external', x: 84, y: 18, kind: 'external' },
   ]}
   steps={[
-    { from: 'main', to: 'impl', label: 'new StripeGateway(apiKey)', detail: 'At startup the composition root (or Spring) builds the concrete low-level object.' },
-    { from: 'main', to: 'svc', label: 'new OrderService(gateway)', detail: 'The gateway is injected through the constructor typed as PaymentGateway. OrderService never says new StripeGateway.' },
-    { from: 'svc', to: 'port', label: 'gateway.charge(orderId, 4999)', detail: 'Business code calls the abstraction it owns. It compiles against the interface only.' },
+    { phase: 'Wiring', from: 'main', to: 'impl', label: 'new StripeGateway(apiKey)', state: { impl: 'built with API key' }, detail: 'At startup the composition root (or Spring) builds the concrete low-level object.' },
+    { from: 'main', to: 'svc', label: 'new OrderService(gateway)', state: { svc: 'gateway injected' }, detail: 'The gateway is injected through the constructor typed as PaymentGateway. OrderService never says new StripeGateway.' },
+    { phase: 'Call', from: 'svc', to: 'port', label: 'gateway.charge(orderId, 4999)', detail: 'Business code calls the abstraction it owns. It compiles against the interface only.' },
     { from: 'port', to: 'impl', label: 'dynamic dispatch: charge(...)', detail: 'The JVM routes the call to whatever implementation was injected, here StripeGateway.' },
     { from: 'impl', to: 'stripe', label: 'POST /v1/payment_intents', detail: 'Only the low-level class knows HTTP, API keys and Stripe-specific fields.' },
-    { from: 'stripe', to: 'impl', label: '200 pi_3Nx... succeeded', tone: 'ok', detail: 'Stripe confirms the charge.' },
-    { from: 'impl', to: 'svc', label: 'PaymentResult.success(txnId)', tone: 'ok', detail: 'The result comes back as a domain type, not a Stripe DTO, so nothing Stripe-specific leaks upward.' },
-    { from: 'svc', to: 'svc', label: 'order.markPaid(); repo.save()', detail: 'In tests you inject a FakePaymentGateway instead and this flow runs with no network at all.' },
+    { from: 'stripe', to: 'impl', label: '200 pi_3Nx... succeeded', tone: 'ok', state: { stripe: 'charge succeeded' }, detail: 'Stripe confirms the charge.' },
+    { phase: 'Result', from: 'impl', to: 'svc', label: 'PaymentResult.success(txnId)', tone: 'ok', detail: 'The result comes back as a domain type, not a Stripe DTO, so nothing Stripe-specific leaks upward.' },
+    { from: 'svc', to: 'svc', label: 'order.markPaid(); repo.save()', state: { svc: 'order PAID' }, detail: 'In tests you inject a FakePaymentGateway instead and this flow runs with no network at all.' },
   ]}
 />
 
@@ -327,6 +327,22 @@ Write compilable, clean code for the core flow; leave getters and boilerplate ou
 <Callout type="analogy">
 A **kitchen**. SRP: the chef cooks, the dishwasher washes, the cashier takes money. OCP: adding a pizza oven does not require rebuilding the stove. LSP: any "oven" you buy must actually heat food, not just look like one. ISP: the toaster does not come with a fax button. DIP: appliances plug into a **standard wall socket** (the abstraction), not wired straight into the power plant.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="OrderService has a `switch` on payment provider that gets a new case every time a provider is added. Which principle is violated, and what is the usual fix?"
+  options={['Open/Closed: depend on a PaymentGateway interface with one implementation per provider', 'Interface Segregation: split the switch into two methods', 'Liskov Substitution: add instanceof checks per provider', 'Single Responsibility: move the switch into a static utility class']}
+  answer={0}
+  explain="Adding a provider should mean adding a class, not editing tested business code. Polymorphism behind an interface keeps OrderService closed for modification."
+/>
+
+<Quiz
+  q="How do you unit test OrderService in this design without any network calls?"
+  options={['Mock the HTTP library globally', 'Use a Stripe test-mode API key', 'Inject a FakePaymentGateway through the constructor', 'Subclass OrderService and override its charge logic']}
+  answer={2}
+  explain="Because OrderService depends only on the PaymentGateway abstraction, a fake implementation can be passed in. A test-mode key still calls Stripe over the network."
+/>
 
 ## Interview questions
 

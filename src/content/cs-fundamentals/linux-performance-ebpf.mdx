@@ -1,0 +1,351 @@
+export const meta = {
+  title: 'Linux Performance & eBPF',
+  summary: 'A practical method and toolkit for finding why a production Linux host or service is slow: USE method, classic tools, perf and flame graphs, and eBPF observability.',
+  level: 'Advanced',
+  tags: ['USE method', 'perf', 'flame graphs', 'eBPF', 'bpftrace', 'bcc', 'Cilium', 'Pixie', 'profiling'],
+  order: 7,
+};
+
+<Callout type="tldr">
+Do not guess: follow a **method**. The **USE method** checks Utilisation, Saturation and Errors for every resource (CPU, memory, disk, network) in minutes with `vmstat`, `iostat`, `ss` and friends. To see **where** time goes, sample stacks with `perf` and read a **flame graph**. To see **why**, use **eBPF**: safe programs inside the kernel that trace and summarise any event (scheduler delays, disk latency, TCP retransmits) in production with low overhead.
+</Callout>
+
+## Definition
+
+**Linux performance analysis** is the systematic process of finding the bottleneck that limits a workload's latency or throughput, using kernel counters, tracing and profiling.
+
+**eBPF** (extended Berkeley Packet Filter) is a Linux kernel technology that runs small, verified, sandboxed programs in the kernel when events happen: a function is entered (kprobe), a static tracepoint fires, a packet arrives (XDP, tc), a user function is called (uprobe), or a timer ticks (sampling). Programs store results in **maps** that user space reads. A **verifier** proves each program terminates and only touches memory it is allowed to, and a JIT compiles it to native code.
+
+<Layers title="The observability stack, top first" items={[
+  { title: 'Platforms', detail: 'Collect, store and visualise continuously across fleets.', tags: ['Pixie', 'Parca', 'Grafana Pyroscope', 'Datadog', 'Hubble'] },
+  { title: 'Front ends', detail: 'Write or run tracing programs without hand-written bytecode.', tags: ['bpftrace', 'bcc', 'libbpf tools', 'Inspektor Gadget'] },
+  { title: 'Profilers and tracers', detail: 'Sample stacks and count events using hardware and software counters.', tags: ['perf', 'ftrace', 'trace-cmd'] },
+  { title: 'Classic counters', detail: 'Fast, always available summaries from /proc and /sys.', tags: ['vmstat', 'iostat', 'mpstat', 'ss', 'sar', 'pidstat'] },
+  { title: 'Kernel event sources', detail: 'Tracepoints, kprobes, uprobes, USDT, PMCs and perf events where data originates.', tags: ['tracepoints', 'kprobes', 'PMU'] },
+]} />
+
+## Why it matters
+
+- **Time to resolution.** In an incident, a method finds the bottleneck in minutes; random tool-poking can take hours and fixes the wrong thing.
+- **Averages lie.** A 40% CPU average can hide a single saturated core, a throttled container or a run queue causing p99 spikes. You need distributions and saturation, not just utilisation.
+- **Production-safe depth.** eBPF lets you answer questions like "which process is causing these disk latency outliers?" on a live host without restarting anything or adding instrumentation.
+- **Cost.** Profiling a fleet routinely finds 10–30% CPU savings in hot paths (serialisation, logging, regex, allocations).
+
+## How it works
+
+### Methods before tools
+
+<Compare items={[
+  { title: 'USE method', tagline: 'For resources (Brendan Gregg)', points: ['For each resource: Utilisation, Saturation, Errors', 'CPU, memory, disks, network, plus locks, file descriptors, thread pools', 'Finds systemic bottlenecks quickly', 'Answers: which resource is the limit?'] },
+  { title: 'RED method', tagline: 'For services (Tom Wilkie)', points: ['Rate, Errors, Duration per endpoint', 'Matches what users feel', 'Lives in your metrics and tracing (Prometheus, OpenTelemetry)', 'Answers: which service or endpoint is hurting?'] },
+]} />
+
+Start with RED on dashboards to find the unhealthy service, then USE on its hosts and containers to find the resource, then profiling and tracing to find the code.
+
+| Resource | Utilisation | Saturation | Errors |
+| --- | --- | --- | --- |
+| CPU | `mpstat -P ALL 1` busy %, per core | `vmstat` r column above core count, run-queue latency, cgroup throttling, PSI cpu | Machine check events (rare) |
+| Memory | `free -m`, working set vs limit | Swapping (`vmstat` si/so), major faults, PSI memory, reclaim | OOM kills in `dmesg`, allocation failures |
+| Disk | `iostat -xz 1` %util (HDD) | `aqu-sz`, `await` rising, PSI io | `dmesg` I/O errors, SMART |
+| Network | `sar -n DEV 1` vs link speed | Drops, overruns, socket backlog, `ss` Send-Q | `nstat` retransmits, interface errors |
+| Thread pool / FDs | Active vs max | Queue length, wait time | Rejections, EMFILE |
+
+### The first 60 seconds
+
+Brendan Gregg's well-known checklist, still the best way to start on an unfamiliar slow host:
+
+```bash
+uptime                 # load averages: rising or falling?
+dmesg -T | tail        # OOM kills, TCP drops, disk errors
+vmstat 1               # r (run queue), free, si/so (swap), us/sy/wa/st
+mpstat -P ALL 1        # one hot core? high %iowait or %steal?
+pidstat 1              # which processes use CPU
+iostat -xz 1           # per-disk r_await, w_await, aqu-sz, %util
+free -m                # available memory and page cache
+sar -n DEV 1           # network throughput per interface
+sar -n TCP,ETCP 1      # new connections, retransmits
+top                    # sanity check everything together
+```
+
+Useful extras: `ss -tinp` (per-socket RTT, cwnd, retransmits), `ss -s` (connection state counts), `cat /proc/pressure/cpu` plus the `memory` and `io` files (PSI stall percentages), and for containers `/sys/fs/cgroup/cpu.stat` (throttling).
+
+### Profiling with perf and flame graphs
+
+`perf` samples what the CPUs are doing many times per second and records stack traces. A **flame graph** (Brendan Gregg, 2011) merges identical stacks: each box is a function, **width is the share of samples**, and children sit on top of their callers. Look for wide plateaus at the top: that is where CPU time is spent.
+
+```bash
+# Sample all CPUs at 99 Hz with call stacks for 30 s
+sudo perf record -F 99 -a -g -- sleep 30
+sudo perf script > out.perf
+./stackcollapse-perf.pl out.perf | ./flamegraph.pl > cpu.svg
+
+# Or count hardware events for one process
+sudo perf stat -e cycles,instructions,cache-misses,context-switches -p 1234 sleep 10
+```
+
+```mermaid
+%% Reading a flame graph: the widest frames at the top of a tower are your hotspots
+flowchart BT
+  M["main 100%"] --> H["handleRequest 92%"]
+  H --> J["json.Marshal 41%"]
+  H --> D["db.Query 18%"]
+  H --> L["log.Info 27%"]
+  J --> R["reflect.Value 33%"]
+  L --> F["fmt.Sprintf 22%"]
+```
+
+Variants: **off-CPU flame graphs** show where threads were **blocked** (locks, I/O, sleeps), which on-CPU profiles miss; **differential flame graphs** compare before and after a change; **memory flame graphs** show allocation sites. Stack walking needs frame pointers or DWARF/ORC unwinding: Fedora 38 and Ubuntu 24.04 rebuilt packages with frame pointers enabled, making system-wide profiling far more accurate. JIT runtimes need symbol maps (`-XX:+PreserveFramePointer` plus `perf-map-agent` or async-profiler for Java, `--perf-basic-prof` for Node.js).
+
+### eBPF: how a probe runs
+
+<Steps items={[
+  { title: 'Write', detail: 'A bpftrace one-liner, a bcc Python tool, or a C program built with libbpf and CO-RE.' },
+  { title: 'Compile', detail: 'Clang/LLVM turns it into eBPF bytecode; BTF type info lets one binary run across kernel versions (CO-RE).' },
+  { title: 'Verify', detail: 'The kernel verifier checks bounded loops, valid memory access and safe helper calls, or rejects the program.' },
+  { title: 'JIT and attach', detail: 'Bytecode is compiled to native instructions and attached to a kprobe, tracepoint, uprobe, perf event, XDP or cgroup hook.' },
+  { title: 'Aggregate in kernel', detail: 'Each event updates maps (counters, histograms, stacks), so only summaries cross into user space. This is why overhead is low.' },
+  { title: 'Read and display', detail: 'User space reads maps or a ring buffer and prints histograms, top-N lists or exports metrics.' },
+]} />
+
+```mermaid
+%% eBPF programs run inside the kernel on events and share results through maps
+flowchart LR
+  subgraph User ["User space"]
+    T["bpftrace / bcc / Cilium agent"]
+    O["Output: histograms, metrics, flows"]
+  end
+  subgraph Kernel ["Kernel"]
+    V["Verifier + JIT"]
+    P["eBPF program"]
+    MP[("BPF maps")]
+    EV["Events: tracepoints, kprobes, uprobes, XDP, perf"]
+  end
+  T -->|bpf syscall load| V --> P
+  EV --> P --> MP
+  MP --> T --> O
+```
+
+### Tool tour
+
+bcc and libbpf-tools ship ready-made tools; bpftrace is for quick custom questions.
+
+| Question | Tool | What it shows |
+| --- | --- | --- |
+| What processes start and die? | `execsnoop` | Every exec with arguments: catches short-lived processes top misses |
+| Which files are opened? | `opensnoop` | Opens with path, process and errors |
+| How slow is the disk really? | `biolatency`, `biosnoop` | Block I/O latency histogram, per-I/O detail |
+| Are threads waiting for CPU? | `runqlat` | Run-queue (scheduler) latency histogram |
+| Where are threads blocked? | `offcputime` | Stacks and time spent off-CPU |
+| What TCP connections come and go? | `tcplife`, `tcpconnect`, `tcpaccept` | Connection lifespans, bytes, latency |
+| Where are retransmits? | `tcpretrans` | Each retransmit with addresses and state |
+| Which file system ops are slow? | `ext4slower`, `xfsslower` | Operations above a threshold, with file names |
+| What is the cache hit rate? | `cachestat` | Page cache hits and misses per second |
+
+bpftrace one-liners:
+
+```bash
+# Count syscalls by process name
+sudo bpftrace -e 'tracepoint:raw_syscalls:sys_enter { @[comm] = count(); }'
+
+# Histogram of read() sizes for one process
+sudo bpftrace -e 'tracepoint:syscalls:sys_exit_read /pid == 1234/ { @bytes = hist(args.ret); }'
+
+# Sample user stacks of a process at 99 Hz
+sudo bpftrace -e 'profile:hz:99 /pid == 1234/ { @[ustack] = count(); }'
+
+# Which processes cause block I/O, by device
+sudo bpftrace -e 'tracepoint:block:block_rq_issue { @[comm, args.dev] = count(); }'
+```
+
+### eBPF beyond tracing
+
+- **Networking**: **Cilium** replaces kube-proxy and iptables with eBPF for Kubernetes services, network policy and load balancing; **Hubble** shows L3–L7 flows. Meta's **Katran** and Cloudflare's DDoS defences use **XDP** to drop or forward packets before the normal stack.
+- **Security**: **Tetragon** and **Falco** detect and enforce on process exec, file access and network events with kernel context.
+- **Observability platforms**: **Pixie** (CNCF) auto-captures HTTP, gRPC, MySQL and PostgreSQL traffic and profiles in Kubernetes without code changes; **Parca**, **Grafana Pyroscope** and the **OpenTelemetry eBPF profiler** (donated by Elastic in 2024) do continuous whole-fleet profiling at about 1% overhead.
+- **Scheduling**: **sched_ext** (Linux 6.12) loads CPU schedulers as eBPF programs.
+
+<Walkthrough
+  title="Debugging a p99 latency spike with eBPF"
+  height={340}
+  nodes={[
+    { id: 'sre', label: 'On-call engineer', sub: 'p99 alert fired', x: 10, y: 50, kind: 'user' },
+    { id: 'host', label: 'Prod host', sub: '16 vCPU · API pods', x: 42, y: 16, kind: 'service' },
+    { id: 'bpf', label: 'eBPF probes', sub: 'bcc / bpftrace', x: 42, y: 84, kind: 'worker' },
+    { id: 'flame', label: 'Flame graph', sub: 'perf + FlameGraph', x: 82, y: 50, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'USE check', from: 'sre', to: 'host', label: 'uptime · vmstat 1 · mpstat', detail: 'USE pass on CPU first. Load is 38 on 16 cores and the vmstat r column stays above 30.' },
+    { from: 'host', to: 'sre', label: 'CPU saturated, no swap, low iowait', tone: 'warn', state: { host: 'load 38 · CPU saturated' }, detail: 'Memory and disk look fine. CPU saturation is the lead, so dig into the scheduler.' },
+    { phase: 'Tracing', from: 'sre', to: 'bpf', label: 'runqlat 10 1', detail: 'An eBPF tool that histograms how long runnable threads wait for a CPU.' },
+    { from: 'bpf', to: 'host', label: 'attach sched tracepoints', state: { bpf: 'probes attached' }, detail: 'Programs hook sched_wakeup and sched_switch; aggregation happens in kernel maps.' },
+    { from: 'bpf', to: 'sre', label: 'run-queue p99 = 14 ms', tone: 'bad', state: { bpf: 'runq p99 14 ms' }, detail: 'Threads wait up to 14 ms just to get a CPU. That alone explains most of the p99 regression.' },
+    { phase: 'Profiling', from: 'sre', to: 'flame', label: 'perf record -F 99 -a -g', detail: 'Now find who is burning the CPU: sample all stacks for 30 seconds and render a flame graph.' },
+    { from: 'flame', to: 'sre', label: 'hot: regex compile 37%', tone: 'warn', state: { flame: 'regex compile 37%' }, detail: 'A wide tower shows a regular expression compiled on every request after yesterday’s deploy.' },
+    { phase: 'Fix', from: 'sre', to: 'host', label: 'deploy fix: cache compiled regex', tone: 'ok', state: { host: 'CPU 45% · runq ok', bpf: null }, detail: 'CPU drops to 45%, run-queue latency falls under 1 ms and p99 recovers.' },
+  ]}
+/>
+
+### A production debugging playbook
+
+1. **Scope it**: one host or all? One endpoint or all? Since when, and what changed (deploy, traffic, config, neighbour)?
+2. **RED** on the service: rate, errors, latency distribution. Check dependencies' RED too.
+3. **USE** on the hosts or pods: CPU (including throttling and steal), memory (OOMs, swap, PSI), disk (`await`, queue), network (retransmits, drops).
+4. **Profile**: on-CPU flame graph if CPU is hot; off-CPU or `offcputime` if latency is high but CPU is low.
+5. **Trace** the specific suspect with eBPF tools: `biolatency`, `tcpretrans`, `runqlat`, `ext4slower`, or a bpftrace one-liner.
+6. **Fix, verify with the same measurement, and write it down** so the next on-call starts from step 5.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Utilisation', def: 'Share of time a resource was busy, or share of its capacity in use.' },
+  { term: 'Saturation', def: 'Extra work the resource cannot service yet: queues, waits, throttling.' },
+  { term: 'PSI', def: 'Pressure stall information: percentage of time tasks were stalled on CPU, memory or I/O.' },
+  { term: 'Steal time', def: 'CPU time a VM wanted but the hypervisor gave to someone else (%st).' },
+  { term: 'Off-CPU time', def: 'Time a thread spends blocked or waiting rather than running.' },
+  { term: 'kprobe / uprobe', def: 'Dynamic probes on kernel or user-space functions. Flexible but tied to function names.' },
+  { term: 'Tracepoint / USDT', def: 'Static, stable instrumentation points in the kernel or applications.' },
+  { term: 'BPF map', def: 'Kernel data structure (hash, array, ring buffer, stack trace) shared between eBPF programs and user space.' },
+  { term: 'CO-RE / BTF', def: 'Compile once, run everywhere: BTF type info lets eBPF binaries adapt to different kernels.' },
+  { term: 'XDP', def: 'eXpress Data Path: eBPF hook in the network driver that handles packets before the kernel stack.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '60 s', label: 'Time for the classic first-pass checklist' },
+  { value: '99 Hz', label: 'Common sampling rate: avoids lockstep with timers' },
+  { value: '~1%', label: 'Typical overhead of continuous eBPF profiling' },
+  { value: '4.x', label: 'Kernel generation where eBPF tracing became practical (4.9+)' },
+  { value: '1M', label: 'eBPF verifier instruction-processing limit per program' },
+  { value: 'r ≥ cores', label: 'vmstat run queue at or above core count signals CPU saturation' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Methods (USE, RED) find bottlenecks fast and avoid tool-driven guesswork',
+    'eBPF gives deep kernel and app visibility in production without restarts or code changes',
+    'In-kernel aggregation keeps overhead low enough for always-on use',
+    'Flame graphs make CPU hotspots obvious to anyone on the team',
+  ]}
+  cons={[
+    'eBPF needs a recent kernel, BTF, and root or CAP_BPF / CAP_PERFMON privileges',
+    'kprobes on internal functions break across kernel versions',
+    'Very high frequency events (every packet, every syscall) can still add real overhead',
+    'Stacks are useless without frame pointers or symbols, especially for JIT languages',
+  ]}
+/>
+
+## Best practices
+
+- **Start from a method**, write down what you checked, and keep the 60-second checklist in your runbooks.
+- **Look at distributions and saturation**, not averages: histograms (runqlat, biolatency), percentiles and PSI.
+- **Install the tools before you need them**: `sysstat`, `perf`, `bpftrace`, `bpfcc-tools` or `libbpf-tools`, and enable frame pointers where possible.
+- **Run continuous profiling** across the fleet (Parca, Pyroscope, OpenTelemetry profiler) so you can compare before and after a regression.
+- **Prefer tracepoints over kprobes** for stability, and libbpf CO-RE tools over bcc in production (no compiler on the host).
+- **Limit blast radius**: run tracing with time limits, filters by PID or cgroup, and avoid printing per-event output on hot paths.
+- **Check containers specifically**: cgroup throttling, memory working set and per-pod network policies often explain "the host looks fine" cases.
+
+## Real-world examples
+
+<Callout type="example">
+- **Netflix** popularised the USE method, flame graphs and eBPF tooling through Brendan Gregg's work, and uses eBPF for fleet-wide network flow logs.
+- **Meta** runs eBPF everywhere: Katran L4 load balancing, fleet profiling with Strobelight, and sched_ext experiments.
+- **Google** runs fleet-wide continuous profiling (Google-Wide Profiling) and uses eBPF in GKE Dataplane V2, built on Cilium.
+- **Cloudflare** drops DDoS traffic with XDP programs and shares many eBPF debugging war stories.
+- **Datadog, New Relic, Grafana and Elastic** ship eBPF-based agents for network monitoring, security and profiling.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2011', title: 'Flame graphs', detail: 'Brendan Gregg invents flame graphs while debugging MySQL performance.' },
+  { when: '2014–16', title: 'eBPF arrives', detail: 'Extended BPF lands in Linux 3.18; tracing becomes practical by 4.9.' },
+  { when: '2018–20', title: 'bpftrace, BTF, CO-RE', detail: 'High-level tracing language and portable eBPF binaries.' },
+  { when: '2021', title: 'eBPF Foundation', detail: 'Meta, Google, Isovalent, Microsoft and Netflix form it under the Linux Foundation.' },
+  { when: '2024', title: 'OTel profiling, sched_ext', detail: 'Elastic donates its eBPF profiler to OpenTelemetry; sched_ext merges in Linux 6.12.' },
+  { when: '2025–26', title: 'Profiles as a signal', detail: 'OpenTelemetry profiles signal matures; eBPF for Windows and signed BPF programs progress.' },
+]} />
+
+<Callout type="trend">
+- **Continuous profiling is becoming standard** alongside metrics, logs and traces, with OpenTelemetry defining a profiles signal and eBPF agents collecting stacks for every language without code changes.
+- **eBPF for GPUs and AI workloads**: tools trace CUDA calls and GPU kernel launches to find why expensive accelerators sit idle.
+- **Signed and token-based eBPF** (BPF tokens, program signing) make it safer to delegate eBPF to containers and non-root users.
+- **AI-assisted debugging** agents increasingly run the USE checklist and eBPF tools automatically and summarise findings for on-call engineers.
+</Callout>
+
+## Comparison with related concepts
+
+| | Metrics (Prometheus) | Distributed tracing (OTel) | perf / flame graphs | eBPF tracing |
+| --- | --- | --- | --- | --- |
+| Answers | Is something wrong, where, since when | Which service and span is slow | Which code burns CPU | Why the kernel or a process behaves this way |
+| Granularity | Aggregated time series | Per request | Per stack sample | Per event, aggregated in kernel |
+| Needs code changes | Instrumentation or exporters | SDKs or auto-instrumentation | No (symbols needed) | No |
+| Always on | Yes | Sampled | Usually ad hoc, or continuous profilers | Ad hoc, or as agents |
+
+## Analogy
+
+<Callout type="analogy">
+Performance debugging is **medicine**. The USE method is the triage nurse taking pulse, temperature and blood pressure for every organ before guessing. `vmstat` and `iostat` are the stethoscope. A flame graph is an X-ray that shows exactly where the strain is. eBPF is a tiny, safe camera you can slip inside a live patient to watch one artery, without surgery and without the patient noticing.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why do profiling guides use `perf record -F 99` rather than exactly 100 Hz?"
+  options={['99 Hz is the highest rate the kernel allows', 'It halves the sampling overhead compared with 100 Hz', 'The PMU only accepts odd frequencies', 'To avoid sampling in lockstep with timers and loops that run at round frequencies']}
+  answer={3}
+  explain="Work scheduled every 10 ms would always or never be caught by a 100 Hz sampler. A slightly off frequency avoids that aliasing bias."
+/>
+
+<Quiz
+  q="On a 16-core host, which `vmstat 1` reading most directly shows CPU saturation rather than just high utilisation?"
+  options={['us plus sy around 60%', 'The r column consistently well above 16', 'Non-zero si and so columns', 'A high wa column']}
+  answer={1}
+  explain="r counts runnable threads. More runnable threads than CPUs means work is queueing for a core, which is saturation. si/so point to swapping and wa to I/O waits."
+/>
+
+## Interview questions
+
+<QA q="What is the USE method and how would you apply it to a slow server?">
+For every resource, check **Utilisation** (how busy), **Saturation** (how much work is queued) and **Errors**. Concretely: CPU with `mpstat` and the `vmstat` run queue plus container throttling; memory with `free`, swap activity, PSI and OOM messages; disks with `iostat -xz` (`await`, queue size); network with `sar -n DEV`, `ss` and retransmit counters. Its value is completeness: you quickly rule resources in or out instead of fixating on the first metric you see.
+</QA>
+
+<QA q="How do you read a flame graph?">
+The x-axis is **not time**; frames are sorted alphabetically and merged. **Width** is the proportion of samples in which that function was on the stack. The y-axis is stack depth, callers below and callees above. Look for wide frames near the top of towers (functions consuming CPU themselves) and wide frames lower down that you did not expect (an expensive call path). Compare with a differential flame graph after a change.
+</QA>
+
+<QA q="CPU usage is low but latency is high. What do you investigate?">
+Time is being spent **off-CPU**: waiting on locks, disk, network, downstream services, or the scheduler. Check run-queue latency (`runqlat`) and cgroup throttling, disk latency (`biolatency`, `iostat` await), network retransmits (`tcpretrans`), and blocked stacks with `offcputime` to see what threads wait on. Also check connection or thread pool exhaustion in the application, and GC pauses.
+</QA>
+
+<QA q="What is eBPF and why is it safe to run in production?">
+eBPF lets you load small programs into the kernel that run on events (function entry, tracepoints, packets, timers). Safety comes from the **verifier**, which rejects programs that could loop forever, read invalid memory or call unapproved helpers, plus a JIT that produces native code and **in-kernel aggregation** in maps so only summaries are copied to user space. It needs privileges (CAP_BPF, CAP_PERFMON), and high-frequency probes still cost CPU, so scope probes with filters and time limits.
+</QA>
+
+<QA q="What is the difference between kprobes and tracepoints?">
+**Tracepoints** are static instrumentation points placed by kernel developers with a stable format (for example `sched:sched_switch`, `block:block_rq_issue`). They are low overhead and survive kernel upgrades. **kprobes** can attach dynamically to almost any kernel function, which is powerful but fragile: function names and arguments change between versions and functions may be inlined. Prefer tracepoints, and use kprobes (or fentry, which is faster) when no tracepoint exists. uprobes and USDT are the user-space equivalents.
+</QA>
+
+<QA q="How does Cilium use eBPF instead of iptables in Kubernetes?">
+kube-proxy programs iptables rules for every service, and rule evaluation is linear, so large clusters with thousands of services see slow updates and per-packet overhead. Cilium attaches eBPF programs at the socket and tc layers that look up services and policies in **hash maps** in constant time, does load balancing (including Maglev hashing and direct server return), enforces identity-based network policies, and exports flow visibility through Hubble. The result is lower latency, faster rule updates and better observability.
+</QA>
+
+<QA q="Walk me through your first five minutes on a production host reported as slow.">
+
+1. `uptime` and `dmesg -T | tail` for load trend and kernel errors (OOM kills, disk or NIC errors).
+2. `vmstat 1` and `mpstat -P ALL 1` for run queue, swap, iowait, steal and hot cores.
+3. `pidstat 1` to find the hot process, and cgroup `cpu.stat` for throttling if containerised.
+4. `iostat -xz 1` for disk latency and queues, `free -m` for memory.
+5. `sar -n DEV,TCP,ETCP 1` and `ss -s` for network throughput, retransmits and connection states.
+
+Then pick the saturated resource and go deeper with perf or eBPF tools.
+
+</QA>
+
+<QA q="Why might perf show unhelpful stacks for a Java or Node.js service, and how do you fix it?">
+JIT-compiled code has no symbols perf can read, and many builds omit **frame pointers**, so stack walking breaks and you see hex addresses or truncated stacks. Fix by enabling frame pointers (`-XX:+PreserveFramePointer` for the JVM), emitting perf map files (`perf-map-agent`, Node's `--perf-basic-prof`), or using runtime-aware profilers such as async-profiler for Java, which combine perf events with JVM stack walking. System libraries benefit from distros that now build with frame pointers.
+</QA>
+
+<Callout type="key">
+Performance work is **method first, tools second**: RED to find the service, USE to find the resource, flame graphs to find the code, **eBPF** to find the why. Know the 60-second checklist, look at saturation and distributions instead of averages, and remember low CPU plus high latency means off-CPU waiting.
+</Callout>

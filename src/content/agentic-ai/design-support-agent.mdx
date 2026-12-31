@@ -363,14 +363,14 @@ sequenceDiagram
     { id: 'hd', label: 'Helpdesk', sub: 'human agents', x: 28, y: 85, kind: 'external' },
   ]}
   steps={[
-    { from: 'cust', to: 'cm', label: 'TV arrived cracked, refund please', detail: 'The widget token identifies the customer, signed by the tenant backend. The conversation manager takes the per-conversation lock and loads state and the pinned config version.' },
-    { from: 'cm', to: 'agent', label: 'intent refund_request', detail: 'The small router model classifies the message with high confidence. The refund workflow exposes only order lookup, refund and return label tools.' },
-    { from: 'agent', to: 'kb', label: 'search damaged item policy', detail: 'Hybrid search filtered by tenant_id returns the damaged-goods policy: full refund within 30 days, photo required for items over 200 USD.' },
-    { from: 'agent', to: 'oms', label: 'lookup_orders', detail: 'The executor injects the verified customer ID and fetches orders. The TV costs 649 USD and was delivered 2 days ago.' },
-    { from: 'agent', to: 'policy', label: 'propose refund 649 USD', tone: 'warn', detail: 'The policy engine compares the amount with the tenant auto-refund limit of 100 USD and returns escalate with reason over_limit. The model cannot override this.' },
+    { phase: 'Intake', from: 'cust', to: 'cm', label: 'TV arrived cracked, refund please', state: { cm: 'lock held' }, detail: 'The widget token identifies the customer, signed by the tenant backend. The conversation manager takes the per-conversation lock and loads state and the pinned config version.' },
+    { from: 'cm', to: 'agent', label: 'intent refund_request', state: { agent: '3 tools exposed' }, detail: 'The small router model classifies the message with high confidence. The refund workflow exposes only order lookup, refund and return label tools.' },
+    { phase: 'Investigate', from: 'agent', to: 'kb', label: 'search damaged item policy', detail: 'Hybrid search filtered by tenant_id returns the damaged-goods policy: full refund within 30 days, photo required for items over 200 USD.' },
+    { from: 'agent', to: 'oms', label: 'lookup_orders', state: { agent: 'TV 649 USD, 2 days' }, detail: 'The executor injects the verified customer ID and fetches orders. The TV costs 649 USD and was delivered 2 days ago.' },
+    { phase: 'Policy', from: 'agent', to: 'policy', label: 'propose refund 649 USD', tone: 'warn', state: { policy: 'escalate: over_limit' }, detail: 'The policy engine compares the amount with the tenant auto-refund limit of 100 USD and returns escalate with reason over_limit. The model cannot override this.' },
     { from: 'agent', to: 'cust', label: 'ask for photo, explain next step', detail: 'Following the retrieved policy, the agent asks for a photo of the damage and explains that a specialist will approve the refund.' },
-    { from: 'cm', to: 'hd', label: 'ticket with summary', tone: 'ok', detail: 'The escalation creates a helpdesk ticket with a structured summary: verified customer, order, policy citation, photo attached, proposed refund amount, reason for escalation.' },
-    { from: 'hd', to: 'oms', label: 'human approves refund', tone: 'ok', detail: 'The human reviews in under a minute because nothing needs to be re-asked, approves, and the refund is issued with the same idempotency discipline.' },
+    { phase: 'Handoff', from: 'cm', to: 'hd', label: 'ticket with summary', tone: 'ok', state: { hd: 'ticket open' }, detail: 'The escalation creates a helpdesk ticket with a structured summary: verified customer, order, policy citation, photo attached, proposed refund amount, reason for escalation.' },
+    { from: 'hd', to: 'oms', label: 'human approves refund', tone: 'ok', state: { hd: 'approved', oms: 'refund issued' }, detail: 'The human reviews in under a minute because nothing needs to be re-asked, approves, and the refund is issued with the same idempotency discipline.' },
   ]}
 />
 
@@ -527,6 +527,22 @@ Levers, roughly in order of impact:
 <Callout type="analogy">
 The AI agent is a **new front-desk employee at a hotel chain that runs many hotels**. On day one they get the hotel's binder (help docs via RAG), a terminal that only shows the guest standing in front of them (identity-bound tools), and a laminated card from the manager: "comp up to one night yourself, anything more call me" (policy engine with limits). They do not memorize policy; they look it up. When a guest is furious or asks for something above their limit, they call the manager and brief them in one sentence so the guest never repeats the story (context handoff). Before they are allowed to work alone, they rehearse with mystery shoppers (simulated customers), and each hotel's binder never ends up at another hotel's desk (tenant isolation).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A customer sends two chat messages 200 ms apart. Why does the conversation manager hold a per-conversation lock?"
+  options={['So two concurrent agent runs cannot read the same state and issue duplicate or conflicting actions', 'To keep the LLM prompt cache warm', 'To enforce the tenant rate limit', 'Because chat widgets cannot send messages in parallel']}
+  answer={0}
+  explain="Without serialisation both messages could trigger a refund flow on stale state. The second message is queued or merged into the running turn instead."
+/>
+
+<Quiz
+  q="A tenant edits its refund policy while a conversation is in progress. Why does that conversation keep its pinned config version?"
+  options={['Config changes need a full redeploy to take effect', 'Pinning lowers token usage', 'One conversation then behaves consistently and is reproducible for audits and evals, while new conversations pick up the new version', 'Tenants are not allowed to change policies during business hours']}
+  answer={2}
+  explain="Switching prompts, tools or limits mid-conversation can contradict what the agent already told the customer. Version pinning plus gradual rollout keeps behaviour explainable."
+/>
 
 ## Interview questions
 

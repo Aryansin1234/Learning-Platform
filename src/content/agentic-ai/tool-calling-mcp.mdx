@@ -223,15 +223,15 @@ For remote servers the spec defines an OAuth 2.1 based flow: the MCP server acts
     { id: 'api', label: 'Ticket API', sub: 'internal', x: 92, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'host', to: 'server', label: 'initialize (version, capabilities)', detail: 'On startup the client launches or connects to the server and negotiates protocol version and capabilities.' },
-    { from: 'server', to: 'host', label: 'capabilities: tools, resources', tone: 'ok', detail: 'The server declares it offers tools and resources. The client then sends an initialized notification.' },
-    { from: 'host', to: 'server', label: 'tools/list', detail: 'The client discovers tool names, descriptions and input schemas.' },
-    { from: 'user', to: 'host', label: 'Open a ticket for the login bug', detail: 'The user asks for something that needs an external action.' },
+    { phase: 'Handshake', from: 'host', to: 'server', label: 'initialize (version, capabilities)', detail: 'On startup the client launches or connects to the server and negotiates protocol version and capabilities.' },
+    { from: 'server', to: 'host', label: 'capabilities: tools, resources', tone: 'ok', state: { host: 'session ready' }, detail: 'The server declares it offers tools and resources. The client then sends an initialized notification.' },
+    { from: 'host', to: 'server', label: 'tools/list', state: { host: 'tool schemas loaded' }, detail: 'The client discovers tool names, descriptions and input schemas.' },
+    { phase: 'Model turn', from: 'user', to: 'host', label: 'Open a ticket for the login bug', detail: 'The user asks for something that needs an external action.' },
     { from: 'host', to: 'llm', label: 'messages + MCP tool schemas', detail: 'The host converts MCP tool definitions into the model API tool format and calls the model.' },
-    { from: 'llm', to: 'host', label: 'tool_call create_ticket', detail: 'The model chooses the tool. The host sees it is a write tool and asks the user to confirm.' },
-    { from: 'host', to: 'server', label: 'tools/call create_ticket', detail: 'After approval, the client sends a JSON-RPC tools/call request with the arguments.' },
-    { from: 'server', to: 'api', label: 'POST /tickets', detail: 'The server does the real work using its own credentials or the user token it was issued.' },
-    { from: 'server', to: 'host', label: 'result: TICKET-512 created', tone: 'ok', detail: 'The result returns to the host, which passes it to the model as a tool result for the final answer.' },
+    { from: 'llm', to: 'host', label: 'tool_call create_ticket', state: { user: 'approval pending' }, detail: 'The model chooses the tool. The host sees it is a write tool and asks the user to confirm.' },
+    { phase: 'Tool call', from: 'host', to: 'server', label: 'tools/call create_ticket', state: { user: 'approved' }, detail: 'After approval, the client sends a JSON-RPC tools/call request with the arguments.' },
+    { from: 'server', to: 'api', label: 'POST /tickets', state: { api: 'TICKET-512' }, detail: 'The server does the real work using its own credentials or the user token it was issued.' },
+    { from: 'server', to: 'host', label: 'result: TICKET-512 created', tone: 'ok', state: { host: 'result to model', user: null }, detail: 'The result returns to the host, which passes it to the model as a tool result for the final answer.' },
   ]}
 />
 
@@ -408,6 +408,22 @@ Every tool schema costs context tokens on **every** call, and selection accuracy
 <Callout type="analogy">
 Tool calling is a **restaurant order slip**. The diner (model) cannot walk into the kitchen; they write an order on a slip in a fixed format (tool call), the waiter (host) checks it is on the menu and allowed, the kitchen (tool) cooks, and the plate comes back to the table (tool result). MCP is the **standard menu and slip format** shared by every restaurant in town, so any diner can order from any kitchen without learning a new system.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A tool call fails because a required argument has the wrong format. What should the tool return so the agent can recover?"
+  options={['A tool result flagged as an error that names the invalid argument and the expected format, so the model can correct the call', 'A generic 500 error with no details', 'Nothing, and the host should end the run', 'The full server stack trace']}
+  answer={0}
+  explain="Tool errors are observations for the model. MCP tool results can set isError, and a specific message lets the model fix its arguments instead of guessing or giving up."
+/>
+
+<Quiz
+  q="An MCP server adds a new tool while a session is open. How does the client normally find out?"
+  options={['It cannot; the client must reconnect', 'The model discovers the tool by guessing its name', 'If the server declared the listChanged capability, it sends a tools list_changed notification and the client calls tools/list again', 'The server pushes the new tool straight into the model context']}
+  answer={2}
+  explain="Discovery is dynamic in MCP. Servers advertise listChanged during initialisation and notify clients, which refresh the tool list and the schemas they pass to the model."
+/>
 
 ## Interview questions
 

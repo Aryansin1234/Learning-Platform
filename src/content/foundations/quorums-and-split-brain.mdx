@@ -38,6 +38,8 @@ In Dynamo-style leaderless stores, each key lives on `N` replicas. A write waits
 | 3 | 1 | 1 | No, 2 is not more than 3 | 2 down | 2 down | Lowest latency, eventual only |
 | 5 | 3 | 3 | Yes, 6 > 5 | 2 down | 2 down | Higher durability |
 
+<QuorumCalc />
+
 ```mermaid
 %% N = 5, W = 3, R = 3: any read set shares at least one node with the write set
 flowchart LR
@@ -160,16 +162,16 @@ A five-node Raft cluster. Node n1 is leader in term 3. A network partition separ
     { id: 'store', label: 'Object store', sub: 'highest token: 3', x: 84, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'n1', to: 'n3', label: 'AppendEntries term=3 (dropped)', tone: 'bad', detail: 'The partition cuts n1 and n2 off from n3, n4 and n5. Heartbeats from n1 never arrive on the other side.' },
-    { from: 'n3', to: 'n3', label: 'election timeout, term=4', tone: 'warn', detail: 'n3 hears no heartbeat for its randomised timeout, becomes a candidate, increments the term to 4 and votes for itself.' },
+    { phase: 'Partition', from: 'n1', to: 'n3', label: 'AppendEntries term=3 (dropped)', tone: 'bad', state: { n1: 'leader t3', n2: 't3', n3: 't3', n4: 't3', n5: 't3' }, detail: 'The partition cuts n1 and n2 off from n3, n4 and n5. Heartbeats from n1 never arrive on the other side.' },
+    { phase: 'Majority elects', from: 'n3', to: 'n3', label: 'election timeout, term=4', tone: 'warn', state: { n3: 'candidate t4' }, detail: 'n3 hears no heartbeat for its randomised timeout, becomes a candidate, increments the term to 4 and votes for itself.' },
     { from: 'n3', to: 'n4', label: 'RequestVote term=4', detail: 'n3 asks the nodes it can reach for votes. Its log is as up to date as theirs, so they can grant.' },
-    { from: 'n5', to: 'n3', label: 'VoteGranted (3 of 5)', tone: 'ok', detail: 'n4 and n5 both vote yes. With its own vote n3 has 3 of 5, a majority. n3 is leader for term 4.' },
-    { from: 'n3', to: 'store', label: 'PUT /ledger token=4', tone: 'ok', detail: 'The new leader writes to the object store with its term as fencing token. The store records 4 as the highest token seen.' },
-    { from: 'n1', to: 'n2', label: 'AppendEntries term=3', tone: 'warn', detail: 'n1 still thinks it is leader and tries to replicate a client write. Only n2 acknowledges: 2 of 5 is not a majority, so the entry can never commit.' },
+    { from: 'n5', to: 'n3', label: 'VoteGranted (3 of 5)', tone: 'ok', state: { n3: 'leader t4', n4: 't4', n5: 't4' }, detail: 'n4 and n5 both vote yes. With its own vote n3 has 3 of 5, a majority. n3 is leader for term 4.' },
+    { from: 'n3', to: 'store', label: 'PUT /ledger token=4', tone: 'ok', state: { store: 'highest token 4' }, detail: 'The new leader writes to the object store with its term as fencing token. The store records 4 as the highest token seen.' },
+    { phase: 'Zombie leader', from: 'n1', to: 'n2', label: 'AppendEntries term=3', tone: 'warn', state: { n1: 'leader t3 · 2 of 5 acks' }, detail: 'n1 still thinks it is leader and tries to replicate a client write. Only n2 acknowledges: 2 of 5 is not a majority, so the entry can never commit.' },
     { from: 'n1', to: 'store', label: 'PUT /ledger token=3', tone: 'bad', detail: 'Before noticing it lost quorum, n1 sends a side-effect write to the store with its old token. This is the dangerous zombie write.' },
     { from: 'store', to: 'n1', label: '409 Conflict: token 3 below 4', tone: 'bad', detail: 'The store compares tokens and rejects the stale write. Data stays consistent even though two nodes briefly both believed they were leader.' },
-    { from: 'n1', to: 'n1', label: 'CheckQuorum failed: step down', tone: 'warn', detail: 'n1 has not heard from a majority within an election timeout, so it steps down to follower and stops accepting client requests.' },
-    { from: 'n3', to: 'n1', label: 'partition heals: term=4', tone: 'ok', detail: 'When the network recovers, n1 and n2 see the higher term, accept n3 as leader and discard their uncommitted term 3 entry.' },
+    { from: 'n1', to: 'n1', label: 'CheckQuorum failed: step down', tone: 'warn', state: { n1: 'follower t3' }, detail: 'n1 has not heard from a majority within an election timeout, so it steps down to follower and stops accepting client requests.' },
+    { phase: 'Heal', from: 'n3', to: 'n1', label: 'partition heals: term=4', tone: 'ok', state: { n1: 'follower t4', n2: 't4' }, detail: 'When the network recovers, n1 and n2 see the higher term, accept n3 as leader and discard their uncommitted term 3 entry.' },
   ]}
 />
 
@@ -249,6 +251,22 @@ flowchart LR
 <Callout type="analogy">
 A **board of five directors** can act only when three agree. If the board is split across two rooms with no phone line, the room with three people can still make decisions and the room with two cannot, so there is never a second set of conflicting decisions. Fencing tokens are numbered company stamps: the bank only accepts documents with the newest stamp number, so an old director who has not heard the news cannot sign anything that counts.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="With N = 5 replicas, which setting guarantees every read overlaps the latest acknowledged write?"
+  options={['W = 2, R = 2', 'W = 3, R = 2', 'W = 3, R = 3', 'W = 1, R = 4']}
+  answer={2}
+  explain="You need `R + W > N`. Only 3 + 3 = 6 is greater than 5. 3 + 2 = 5 and 1 + 4 = 5 are not."
+/>
+
+<Quiz
+  q="Why do production consensus clusters use 3 or 5 nodes instead of 4?"
+  options={['Even numbers cannot elect a leader', 'A 4-node cluster needs 3 votes, so it tolerates only 1 failure, the same as 3 nodes, at higher cost', 'Four nodes always split brain', 'Raft only supports odd sizes']}
+  answer={1}
+  explain="Majority of 4 is 3, so 4 nodes survive 1 failure, exactly like 3 nodes. The fourth node adds cost and a bigger quorum without extra fault tolerance."
+/>
 
 ## Interview questions
 

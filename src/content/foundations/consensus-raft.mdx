@@ -132,15 +132,15 @@ Put election and replication together: the walkthrough shows a three-node cluste
     { id: 'n3', label: 'Node 3', sub: 'follower', x: 82, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'n1', to: 'n1', label: 'crash', tone: 'bad', detail: 'The leader of term 5 dies. Its log holds entries 1 to 8, all replicated to a majority.' },
-    { from: 'n2', to: 'n2', label: 'timeout, term 6', tone: 'warn', detail: 'No heartbeat for its randomized election timeout. Node 2 times out first, becomes a candidate, moves to term 6 and votes for itself.' },
+    { phase: 'Failure', from: 'n1', to: 'n1', label: 'crash', tone: 'bad', state: { n1: 'down', n2: 'log 1..8', n3: 'log 1..8' }, detail: 'The leader of term 5 dies. Its log holds entries 1 to 8, all replicated to a majority.' },
+    { phase: 'Election', from: 'n2', to: 'n2', label: 'timeout, term 6', tone: 'warn', state: { n2: 'candidate t6 · 1 vote' }, detail: 'No heartbeat for its randomized election timeout. Node 2 times out first, becomes a candidate, moves to term 6 and votes for itself.' },
     { from: 'n2', to: 'n3', label: 'RequestVote(term 6, last 8/5)', detail: 'The vote request carries the index and term of its last log entry, so voters can refuse a candidate with an older log.' },
-    { from: 'n3', to: 'n2', label: 'VoteGranted', tone: 'ok', detail: 'Node 3 has not voted in term 6 and node 2’s log is at least as up to date. Two of three votes is a majority.' },
+    { from: 'n3', to: 'n2', label: 'VoteGranted', tone: 'ok', state: { n2: 'leader t6', n3: 'voted n2 in t6' }, detail: 'Node 3 has not voted in term 6 and node 2’s log is at least as up to date. Two of three votes is a majority.' },
     { from: 'n2', to: 'n3', label: 'AppendEntries heartbeat (t6)', detail: 'Node 2 is now leader and asserts it right away, so node 3 does not start its own election.' },
-    { from: 'client', to: 'n2', label: 'PUT x = 4', detail: 'The client timed out talking to node 1 and retries against the new leader.' },
-    { from: 'n2', to: 'n3', label: 'AppendEntries(#9, prev 8/5)', detail: 'The leader appends entry 9 in term 6 to its log and sends it with the index and term of the previous entry for the consistency check.' },
-    { from: 'n3', to: 'n2', label: 'success, match 9', tone: 'ok', detail: 'Node 3 has entry 8 from term 5, so the check passes and it stores entry 9.' },
-    { from: 'n2', to: 'n2', label: 'commitIndex = 9', tone: 'ok', detail: 'Leader plus node 3 is a majority, so entry 9 is committed and applied to the state machine.' },
+    { phase: 'Replication', from: 'client', to: 'n2', label: 'PUT x = 4', detail: 'The client timed out talking to node 1 and retries against the new leader.' },
+    { from: 'n2', to: 'n3', label: 'AppendEntries(#9, prev 8/5)', state: { n2: 'leader t6 · log 1..9' }, detail: 'The leader appends entry 9 in term 6 to its log and sends it with the index and term of the previous entry for the consistency check.' },
+    { from: 'n3', to: 'n2', label: 'success, match 9', tone: 'ok', state: { n3: 'log 1..9' }, detail: 'Node 3 has entry 8 from term 5, so the check passes and it stores entry 9.' },
+    { from: 'n2', to: 'n2', label: 'commitIndex = 9', tone: 'ok', state: { n2: 'leader t6 · commit 9' }, detail: 'Leader plus node 3 is a majority, so entry 9 is committed and applied to the state machine.' },
     { from: 'n2', to: 'client', label: 'OK', tone: 'ok', detail: 'Only a committed write is acknowledged. When node 1 restarts it sees term 6, becomes a follower and catches up.' },
   ]}
 />
@@ -283,6 +283,22 @@ timeline
 <Callout type="analogy">
 A **committee with a chairperson**. The chair (leader) proposes each decision and writes it in the minutes (log). A decision is final once a majority of members has signed it. If the chair stops showing up, members wait a random while, then someone calls a vote for a new chair for the next session (term). A rule that every decision needs a majority means two half-rooms can never both elect a chair. An old chair who returns from a long holiday with outdated minutes is ignored, because the session number on the new minutes is higher (fencing).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A candidate has a shorter log than a follower. Will the follower vote for it?"
+  options={['Yes, the first request in a term always wins', 'No, voters refuse candidates whose log is less up to date than their own', 'Only if the candidate has a higher node id', 'Only after two election timeouts']}
+  answer={1}
+  explain="The election restriction compares last log term and index. It guarantees every new leader already holds all committed entries."
+/>
+
+<Quiz
+  q="Why are Raft election timeouts randomised (for example 150-300 ms)?"
+  options={['To save CPU', 'So one node usually times out first and wins before others start competing elections', 'To hide failures from clients', 'To match TCP retransmission timers']}
+  answer={1}
+  explain="Identical timeouts cause split votes again and again. Randomisation makes it likely that a single candidate collects a majority quickly."
+/>
 
 ## Interview questions
 

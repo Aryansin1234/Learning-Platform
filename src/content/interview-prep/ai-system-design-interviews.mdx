@@ -179,14 +179,14 @@ Related: [Embeddings](#/ai-llm/embeddings), [Vector databases](#/data-storage/ve
     { id: 'obs', label: 'Traces and evals', sub: 'quality signals', x: 92, y: 50, kind: 'queue' },
   ]}
   steps={[
-    { from: 'user', to: 'gw', label: 'How many leave days do I get', detail: 'The gateway authenticates the user, attaches their groups for access control and checks per-user token quotas.' },
-    { from: 'gw', to: 'orch', label: 'question and user context', detail: 'Input guardrails check for prompt injection and sensitive data. The question may be rewritten using chat history into a standalone query.' },
-    { from: 'orch', to: 'cache', label: 'lookup similar question', tone: 'warn', detail: 'A semantic cache can return a recent answer for a near-identical question, but only when the cached answer was built from documents this user is allowed to see.' },
-    { from: 'orch', to: 'vdb', label: 'hybrid search, top 50', detail: 'Embedding search and keyword search run in parallel with a filter on the user groups, so retrieval never returns documents the user cannot access.' },
-    { from: 'vdb', to: 'orch', label: 'chunks, then rerank to top 5', tone: 'ok', detail: 'A cross-encoder reranker orders candidates. The top chunks are packed into the prompt with source ids for citations.' },
-    { from: 'orch', to: 'llm', label: 'prompt with context', detail: 'The model is instructed to answer only from the provided sources and to say it does not know otherwise. Tokens stream back so first output arrives quickly.' },
-    { from: 'llm', to: 'user', label: 'streamed answer with citations', tone: 'ok', detail: 'Output guardrails check for leaked PII and unsupported claims. The answer shows clickable source links.' },
-    { from: 'orch', to: 'obs', label: 'trace and feedback', detail: 'The full trace, token counts, latency and user feedback are logged. A sample is scored offline for faithfulness and relevance, feeding the eval set.' },
+    { phase: 'Ingress', from: 'user', to: 'gw', label: 'How many leave days do I get', ms: 40, state: { gw: 'user + groups known' }, detail: 'The gateway authenticates the user, attaches their groups for access control and checks per-user token quotas.' },
+    { from: 'gw', to: 'orch', label: 'question and user context', ms: 60, detail: 'Input guardrails check for prompt injection and sensitive data. The question may be rewritten using chat history into a standalone query.' },
+    { phase: 'Retrieval', from: 'orch', to: 'cache', label: 'lookup similar question', tone: 'warn', ms: 5, state: { cache: 'miss' }, detail: 'A semantic cache can return a recent answer for a near-identical question, but only when the cached answer was built from documents this user is allowed to see.' },
+    { from: 'orch', to: 'vdb', label: 'hybrid search, top 50', ms: 30, detail: 'Embedding search and keyword search run in parallel with a filter on the user groups, so retrieval never returns documents the user cannot access.' },
+    { from: 'vdb', to: 'orch', label: 'chunks, then rerank to top 5', tone: 'ok', ms: 60, state: { orch: 'top 5 chunks' }, detail: 'A cross-encoder reranker orders candidates. The top chunks are packed into the prompt with source ids for citations.' },
+    { phase: 'Generation', from: 'orch', to: 'llm', label: 'prompt with context', ms: 300, state: { llm: 'streaming tokens' }, detail: 'The model is instructed to answer only from the provided sources and to say it does not know otherwise. Tokens stream back so first output arrives quickly.' },
+    { from: 'llm', to: 'user', label: 'streamed answer with citations', tone: 'ok', ms: 40, state: { user: 'answer with citations' }, detail: 'Output guardrails check for leaked PII and unsupported claims. The answer shows clickable source links.' },
+    { from: 'orch', to: 'obs', label: 'trace and feedback', ms: 5, state: { obs: 'trace logged' }, detail: 'The full trace, token counts, latency and user feedback are logged. A sample is scored offline for faithfulness and relevance, feeding the eval set.' },
   ]}
 />
 
@@ -359,3 +359,19 @@ Route simple requests to smaller models, cache exact and semantically similar re
 <Callout type="key">
 An AI system design answer is a classic system design answer plus problem framing, a data loop, an evaluation plan, efficient serving and safety. Start from the metric, build a baseline, keep the model replaceable behind a gateway, measure offline and online, and budget latency and cost per stage.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A semantic cache hit returns an answer built from HR documents the current user is not allowed to see. What is the right fix?"
+  options={['Lower the similarity threshold', 'Scope cache entries to the permissions of their source documents, or bypass the cache for restricted content', 'Shorten the cache TTL to one minute', 'Remove citations from cached answers']}
+  answer={1}
+  explain="Access control must apply to cached answers as strictly as to retrieval. A shorter TTL only narrows the leak window; it does not close it."
+/>
+
+<Quiz
+  q="Users report the assistant often says it does not know, although the answer exists in the corpus. Which metric should you check first?"
+  options={['Tokens per second of the serving stack', 'Faithfulness of generated answers', 'Semantic cache hit rate', 'Retrieval recall at K on a labelled question set']}
+  answer={3}
+  explain="If the right chunk never reaches the prompt, a well-instructed model correctly refuses. Low recall points to chunking, embeddings, filters or hybrid search, not the generator."
+/>

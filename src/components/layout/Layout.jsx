@@ -52,8 +52,8 @@ export default function Layout() {
       <ReadProgress />
       <Topbar onMenu={() => setNavOpen((v) => !v)} onSearch={() => setSearchOpen(true)} isHome={isHome} />
       <div className={`layout ${navOpen ? 'nav-open' : ''} ${isHome ? 'is-full' : ''} ${collapsed ? 'is-collapsed' : ''}`}>
-        {!isHome && <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />}
-        {!isHome && <div className="scrim" onClick={() => setNavOpen(false)} />}
+        <Sidebar collapsed={collapsed} onToggle={() => setCollapsed((c) => !c)} />
+        <div className="scrim" onClick={() => setNavOpen(false)} />
         <main className="main">
           <ErrorBoundary resetKey={location.pathname} label="This page failed to render">
             <Outlet />

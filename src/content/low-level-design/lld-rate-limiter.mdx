@@ -148,16 +148,16 @@ sequenceDiagram
     { id: 'handler', label: 'SearchHandler', sub: 'next in chain', x: 89, y: 50, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'filter', label: 'GET /api/search', detail: 'The request carries X-Api-Key k42. The filter wraps the real handler, so the handler knows nothing about limits.' },
+    { phase: 'Lookup', from: 'client', to: 'filter', label: 'GET /api/search', detail: 'The request carries X-Api-Key k42. The filter wraps the real handler, so the handler knows nothing about limits.' },
     { from: 'filter', to: 'rules', label: 'ruleFor(k42, /api/search)', detail: 'The rule depends on the route and the key tier. Rules are held in a volatile map so a reload swaps them atomically.' },
-    { from: 'rules', to: 'filter', label: 'Rule(10/s, burst 20)', detail: 'Free tier: refill 10 tokens per second, hold at most 20.' },
-    { from: 'filter', to: 'bucket', label: 'tryAcquire()', detail: 'limiters.computeIfAbsent finds or atomically creates the bucket for search-free:k42, then calls the strategy.' },
-    { from: 'bucket', to: 'bucket', label: 'refill: 0.4 + 0.6 s × 10 = 6.4', detail: 'No timer thread. The bucket adds tokens lazily for the time elapsed since the last call, read from the injected TimeSource.' },
-    { from: 'bucket', to: 'filter', label: 'allowed, remaining 5', tone: 'ok', detail: 'One token is taken inside a synchronized block, so two threads cannot spend the same token.' },
+    { from: 'rules', to: 'filter', label: 'Rule(10/s, burst 20)', state: { filter: 'rule 10/s, burst 20' }, detail: 'Free tier: refill 10 tokens per second, hold at most 20.' },
+    { phase: 'Allow', from: 'filter', to: 'bucket', label: 'tryAcquire()', detail: 'limiters.computeIfAbsent finds or atomically creates the bucket for search-free:k42, then calls the strategy.' },
+    { from: 'bucket', to: 'bucket', label: 'refill: 0.4 + 0.6 s × 10 = 6.4', state: { bucket: '6.4 tokens' }, detail: 'No timer thread. The bucket adds tokens lazily for the time elapsed since the last call, read from the injected TimeSource.' },
+    { from: 'bucket', to: 'filter', label: 'allowed, remaining 5', tone: 'ok', state: { bucket: '5.4 tokens' }, detail: 'One token is taken inside a synchronized block, so two threads cannot spend the same token.' },
     { from: 'filter', to: 'handler', label: 'next.handle(request)', detail: 'Only allowed requests reach business code.' },
-    { from: 'filter', to: 'client', label: '200 + X-RateLimit-Remaining: 5', tone: 'ok', detail: 'The filter passes the response through and adds quota headers.' },
-    { from: 'bucket', to: 'filter', label: 'denied, retryAfter 60 ms', tone: 'warn', detail: 'A burst of calls later the bucket holds 0.4 tokens. The decision says how long until one full token exists.' },
-    { from: 'filter', to: 'client', label: '429 Too Many Requests', tone: 'bad', detail: 'The handler is never called. Retry-After tells a well-behaved client when to try again.' },
+    { from: 'filter', to: 'client', label: '200 + X-RateLimit-Remaining: 5', tone: 'ok', state: { client: 'remaining 5' }, detail: 'The filter passes the response through and adds quota headers.' },
+    { phase: 'Throttle', from: 'bucket', to: 'filter', label: 'denied, retryAfter 60 ms', tone: 'warn', state: { bucket: '0.4 tokens' }, detail: 'A burst of calls later the bucket holds 0.4 tokens. The decision says how long until one full token exists.' },
+    { from: 'filter', to: 'client', label: '429 Too Many Requests', tone: 'bad', state: { client: '429 · retry in 60 ms' }, detail: 'The handler is never called. Retry-After tells a well-behaved client when to try again.' },
   ]}
 />
 
@@ -392,6 +392,22 @@ void refillsAfterOneSecond() {
 <Callout type="analogy">
 A **ticket dispenser at a museum door**. A machine prints one ticket every few seconds into a tray that holds at most 20. A visitor can enter only by taking a ticket. A school group arriving at once can use up the tray (burst), after which people wait for new tickets (the rate). Each tour company gets its own tray (per-key bucket), and the guard at the door who sends people away without a ticket is the filter returning 429.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A token bucket refills 10 tokens per second, holds at most 20, and currently has 0.2 tokens. How long until a request can be allowed?"
+  options={['8 ms', '20 ms', '80 ms', '100 ms']}
+  answer={2}
+  explain="One full token is needed, so 0.8 tokens are missing. At 10 tokens per second that takes 0.08 s, which is 80 ms."
+/>
+
+<Quiz
+  q="Why does the token bucket refill lazily from elapsed time instead of using a timer thread?"
+  options={['It needs no background thread per bucket and is exact for any call timing', 'Java cannot schedule timers reliably', 'It lets the bucket grow beyond its capacity', 'It removes the need for a capacity setting']}
+  answer={0}
+  explain="With millions of keys, timers would be costly. Computing tokens from the time since the last call gives the same result on demand, and an injected clock keeps it testable."
+/>
 
 ## Interview questions
 

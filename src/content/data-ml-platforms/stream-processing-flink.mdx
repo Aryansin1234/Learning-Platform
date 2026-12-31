@@ -1,0 +1,335 @@
+export const meta = {
+  title: 'Stream Processing with Flink',
+  summary: 'Computing over unbounded event streams: event time and watermarks, windows, keyed state, checkpoints and end-to-end exactly-once, plus how Flink compares with Kafka Streams and Spark.',
+  level: 'Advanced',
+  tags: ['Flink', 'stream processing', 'event time', 'watermarks', 'windows', 'state', 'checkpoints', 'exactly-once', 'Kafka Streams', 'Spark Structured Streaming'],
+  order: 3,
+};
+
+<Callout type="tldr">
+A stream processor runs continuous queries over never-ending event streams. **Apache Flink** groups events by key, keeps **state** per key (counts, sessions, models), and uses **event time + watermarks** to produce correct results even when events arrive late or out of order. Periodic **checkpoints** snapshot all state consistently, and **two-phase commit sinks** turn that into end-to-end **exactly-once** output.
+</Callout>
+
+## Definition
+
+**Stream processing** is computing over **unbounded** data as it arrives, instead of over a finished, bounded dataset. A stream processor continuously reads from a log (Kafka, Kinesis, Pulsar), applies transformations, aggregations and joins, and writes results to sinks (Kafka, databases, lakehouse tables, alerts).
+
+**Apache Flink** is the most widely used open-source **stateful** stream processor. Its core properties:
+
+- **True streaming**: records are processed one at a time with millisecond latency, not in micro-batches.
+- **Keyed state**: each key (user, card, device) has its own state, partitioned across the cluster and stored in memory or RocksDB.
+- **Event-time semantics** with watermarks for out-of-order data.
+- **Consistent checkpoints** of state and source offsets for exactly-once state updates and recovery.
+- **Unified batch and stream**: the same SQL or DataStream program runs on bounded data too.
+
+This page goes deeper than [batch vs stream](#/communication/batch-vs-stream); for the log underneath, see the [Kafka deep dive](#/communication/kafka-deep-dive).
+
+```mermaid
+%% A Flink job is a DAG of parallel operators; keyBy repartitions by key
+flowchart LR
+  K1[("Kafka: payments (12 partitions)")] --> SRC["Source x12: parse, assign timestamps, watermarks"]
+  SRC -->|"keyBy(card_id)"| WIN["Window + state x24: 5-min spend per card"]
+  WIN --> RULE["Rule check x24: spend over limit?"]
+  RULE --> SINK1[("Kafka: fraud-alerts")]
+  RULE --> SINK2[("Iceberg: card_spend_5m")]
+  WIN -.->|"state"| RDB[("RocksDB on local SSD")]
+  RDB -.->|"checkpoints"| S3[("S3 checkpoint storage")]
+```
+
+## Why it matters
+
+- **Latency is a product feature.** Fraud must be blocked before the payment is approved; surge pricing must react within seconds; a dashboard that is 24 hours old is useless during an incident.
+- **Correctness under disorder.** Mobile clients go offline and upload hours later; partitions lag. Naive "count what arrived this minute" logic silently produces wrong numbers.
+- **State is the hard part.** Real logic needs memory: running totals, sessions, the last known location, deduplication sets. Keeping terabytes of state consistent through failures is what a stream processor is for.
+- **It replaces lambda architectures.** One correct streaming pipeline can replace a fast-but-approximate stream path plus a slow-but-correct batch path.
+
+<KeyNumbers items={[
+  { value: 'ms', label: 'Per-record latency in Flink (no micro-batches)' },
+  { value: '1–5 min', label: 'Common checkpoint interval in production' },
+  { value: 'TBs', label: 'Keyed state per job with RocksDB / disaggregated state' },
+  { value: '15 min', label: 'Kafka default transaction.max.timeout.ms; must exceed checkpoint interval' },
+  { value: '100M+', label: 'Events per second at the largest Flink users (Alibaba Singles’ Day)' },
+  { value: '2', label: 'Phases in the exactly-once sink: pre-commit, then commit' },
+]} />
+
+## How it works
+
+### Event time vs processing time
+
+| | Event time | Processing time | Ingestion time |
+| --- | --- | --- | --- |
+| Clock used | Timestamp inside the event (when it happened) | Wall clock of the operator | When the source read it |
+| Deterministic on replay? | Yes | No | Mostly |
+| Handles late / out-of-order data | Yes, with watermarks | No | Partly |
+| Latency | Waits for watermark | Lowest | Low |
+| Use for | Billing, analytics, fraud features | Monitoring rough rates, timeouts | Rarely; a compromise |
+
+### Watermarks
+
+A **watermark** with timestamp `T` is the system’s assertion: *no more events with event time at or before T are expected*. When the watermark passes the end of a window, the window fires.
+
+- The common strategy is **bounded out-of-orderness**: watermark = max event time seen − allowed delay (for example 10 s).
+- Each parallel source emits watermarks; an operator’s watermark is the **minimum** across its inputs, so one slow or idle partition holds everything back. Configure **idleness** so empty partitions don’t stall the job.
+- Events that arrive after the watermark are **late**. You can drop them, update the result within an **allowed lateness**, or route them to a **side output** for correction.
+
+```mermaid
+%% Watermark trails the max event time by the out-of-orderness bound
+sequenceDiagram
+  participant S as Source
+  participant W as Window 12:00 to 12:01
+  S->>W: event t=12:00:07
+  S->>W: event t=12:00:52
+  S->>W: event t=12:00:31 (out of order, still on time)
+  S->>W: watermark 12:00:55
+  S->>W: event t=12:01:12
+  S->>W: watermark 12:01:02
+  Note over W: watermark passed 12:01, fire window and emit count
+  S->>W: event t=12:00:40 (late)
+  Note over W: beyond allowed lateness, send to side output
+```
+
+### Windows
+
+<Compare items={[
+  { title: 'Tumbling', tagline: 'Fixed, non-overlapping', points: ['Every event belongs to exactly one window', 'Example: clicks per page per minute', 'Cheapest; one aggregate per key per window'] },
+  { title: 'Sliding (hopping)', tagline: 'Fixed size, overlapping', points: ['Size 10 min, slide 1 min: each event in 10 windows', 'Example: rolling 10-minute error rate', 'Cost grows with size / slide; use pre-aggregation'] },
+  { title: 'Session', tagline: 'Gap-based, per key', points: ['Window closes after N minutes of inactivity', 'Example: user browsing session', 'Windows merge when a gap fills in, so size varies'] },
+]} />
+
+Flink SQL makes these declarative with window table-valued functions:
+
+```sql
+-- 1-minute tumbling counts per page, on event time with a 10 s watermark
+CREATE TABLE clicks (
+  user_id  STRING,
+  page_id  STRING,
+  ts       TIMESTAMP(3),
+  WATERMARK FOR ts AS ts - INTERVAL '10' SECOND
+) WITH ('connector' = 'kafka', 'topic' = 'clicks', 'format' = 'avro-confluent');
+
+SELECT window_start, window_end, page_id, COUNT(*) AS views
+FROM TABLE(TUMBLE(TABLE clicks, DESCRIPTOR(ts), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, page_id;
+
+-- Session windows with a 30-minute inactivity gap
+SELECT window_start, window_end, user_id, COUNT(*) AS events
+FROM TABLE(SESSION(TABLE clicks PARTITION BY user_id, DESCRIPTOR(ts), INTERVAL '30' MINUTE))
+GROUP BY window_start, window_end, user_id;
+```
+
+### State and state backends
+
+Operators after `keyBy` get **keyed state**: `ValueState`, `ListState`, `MapState`, scoped to the current key. State is split into **key groups** (the max parallelism, for example 128 or 32,768) so it can be redistributed when you rescale.
+
+<Layers title="Where Flink keeps state" items={[
+  { title: 'HashMap state backend', detail: 'Java objects on the TaskManager heap. Fastest access, limited by memory and GC; good for small state.', tags: ['heap', 'low latency'] },
+  { title: 'Embedded RocksDB', detail: 'LSM tree on local SSD, serialized bytes. Scales to TBs per job and supports incremental checkpoints.', tags: ['RocksDB', 'incremental'] },
+  { title: 'Disaggregated state (Flink 2.x)', detail: 'ForSt backend keeps primary state on remote object storage with a local cache, so rescaling and recovery no longer copy all state.', tags: ['ForSt', 'S3', 'async state'] },
+  { title: 'Checkpoint storage', detail: 'Durable snapshots of all state plus source offsets, used for recovery and savepoints.', tags: ['S3', 'HDFS', 'GCS'] },
+]} />
+
+### Checkpoints
+
+Flink uses **asynchronous barrier snapshotting**, a variant of the Chandy–Lamport algorithm:
+
+<Steps items={[
+  { title: 'Inject barriers', detail: 'The JobManager’s checkpoint coordinator tells every source to insert checkpoint barrier n into its stream and record its current offsets.' },
+  { title: 'Align', detail: 'An operator with several inputs waits until barrier n has arrived on all of them, so its state reflects exactly the records before the barrier.' },
+  { title: 'Snapshot', detail: 'The operator snapshots its state asynchronously (RocksDB uploads new SST files only) and forwards the barrier downstream.' },
+  { title: 'Acknowledge', detail: 'Each task reports its state handle to the coordinator.' },
+  { title: 'Complete', detail: 'When all tasks acknowledge, checkpoint n is complete and durable. Sinks are notified and can commit.' },
+  { title: 'Recover', detail: 'On failure, every operator restores state from the last complete checkpoint and sources rewind to its offsets.' },
+]} />
+
+Under backpressure, alignment can take minutes. **Unaligned checkpoints** let barriers overtake buffered records and store in-flight data as part of the snapshot, keeping checkpoint time low at the cost of larger checkpoints.
+
+### Exactly-once end to end
+
+Checkpoints give exactly-once **state**: after recovery, each event has affected state once. But outputs written to external systems between checkpoints would be written again on replay. A **two-phase commit sink** fixes this:
+
+<Walkthrough
+  title="Exactly-once window output with a transactional Kafka sink"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Mobile app', sub: 'click events', x: 10, y: 50, kind: 'client' },
+    { id: 'kin', label: 'Kafka', sub: 'topic clicks', x: 34, y: 50, kind: 'queue' },
+    { id: 'flink', label: 'Flink window op', sub: 'keyBy page_id', x: 60, y: 50, kind: 'worker' },
+    { id: 'state', label: 'RocksDB', sub: 'local state', x: 60, y: 86, kind: 'cache' },
+    { id: 'kout', label: 'Kafka sink', sub: 'topic page_views', x: 88, y: 16, kind: 'queue' },
+    { id: 's3', label: 'S3', sub: 'checkpoints', x: 88, y: 86, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Ingest', from: 'app', to: 'kin', label: 'click page=42 t=12:00:07', detail: 'The event carries its own timestamp. It may arrive seconds or hours after it happened.' },
+    { from: 'kin', to: 'flink', label: 'record, event time 12:00:07', detail: 'The source assigns the event time and emits watermarks trailing the max timestamp by 10 seconds.' },
+    { phase: 'Window', from: 'flink', to: 'state', label: 'ADD views[42, 12:00–12:01]', state: { state: 'window 12:00 open' }, detail: 'The count lives in keyed state for page 42 and that window, not in a database.' },
+    { from: 'flink', to: 'flink', label: 'watermark 12:01:02 → fire', state: { flink: 'WM 12:01:02, fired' }, detail: 'The watermark passed the window end, so the window is complete and the result is emitted.' },
+    { phase: 'Commit', from: 'flink', to: 'kout', label: 'write in open txn (pre-commit)', state: { kout: 'txn open, invisible' }, detail: 'Results go into a Kafka transaction. Consumers with read_committed cannot see them yet.' },
+    { from: 'state', to: 's3', label: 'upload SST files, chk-118', state: { s3: 'chk-118 stored' }, detail: 'Barrier 118 arrives; state is snapshotted incrementally and the sink pre-commits its transaction.' },
+    { from: 'flink', to: 'kout', label: 'commit txn on chk-118 complete', tone: 'ok', state: { kout: 'txn committed' }, detail: 'Only after the whole checkpoint is durable does the sink commit. Output and state advance together.' },
+    { phase: 'Late data', from: 'app', to: 'kin', label: 'late click t=12:00:30', tone: 'warn', detail: 'A phone comes back online and uploads an old event after the window already fired.' },
+    { from: 'flink', to: 'flink', label: 'late → side output', tone: 'bad', state: { flink: 'late event to side out' }, detail: 'It is past allowed lateness, so it is routed to a correction stream instead of silently dropped.' },
+  ]}
+/>
+
+If the job crashes after pre-commit but before commit, recovery restores checkpoint state and the sink either commits the pending transaction (if the checkpoint completed) or aborts it, so no duplicate is ever visible. Requirements: a **replayable source**, a **transactional or idempotent sink**, and a sink transaction timeout longer than checkpoint interval plus expected recovery time.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Unbounded stream', def: 'A dataset with no end; results are continuously updated.' },
+  { term: 'Event time', def: 'When the event actually happened, carried in the record.' },
+  { term: 'Watermark', def: 'A moving assertion that no older events are expected; triggers event-time windows.' },
+  { term: 'Allowed lateness', def: 'Extra time a fired window stays updatable for late events.' },
+  { term: 'Keyed state', def: 'Per-key state partitioned across parallel operator instances.' },
+  { term: 'Key group', def: 'Smallest unit of state redistribution; fixed by max parallelism.' },
+  { term: 'Checkpoint', def: 'Automatic, consistent snapshot of all state and source offsets for recovery.' },
+  { term: 'Savepoint', def: 'User-triggered, portable snapshot used for upgrades, rescaling and migrations.' },
+  { term: 'Backpressure', def: 'Slow downstream operators slow upstream ones through bounded network buffers.' },
+  { term: 'Changelog', def: 'A stream of inserts, updates and deletes that Flink SQL uses for updating results.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Millisecond latency with large, fault-tolerant state',
+    'Correct event-time results despite out-of-order and late data',
+    'Exactly-once state and, with transactional sinks, exactly-once output',
+    'One engine and SQL dialect for streaming and batch',
+    'Savepoints allow upgrades, rescaling and A/B migration of stateful jobs',
+  ]}
+  cons={[
+    'Operationally demanding: checkpoint tuning, state size, backpressure, upgrades',
+    'Exactly-once sinks add latency, because output is visible only after each checkpoint',
+    'Watermark choice trades completeness against latency; there is no free lunch',
+    'State schema evolution and incompatible job changes need careful savepoint handling',
+    'Debugging distributed, stateful, time-based logic is harder than batch SQL',
+  ]}
+/>
+
+## Best practices
+
+- **Use event time** for anything business-meaningful; derive watermarks from measured lateness (p99 delay), not guesses.
+- **Set source idleness** so empty Kafka partitions don’t freeze watermarks.
+- **Bound state**: use window state or **state TTL** for per-key data; unbounded `MapState` grows until the job dies.
+- **Choose RocksDB with incremental checkpoints** for large state; keep checkpoints frequent (1–5 min) and monitor duration and size.
+- **Assign stable operator UIDs** so savepoints can map state after code changes.
+- **Set max parallelism** generously up front (it cannot change without losing state).
+- **Match sink semantics to needs**: idempotent upserts (keyed by window and key) are often simpler and lower latency than transactions.
+- **Watch backpressure and consumer lag** as primary health signals, and alert on checkpoint failures.
+
+## Real-world examples
+
+<Callout type="example">
+- **Alibaba** runs Flink (its fork Blink, merged upstream) for search ranking and Singles’ Day dashboards at hundreds of millions of events per second.
+- **Uber** uses Flink for surge pricing signals, ETA features and its AthenaX streaming SQL platform.
+- **Netflix** processes playback and device events with Flink for real-time personalization and operational insights.
+- **Stripe and banks** compute fraud features (spend per card in the last 5 minutes) in stream processors to score payments before approval.
+- **LinkedIn** created Kafka and Samza; many such workloads have since moved to Flink-based platforms.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2011–2014', title: 'Stratosphere to Flink', detail: 'Research project at TU Berlin becomes Apache Flink.' },
+  { when: '2015', title: 'Dataflow model', detail: 'Google’s paper defines event time, watermarks and triggers; Flink adopts the model.' },
+  { when: '2017', title: 'Exactly-once to Kafka', detail: 'Flink 1.4 adds TwoPhaseCommitSinkFunction; Kafka 0.11 adds transactions.' },
+  { when: '2020', title: 'Unaligned checkpoints', detail: 'Flink 1.11 keeps checkpoints fast under backpressure.' },
+  { when: '2025', title: 'Flink 2.0', detail: 'Disaggregated state with the ForSt backend and async state access, materialized tables, removal of the legacy DataSet and Scala APIs.' },
+  { when: '2025', title: 'Streaming + AI', detail: 'Flink 2.1 adds model inference in SQL (ML_PREDICT); vendors push real-time context for AI agents.' },
+]} />
+
+<Callout type="trend">
+- **Managed Flink everywhere**: Confluent Cloud for Apache Flink, Amazon Managed Service for Apache Flink, Ververica, Aiven.
+- **Streaming databases** (RisingWave, Materialize) offer incrementally maintained SQL views as a simpler alternative to Flink jobs.
+- **Rust engines** like Arroyo (acquired by Cloudflare in 2025) aim for lighter-weight stream processing.
+- **Streaming into lakehouses**: Flink writes Iceberg and Paimon tables directly, blurring stream and batch storage.
+- **Spark real-time mode** and `transformWithState` narrow the gap between Spark Structured Streaming and Flink for low-latency stateful jobs.
+</Callout>
+
+## Comparison with related concepts
+
+| | Apache Flink | Kafka Streams | Spark Structured Streaming |
+| --- | --- | --- | --- |
+| Deployment | Cluster (JobManager + TaskManagers), often on Kubernetes | Library inside your app; scale by running more instances | Spark cluster |
+| Execution | Record-at-a-time | Record-at-a-time | Micro-batch (default), continuous / real-time modes |
+| Latency | Milliseconds | Milliseconds | ~100 ms to seconds typical |
+| Sources and sinks | Many (Kafka, Kinesis, Pulsar, CDC, files, Iceberg) | Kafka only | Many |
+| State | Heap, RocksDB, disaggregated; checkpoints to object storage | RocksDB with Kafka changelog topics | State store with checkpoint to storage (RocksDB provider) |
+| Exactly-once | Checkpoints + two-phase commit sinks | Kafka transactions (EOS v2) | Replayable source + idempotent or transactional sink |
+| Best for | Large stateful jobs, complex event time, SQL platform | Microservices doing Kafka-to-Kafka processing | Teams already on Spark, lakehouse streaming ETL |
+
+## Analogy
+
+<Callout type="analogy">
+A **post office sorting room** that never closes. Letters (events) arrive out of order with postmarks (event time). The supervisor’s whiteboard says “we believe all letters postmarked before 9:00 are in” (watermark), so the 8:00–9:00 bin is sealed and shipped (window fires). Every hour the room photographs every bin and the mail-truck log (checkpoint), so after a fire they rebuild the exact state. Shipped bins only leave the dock once the photo is filed (two-phase commit).
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Watermarks trail the max event time by 10 s, and windows are one minute long. An event stamped 12:00:50 arrives when the largest timestamp seen is 12:01:05. What happens to it?"
+  options={['It is dropped as late', 'It is counted in the 12:00 to 12:01 window, because the watermark is only 12:00:55 and that window has not fired', 'It goes straight to the side output', 'It is assigned to the 12:01 window by processing time']}
+  answer={1}
+  explain="The watermark is max event time minus the delay, 12:00:55, which is before the 12:01:00 window end. The window is still open, so the out-of-order event is included normally."
+/>
+
+<Quiz
+  q="A Flink job writes to Kafka with exactly-once, but the Kafka transaction timeout is shorter than checkpoint interval plus recovery time. What can go wrong?"
+  options={['Consumers see duplicates even with read_committed', 'Checkpoints become larger', 'Nothing, Flink retries the commit indefinitely', 'The broker aborts a pre-committed transaction before Flink commits it, so that output is lost']}
+  answer={3}
+  explain="Two-phase commit relies on the pending transaction surviving until the checkpoint completes and, after a crash, until recovery commits it. A timeout that expires first silently discards those records."
+/>
+
+## Interview questions
+
+<QA q="What is a watermark and how do you choose the delay?">
+
+A watermark is a timestamp flowing through the stream that says no events older than it are expected. Event-time windows fire when the watermark passes their end.
+
+Choose the delay from data: measure the distribution of `arrival_time − event_time` and pick a percentile (for example p99 = 8 s → 10 s delay). A larger delay means more complete but later results; a smaller one means faster results and more late events. Combine with allowed lateness and a side output for stragglers, and set idleness for quiet partitions.
+
+</QA>
+
+<QA q="How does Flink achieve exactly-once processing?">
+
+- **State**: consistent checkpoints using barriers. On failure every operator restores the same checkpoint and sources rewind to the matching offsets, so each event affects state exactly once.
+- **Output**: a two-phase commit sink writes into a transaction during the checkpoint interval, pre-commits when the barrier arrives, and commits only when the checkpoint completes. Alternatively an **idempotent sink** (upsert by deterministic key) makes duplicates harmless.
+
+It requires a replayable source like Kafka. Exactly-once is about effects, not about each record being physically processed once.
+</QA>
+
+<QA q="Tumbling, sliding and session windows: give a use case for each.">
+
+- **Tumbling** (fixed, non-overlapping): requests per minute per endpoint for billing.
+- **Sliding** (overlapping): rolling 10-minute error rate updated every minute for alerts.
+- **Session** (gap-based): user sessions closing after 30 minutes of inactivity, for engagement analytics.
+
+Sliding windows multiply state by size/slide; pre-aggregate in small panes to keep them cheap.
+
+</QA>
+
+<QA q="Your Flink job’s checkpoints keep timing out. How do you debug it?">
+
+1. Check **backpressure** in the UI: barriers wait behind full buffers. Find the slow operator (sink, external call, skewed key).
+2. Look at **alignment time vs sync/async duration** per task.
+3. Check **state size**: is it growing without TTL?
+4. Remedies: fix the bottleneck (async I/O, scale out, fix skew), enable **unaligned checkpoints**, use RocksDB **incremental** checkpoints, increase timeout and min pause between checkpoints, and verify checkpoint storage throughput.
+
+</QA>
+
+<QA q="When would you pick Kafka Streams over Flink?">
+When the job is Kafka-in, Kafka-out, the state is moderate, and you want it to live inside an existing service without running a separate cluster. Kafka Streams is a library: deploy it like any microservice, scale by adding instances, state is backed up to changelog topics. Pick Flink for multiple source types, very large state, complex event-time logic, SQL for analysts, or a shared streaming platform for many teams.
+</QA>
+
+<QA q="How do you change the logic of a running stateful job without losing state?">
+Take a **savepoint**, deploy the new version from it, and rely on **stable operator UIDs** so Flink maps old state to the new operators. Compatible state schema changes (adding fields in Avro or POJO types) are migrated; incompatible ones need the State Processor API to transform the savepoint offline, or a dual-run where the new job bootstraps state from history and you switch traffic when it catches up.
+</QA>
+
+<QA q="Why does one idle Kafka partition stop all windows from firing?">
+An operator’s watermark is the minimum of its input watermarks. A partition with no data never advances its watermark, so the minimum stays stuck and event-time windows never close. Fix it with `withIdleness(...)` on the watermark strategy, which excludes idle inputs until data arrives again, or by ensuring partitions receive heartbeat events.
+</QA>
+
+<Callout type="key">
+Flink = **keyed state + event time + consistent checkpoints**. In interviews, explain watermarks and late data, pick the right window type, describe barrier checkpoints, and show how a two-phase commit or idempotent sink makes output exactly-once, with the latency cost that brings.
+</Callout>

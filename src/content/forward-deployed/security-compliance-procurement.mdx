@@ -270,15 +270,15 @@ Concrete things that work:
     { id: 'ai', label: 'AI governance', sub: 'risk committee', x: 70, y: 85, kind: 'external' },
   ]}
   steps={[
-    { from: 'fde', to: 'tprm', label: 'intake: PHI, write access, critical', tone: 'warn', detail: 'The intake form answers put the vendor in the highest tier: medical data in claims files, writes back to the claims system. Full review expected. The FDE asks for the checklist immediately.' },
+    { phase: 'Intake', from: 'fde', to: 'tprm', label: 'intake: PHI, write access, critical', tone: 'warn', state: { tprm: 'tier: critical' }, detail: 'The intake form answers put the vendor in the highest tier: medical data in claims files, writes back to the claims system. Full review expected. The FDE asks for the checklist immediately.' },
     { from: 'fde', to: 'sec', label: 'trust packet + architecture doc', detail: 'SOC 2 Type II, pen test letter, data-handling manifest and the review-ready architecture document go out before the questionnaire even arrives.' },
-    { from: 'sec', to: 'fde', label: 'questionnaire: 280 questions', detail: 'A SIG-style spreadsheet plus a 40-question AI addendum. The deadline is two weeks.' },
-    { from: 'fde', to: 'lib', label: 'draft from library', tone: 'ok', detail: 'Most answers come from the approved library. About 40 are deployment-specific: VPC peering, the customer key in KMS, which model endpoint, where traces go. The FDE answers those precisely.' },
-    { from: 'sec', to: 'fde', label: 'concern: prompts leave tenant?', tone: 'warn', detail: 'The architect worries that claim text is sent to an external model API. The FDE shows the design option using the model endpoint in the customer cloud tenant, already approved for another project.' },
-    { from: 'fde', to: 'priv', label: 'DPA, BAA, subprocessor list', detail: 'Because PHI is involved, a BAA is needed with the vendor, and every subprocessor touching PHI must be covered. Using the customer model endpoint removes one subprocessor entirely.' },
-    { from: 'ai', to: 'fde', label: 'require human approval on denials', tone: 'warn', detail: 'The AI committee classifies claim decisions as high impact. They require that the system only recommends, a human adjuster approves, and every recommendation is logged with sources.' },
+    { phase: 'Questionnaire', from: 'sec', to: 'fde', label: 'questionnaire: 280 questions', state: { sec: '280 questions, 2 wks' }, detail: 'A SIG-style spreadsheet plus a 40-question AI addendum. The deadline is two weeks.' },
+    { from: 'fde', to: 'lib', label: 'draft from library', tone: 'ok', state: { lib: '~40 custom answers' }, detail: 'Most answers come from the approved library. About 40 are deployment-specific: VPC peering, the customer key in KMS, which model endpoint, where traces go. The FDE answers those precisely.' },
+    { from: 'sec', to: 'fde', label: 'concern: prompts leave tenant?', tone: 'warn', state: { sec: 'concern: data egress' }, detail: 'The architect worries that claim text is sent to an external model API. The FDE shows the design option using the model endpoint in the customer cloud tenant, already approved for another project.' },
+    { phase: 'Governance', from: 'fde', to: 'priv', label: 'DPA, BAA, subprocessor list', state: { priv: 'DPA + BAA in progress' }, detail: 'Because PHI is involved, a BAA is needed with the vendor, and every subprocessor touching PHI must be covered. Using the customer model endpoint removes one subprocessor entirely.' },
+    { from: 'ai', to: 'fde', label: 'require human approval on denials', tone: 'warn', state: { ai: 'HITL required' }, detail: 'The AI committee classifies claim decisions as high impact. They require that the system only recommends, a human adjuster approves, and every recommendation is logged with sources.' },
     { from: 'fde', to: 'ai', label: 'eval results + HITL design', tone: 'ok', detail: 'The FDE shares the golden-set eval results built with senior adjusters and the approval workflow. This also became a product feature.' },
-    { from: 'sec', to: 'fde', label: 'approved, 2 remediation items', tone: 'ok', detail: 'Approved with two items: audit log export to their SIEM within 60 days, and SCIM provisioning. Both are tracked with dates. Review took five weeks instead of the usual quarter.' },
+    { phase: 'Approval', from: 'sec', to: 'fde', label: 'approved, 2 remediation items', tone: 'ok', state: { sec: 'approved + 2 items' }, detail: 'Approved with two items: audit log export to their SIEM within 60 days, and SCIM provisioning. Both are tracked with dates. Review took five weeks instead of the usual quarter.' },
   ]}
 />
 
@@ -453,6 +453,22 @@ flowchart LR
 <Callout type="analogy">
 A security review is like **buying a house with a mortgage**. You love the house (the pilot worked), but the bank (security and procurement) will not release the money until an inspector's report (SOC 2), a survey of the boundaries (architecture diagram), proof of insurance and a stack of forms (questionnaire, DPA) are in. A good agent (the FDE) does not wait for the bank to ask; they order the inspection on day one, hand over a tidy folder, and are on the phone when the surveyor has questions.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The library answer to Is customer data encrypted at rest says yes, but this deployment also sends traces to a third-party observability SaaS. How should you answer?"
+  options={['Answer precisely for this deployment, covering the trace store, its encryption and whether it is a subprocessor', 'Paste the library answer, since it is already approved', 'Leave the question blank and wait for follow-up', 'Say yes now and move traces in-tenant after signing']}
+  answer={0}
+  explain="Library answers cover the standard product. Deployment-specific data flows must be described accurately, because a wrong answer found later destroys trust and can breach the contract."
+/>
+
+<Quiz
+  q="Why did using the model endpoint in the customer’s own cloud tenant speed up this review?"
+  options={['It makes the model more accurate on claims', 'It removes the need for any security review', 'It is always cheaper than the vendor API', 'Prompt data stays in the customer tenant and one subprocessor drops out of the DPA and BAA scope']}
+  answer={3}
+  explain="The main concern was claim text leaving the tenant. Reusing an endpoint already approved for another project answered it and shrank the contractual surface."
+/>
 
 ## Interview questions
 

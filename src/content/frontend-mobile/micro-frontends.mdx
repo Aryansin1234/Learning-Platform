@@ -1,0 +1,328 @@
+export const meta = {
+  title: 'Micro-Frontends',
+  summary: 'Splitting a large web app into independently built and deployed frontend pieces owned by separate teams: build-time, runtime (Module Federation), server-side and edge composition, shared design systems, routing, versioning, and when not to bother.',
+  level: 'Advanced',
+  tags: ['micro-frontends', 'Module Federation', 'single-spa', 'Web Components', 'design system', 'server-side composition', 'edge composition', 'monorepo', 'Nx', 'Rspack'],
+  order: 5,
+};
+
+<Callout type="tldr">
+**Micro-frontends** apply the microservices idea to the UI: a page is composed from pieces owned, built and deployed by independent teams. You can compose at **build time** (packages), at **runtime** in the browser (**Module Federation**, single-spa, Web Components), on the **server** (SSI, fragments) or at the **edge**. They solve an **organisational** scaling problem, and they cost you bundle size, consistency and operational complexity, so most teams under about 30–50 frontend engineers are better served by a well-structured monolith or monorepo.
+</Callout>
+
+## Definition
+
+A **micro-frontend** is a vertical slice of a web application, owned end-to-end by one team, that can be developed, tested and **deployed independently** and is combined with other slices into a single user experience.
+
+The term was coined in the ThoughtWorks Technology Radar in late 2016. Core principles from Cam Jackson’s and Michael Geers’ writing:
+
+- **Team autonomy**: each team owns a business domain (search, product, checkout) from database to UI.
+- **Independent deployment**: shipping checkout does not require rebuilding or redeploying search.
+- **Technology agnosticism** (allowed, but not encouraged): teams can upgrade frameworks on their own schedule.
+- **Isolation**: no shared runtime state; communicate through explicit contracts like events and URLs.
+
+A **host** (also called shell or container) owns the page frame, routing and shared concerns, and loads **remotes** (the micro-frontends).
+
+```mermaid
+%% Vertical teams own a slice from backend to UI; the shell composes them
+flowchart TB
+  subgraph Shell["App shell: routing, auth, layout, design system"]
+    direction LR
+    S["Search MFE"]
+    P["Product MFE"]
+    C["Checkout MFE"]
+  end
+  S --> SB["Search BFF"] --> SI[("Search index")]
+  P --> PB["Product BFF"] --> PD[("Catalog DB")]
+  C --> CB["Checkout BFF"] --> CD[("Orders DB")]
+```
+
+## Why it matters
+
+- **Org scaling.** With 100+ frontend engineers in one repo and one deploy, merge queues, release trains and shared ownership slow everyone down. Micro-frontends align code boundaries with team boundaries (Conway’s law).
+- **Independent release cadence.** A team can ship ten times a day without coordinating a monolith release.
+- **Incremental migration.** You can replace an AngularJS or jQuery app route by route (the strangler fig pattern) instead of a big-bang rewrite.
+- **Fault isolation.** A crash in the recommendations widget can be contained by an error boundary instead of breaking checkout.
+
+## How it works
+
+### Composition approaches
+
+| Approach | Where assembled | How | Independent deploy | Typical tools |
+| --- | --- | --- | --- | --- |
+| Build-time | CI | Each MFE is an npm package imported by the host | No: host must rebuild | npm packages, Nx, Turborepo |
+| Runtime: JS | Browser | Host loads remote bundles by URL at runtime | Yes | Module Federation, single-spa, import maps |
+| Runtime: Web Components | Browser | Each MFE registers a custom element | Yes | Lit, Stencil, native custom elements |
+| Runtime: iframes | Browser | Each MFE in its own frame | Yes | Plain `iframe`, Zoid |
+| Server-side | Origin server | Server stitches HTML fragments | Yes | SSI, Podium, Tailor, Piral, Next.js multi-zones |
+| Edge-side | CDN | Edge worker stitches fragments | Yes | ESI, Cloudflare Workers, Fastly Compute |
+
+<Compare items={[
+  { title: 'Build-time', tagline: 'Packages in a monorepo', points: ['Single optimized bundle, shared deps deduplicated', 'Type-safe contracts at compile time', 'Not independently deployable: one release', 'Often all you actually need'] },
+  { title: 'Client runtime', tagline: 'Module Federation, single-spa', points: ['Each team deploys its own bundle to a CDN', 'Shared libraries negotiated at runtime', 'Version drift and runtime errors possible', 'Best for app-like SPAs with many teams'] },
+  { title: 'Server or edge', tagline: 'HTML fragments stitched before the browser', points: ['Great first paint and SEO', 'Fragments cached independently', 'Interactivity needs per-fragment hydration', 'Best for content and commerce pages'] },
+]} />
+
+### Module Federation
+
+**Module Federation** (webpack 5, 2020, by Zack Jackson) lets one build load modules from another build at runtime and share dependencies between them. **Module Federation 2.0** (2024, with ByteDance) moved to a bundler-agnostic runtime (`@module-federation/enhanced`) that works with webpack, Rspack, Rsbuild, Vite and Metro, and adds a manifest, type hints across remotes and devtools.
+
+```js
+// checkout/rspack.config.js: the remote
+const { ModuleFederationPlugin } = require('@module-federation/enhanced/rspack');
+
+module.exports = {
+  plugins: [
+    new ModuleFederationPlugin({
+      name: 'checkout',
+      exposes: { './CheckoutPage': './src/CheckoutPage.tsx' },
+      shared: {
+        react: { singleton: true, requiredVersion: '^19.0.0' },
+        'react-dom': { singleton: true, requiredVersion: '^19.0.0' },
+        '@acme/design-system': { singleton: true, requiredVersion: '^4.2.0' },
+      },
+    }),
+  ],
+};
+```
+
+```tsx
+// shell: lazy-load the remote behind an error boundary
+const CheckoutPage = lazy(() => import('checkout/CheckoutPage'));
+
+<Route path="/checkout/*" element={
+  <ErrorBoundary fallback={<CheckoutUnavailable />}>
+    <Suspense fallback={<PageSkeleton />}><CheckoutPage /></Suspense>
+  </ErrorBoundary>
+} />
+```
+
+`singleton: true` ensures only one copy of React runs (two copies break hooks and context). Remote URLs should come from a **runtime manifest** rather than being hard-coded, so you can roll back or canary one remote without rebuilding the host.
+
+<Walkthrough
+  title="Loading a federated checkout micro-frontend"
+  height={340}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'user opens /checkout', x: 9, y: 50, kind: 'client' },
+    { id: 'shell', label: 'Shell host', sub: 'CDN', x: 34, y: 18, kind: 'edge' },
+    { id: 'registry', label: 'MFE registry', sub: 'manifest service', x: 34, y: 82, kind: 'service' },
+    { id: 'remote', label: 'Checkout remote', sub: 'CDN, v3.8.1', x: 62, y: 50, kind: 'edge' },
+    { id: 'shared', label: 'Share scope', sub: 'React 19, DS 4.2', x: 88, y: 18, kind: 'cache' },
+    { id: 'bff', label: 'Checkout BFF', sub: 'team API', x: 88, y: 82, kind: 'service' },
+  ]}
+  steps={[
+    { phase: 'Shell', from: 'browser', to: 'shell', label: 'GET /checkout', ms: 80, state: { browser: 'shell loaded' }, detail: 'The shell’s HTML and runtime load: layout, router, auth and the federation runtime.' },
+    { phase: 'Federation', from: 'shell', to: 'registry', label: 'GET /mf-manifest.json', ms: 30, detail: 'The shell asks which version of each remote to use. Ops can pin, canary or roll back here.' },
+    { from: 'registry', to: 'shell', label: 'checkout → v3.8.1 URL', tone: 'ok', ms: 30, state: { shell: 'checkout v3.8.1' }, detail: 'The registry returns the remote entry URL for this user, possibly a canary for 5% of traffic.' },
+    { from: 'shell', to: 'remote', label: 'GET remoteEntry.js', ms: 40, detail: 'A small entry file describing what the remote exposes and which shared libraries it needs.' },
+    { from: 'remote', to: 'shared', label: 'negotiate react ^19.0.0', tone: 'ok', ms: 1, state: { shared: 'React 19.1 reused' }, detail: 'The shell already loaded React 19.1 as a singleton, so checkout reuses it instead of downloading its own.' },
+    { from: 'shell', to: 'remote', label: 'load ./CheckoutPage chunk', ms: 60, state: { remote: '90 KB chunk loaded' }, detail: 'Only the checkout code itself downloads, about 90 KB compressed.' },
+    { phase: 'Render', from: 'remote', to: 'bff', label: 'GET /cart, POST /orders', ms: 120, detail: 'Checkout talks only to its own team’s BFF, not to other micro-frontends’ APIs.' },
+    { from: 'remote', to: 'browser', label: 'render inside shell route', tone: 'ok', ms: 30, state: { browser: 'checkout rendered' }, detail: 'The page renders inside the shell’s layout, styled by the shared design system.' },
+  ]}
+/>
+
+### Server-side and edge composition
+
+The server or CDN fetches HTML fragments from each team and stitches them into one response, so the browser gets complete HTML. Older forms are **SSI** and **ESI** include tags; modern forms use fragment services or edge workers that stream fragments in parallel. Each fragment can have its own cache TTL: a product description cached for an hour, a price for ten seconds, a mini-cart not at all. Interactive parts then hydrate as islands. **Next.js multi-zones** is a simpler variant: different paths (`/blog`, `/shop`) are separate apps behind one domain, with hard navigations between zones.
+
+### Routing
+
+- **Two-level routing**: the shell owns top-level paths (`/search/*`, `/checkout/*`) and delegates sub-routes to the micro-frontend that owns them.
+- The **URL is the main contract** between micro-frontends; pass ids in paths and query strings, not in shared memory.
+- Cross-MFE navigation goes through the shell’s router (or the History API) so back and forward work.
+
+### Communication
+
+Keep it minimal and explicit:
+
+- **URL and props** from the shell for configuration.
+- **Browser events** (`CustomEvent` on `window`) or a tiny typed event bus for notifications, for example “cart updated”.
+- **Backend as the integration point**: each MFE refetches from its own BFF instead of sharing a client store.
+
+```ts
+// publisher (product MFE)
+window.dispatchEvent(new CustomEvent('cart:updated', { detail: { count: 3 } }));
+// subscriber (header in shell)
+window.addEventListener('cart:updated', (e) => setCount((e as CustomEvent).detail.count));
+```
+
+### Shared design system and dependencies
+
+<Layers title="What is shared vs owned" items={[
+  { title: 'Owned by each team', detail: 'Feature components, routes below the team prefix, data fetching, BFF.', tags: ['team repo'] },
+  { title: 'Shared contracts', detail: 'Event names and payloads, URL schemes, analytics schema. Versioned and documented.', tags: ['TypeScript types', 'JSON Schema'] },
+  { title: 'Design system', detail: 'Tokens, components and icons published as a versioned package; tokens also as CSS variables.', tags: ['Storybook', 'Figma tokens'] },
+  { title: 'Platform runtime', detail: 'Shell, router, auth, federation runtime, React singleton, error and performance monitoring.', tags: ['platform team'] },
+]} />
+
+Rules of thumb: share **as little as possible** at runtime (framework singletons, design system, auth client), deliver design tokens as **CSS custom properties** so they work across frameworks, and isolate styles with CSS Modules, scoped class prefixes or Shadow DOM to avoid one team’s CSS breaking another’s.
+
+### Versioning and deployment
+
+<Steps items={[
+  { title: 'Build and publish', detail: 'Each team’s CI builds its remote and uploads immutable, content-hashed files to a CDN under a version path.' },
+  { title: 'Contract tests', detail: 'Check exposed module types, event schemas and shared dependency ranges against the shell before release.' },
+  { title: 'Register the version', detail: 'Update the manifest or registry to point a percentage of users at the new version.' },
+  { title: 'Canary and monitor', detail: 'Watch error rates and Core Web Vitals per micro-frontend, tagged by name and version.' },
+  { title: 'Promote or roll back', detail: 'Flip the manifest entry. No host rebuild is needed in either direction.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '2016', label: 'Term coined in the ThoughtWorks Technology Radar' },
+  { value: '1', label: 'Copy of React you want at runtime (singleton)' },
+  { value: '~30–50', label: 'Frontend engineers before the overhead usually pays off' },
+  { value: '2–3×', label: 'JS growth if shared dependencies are not deduplicated' },
+  { value: '1 team', label: 'Should own each micro-frontend end to end' },
+  { value: '0', label: 'Shared client-side stores between micro-frontends, ideally' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Host / shell', def: 'The container app that owns layout, routing and shared services and loads remotes.' },
+  { term: 'Remote', def: 'An independently deployed bundle that exposes modules to a host.' },
+  { term: 'Share scope', def: 'Module Federation’s runtime registry that negotiates shared dependency versions.' },
+  { term: 'Singleton', def: 'A shared dependency that must exist exactly once, like React.' },
+  { term: 'Import map', def: 'A browser-native JSON map from bare module names to URLs.' },
+  { term: 'Strangler fig', def: 'Incrementally replacing a legacy app by routing pieces to new implementations.' },
+  { term: 'ESI', def: 'Edge Side Includes: a markup standard for assembling fragments at the CDN.' },
+  { term: 'Multi-zones', def: 'Next.js pattern of serving several apps under one domain by path.' },
+  { term: 'BFF', def: 'Backend-for-frontend: an API owned by the same team as the micro-frontend.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Teams deploy independently and own their domain end to end',
+    'Enables incremental migration away from legacy frameworks',
+    'Failures and regressions can be isolated to one slice',
+    'Smaller codebases per team are faster to build, test and understand',
+  ]}
+  cons={[
+    'Larger payloads when dependencies are duplicated or versions drift',
+    'Inconsistent UX unless the design system is strong and adopted',
+    'Runtime integration errors that a compiler would catch in a monolith',
+    'More infrastructure: registries, CDNs, contract tests, cross-team monitoring',
+    'Cross-cutting changes (a new auth flow) touch many repos and teams',
+  ]}
+/>
+
+### When not to use them
+
+- **Small or medium teams.** If fewer than about five teams work on the frontend, the coordination you save is less than the platform work you add.
+- **One product, one domain.** If features are tightly coupled, slices will constantly call each other.
+- **Performance-critical pages** where every kilobyte matters and the team cannot invest in dedup and budgets.
+- **As a fix for bad code.** Splitting a messy monolith gives you several messy apps plus network boundaries.
+
+A **modular monolith in a monorepo** (Nx, Turborepo) with enforced module boundaries, code owners and per-package tests gives most of the autonomy benefits with one build and one runtime.
+
+## Best practices
+
+- **Split by business domain**, not by technical layer or page widget.
+- **Standardize on one framework** even though you technically do not have to; multiple frameworks multiply bundle size and hiring cost.
+- **Keep the shell thin**: routing, auth, layout, monitoring. No business logic.
+- **Version contracts** (events, exposed modules) and test them in CI.
+- **Use a runtime manifest** for remote URLs to enable canaries and instant rollback.
+- **Set a performance budget per micro-frontend** and track Core Web Vitals by owner.
+- **Wrap every remote** in an error boundary with a useful fallback.
+- **Invest in the design system** as a product with its own team, docs and release notes.
+
+## Real-world examples
+
+<Callout type="example">
+- **IKEA**: early public adopter using server-side composition of fragments owned by different teams.
+- **Zalando**: built Project Mosaic (Tailor and Skipper) for server-side fragment composition, later moved to a unified rendering engine, Interface Framework, to regain consistency.
+- **Spotify desktop**: historically composed iframes per team, then consolidated into a single React app because of performance and consistency costs, a frequently cited cautionary tale.
+- **ByteDance and Shopee**: large users of Module Federation, with ByteDance co-developing Module Federation 2.0 and Rspack.
+- **DAZN**: a client-side micro-frontend platform where each team owns a business domain end to end.
+- **American Express**: open-sourced One App and Holocron, a runtime platform for loading independently deployed React modules.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Module Federation 2.0** decoupled federation from webpack: one runtime for webpack, Rspack, Rsbuild, Vite and React Native (Metro), with manifests, dynamic type hints and Chrome devtools.
+- **Rspack 1.0** (2024) offers webpack-compatible federation with much faster Rust-based builds.
+- **Native import maps** are supported in all major browsers, enabling lightweight runtime composition without a bundler plugin.
+- **Server and edge composition** is making a comeback with streaming SSR, server islands and edge workers stitching fragments.
+- **Platform teams** now treat micro-frontends as an internal product: registries, golden paths and per-team performance dashboards.
+</Callout>
+
+<Timeline items={[
+  { when: '2000s', title: 'Portals and SSI', detail: 'Portlets and server-side includes compose pages from separate apps.' },
+  { when: '2016', title: 'Term coined', detail: 'ThoughtWorks Technology Radar names micro-frontends.' },
+  { when: '2017–18', title: 'single-spa and Mosaic', detail: 'Client-side orchestration and Zalando’s server-side fragments.' },
+  { when: '2020', title: 'Module Federation', detail: 'webpack 5 makes runtime code sharing practical.' },
+  { when: '2024–26', title: 'Federation 2.0 and edge', detail: 'Bundler-agnostic federation, Rspack, import maps, edge stitching.' },
+]} />
+
+## Comparison with related concepts
+
+| | Micro-frontends | Modular monolith (monorepo) | Microservices | Islands architecture |
+| --- | --- | --- | --- | --- |
+| Unit | Independently deployed UI slice | Package or module in one app | Independently deployed backend service | Interactive widget on a static page |
+| Deploy | Per team | One for the whole app | Per service | One per site |
+| Main goal | Team autonomy | Code organisation | Team autonomy and scaling | Ship less JS |
+| Runtime cost | Medium to high | Low | Network calls | Low |
+
+## Analogy
+
+<Callout type="analogy">
+A **shopping mall**. The mall (shell) provides the building, corridors, signage and security. Each shop (micro-frontend) is run by its own owner, renovates on its own schedule and has its own stockroom (BFF). The mall’s design rules (design system) keep shopfronts consistent. It works great at mall scale; for a single corner shop, it is absurd overhead.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Five remotes each bundle their own copy of a date library and of the design system CSS. What is the most likely symptom?"
+  options={['Hydration mismatches on every page', 'CORS errors when loading remotes', 'Larger downloads and duplicated code and styles that slow page load, fixed by sharing dependencies or a single design system package', 'Broken back and forward navigation']}
+  answer={2}
+  explain="Independent builds duplicate dependencies by default. Sharing common libraries and centralising the design system keeps payloads and styles under control."
+/>
+
+<Quiz
+  q="Why should the checkout micro-frontend call only its own team’s BFF instead of calling the search team’s API directly?"
+  options={['Browsers block requests to APIs owned by other teams', 'It keeps teams independently deployable; a hidden dependency on another team’s API would couple their releases', 'A BFF is always faster than any other API', 'So that checkout can share React with search']}
+  answer={1}
+  explain="Micro-frontends pay off only when teams can ship alone. Cross-team API calls from the client create invisible contracts that break on the other team’s schedule."
+/>
+
+## Interview questions
+
+<QA q="What problem do micro-frontends solve, and what problem do they not solve?">
+They solve **organisational scaling**: many teams working on one frontend need independent ownership, builds and deploys, aligned with business domains. They also enable incremental migration off legacy frameworks. They do **not** solve code quality, performance or a lack of modularity; in fact they make performance and consistency harder. If the pain is not team coordination, a modular monolith is usually better.
+</QA>
+
+<QA q="Compare build-time, client runtime and server-side composition.">
+
+- **Build-time** (npm packages): best performance and type safety, but every change needs a host rebuild, so no independent deployment.
+- **Client runtime** (Module Federation, single-spa, Web Components): true independent deploys and dynamic loading, at the cost of runtime errors, shared-dependency negotiation and more JS.
+- **Server or edge** (fragments, ESI, edge workers): complete HTML for fast first paint and SEO, independent fragment caching, but interactivity needs per-fragment hydration and cross-fragment state is harder.
+
+</QA>
+
+<QA q="How does Module Federation share dependencies, and what goes wrong?">
+Each build declares `shared` dependencies with version ranges. At runtime the federation runtime builds a share scope: the first loaded compatible version is reused by others; `singleton` forces exactly one copy. Problems: incompatible ranges cause duplicate copies (bigger bundles) or, for singletons, runtime warnings and broken behaviour; two React copies break hooks and context; eager sharing can bloat the initial chunk; and remote API changes only fail at runtime, so you need contract tests and type generation.
+</QA>
+
+<QA q="How should micro-frontends communicate with each other?">
+As little as possible, and through explicit, versioned contracts: the **URL** for navigation and ids, **props** from the shell for configuration, **browser custom events** or a small typed pub-sub for notifications, and the **backend** as the shared source of truth. Avoid a shared global store, which couples release cycles and recreates the monolith at runtime.
+</QA>
+
+<QA q="How do you keep a consistent look and feel across micro-frontends?">
+A dedicated **design system team** publishing versioned tokens and components, tokens exposed as CSS custom properties so any framework can use them, the component library shared as a runtime singleton or kept within a narrow version range, Storybook and visual regression tests, lint rules banning raw colours and spacing, and the shell owning global layout, typography and navigation.
+</QA>
+
+<QA q="How do you deploy and roll back a single micro-frontend safely?">
+Publish immutable, versioned assets to a CDN; run contract tests against the current shell; update a **runtime manifest** to point a small percentage of users at the new version; monitor errors and Web Vitals tagged by micro-frontend and version; then promote or flip back. Because the host reads URLs from the manifest, rollback is a config change, not a rebuild.
+</QA>
+
+<QA q="When would you advise against micro-frontends?">
+When there are only a few teams, when the product domain is tightly coupled, when performance budgets are strict and there is no platform team to manage shared dependencies, or when the real issue is poor modularity. Recommend a monorepo with enforced module boundaries (Nx, Turborepo), code owners and fast CI first; split out a micro-frontend only where a team truly needs an independent release cycle or a legacy migration path.
+</QA>
+
+<Callout type="key">
+Micro-frontends trade **runtime and platform complexity** for **team autonomy**. Choose the composition style by need (build-time, client runtime, server or edge), share only a framework singleton, a design system and contracts, and do not adopt them until team coordination, not code, is the bottleneck.
+</Callout>

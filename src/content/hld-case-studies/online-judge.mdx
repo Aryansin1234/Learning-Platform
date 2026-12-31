@@ -327,14 +327,14 @@ sequenceDiagram
     { id: 'notify', label: 'Notifier', sub: 'WebSocket', x: 74, y: 85, kind: 'service' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST /submissions', detail: 'The client sends code, language and problem id with an idempotency key. The gateway has already checked auth and the per-user rate limit.' },
-    { from: 'api', to: 'db', label: 'insert QUEUED', detail: 'The submission row and an outbox record are written in one transaction, so the job cannot be lost even if the service crashes right after.' },
-    { from: 'api', to: 'queue', label: 'enqueue job', detail: 'A relay publishes the outbox record to the queue. Contest submissions go into the contest lane, which workers drain first.' },
+    { phase: 'Submit', from: 'client', to: 'api', label: 'POST /submissions', detail: 'The client sends code, language and problem id with an idempotency key. The gateway has already checked auth and the per-user rate limit.' },
+    { from: 'api', to: 'db', label: 'insert QUEUED', state: { db: 'QUEUED' }, detail: 'The submission row and an outbox record are written in one transaction, so the job cannot be lost even if the service crashes right after.' },
+    { from: 'api', to: 'queue', label: 'enqueue job', state: { queue: 'job in contest lane' }, detail: 'A relay publishes the outbox record to the queue. Contest submissions go into the contest lane, which workers drain first.' },
     { from: 'api', to: 'client', label: '202 submissionId', tone: 'ok', detail: 'The client gets an id immediately and opens a WebSocket subscription for it. Nothing blocks on judging.' },
-    { from: 'queue', to: 'worker', label: 'pull with lease', detail: 'A worker pulls the job and holds a lease. If the worker dies, the lease expires and another worker picks the job up again.' },
+    { phase: 'Judge', from: 'queue', to: 'worker', label: 'pull with lease', state: { queue: 'leased to worker' }, detail: 'A worker pulls the job and holds a lease. If the worker dies, the lease expires and another worker picks the job up again.' },
     { from: 'worker', to: 'store', label: 'get tests by hash', detail: 'Hidden tests are fetched by content hash. They are almost always on local disk already; otherwise they are pulled once from object storage.' },
-    { from: 'worker', to: 'worker', label: 'compile and run in sandbox', tone: 'warn', detail: 'A pre-warmed gVisor or microVM sandbox compiles and runs the code with CPU, memory, process and output limits and no network. The checker outside the sandbox compares outputs.' },
-    { from: 'worker', to: 'notify', label: 'result event', detail: 'The verdict goes to the result topic. The submission service updates the row idempotently, and the leaderboard updates if it is a contest.' },
+    { from: 'worker', to: 'worker', label: 'compile and run in sandbox', tone: 'warn', state: { worker: 'verdict: Accepted' }, detail: 'A pre-warmed gVisor or microVM sandbox compiles and runs the code with CPU, memory, process and output limits and no network. The checker outside the sandbox compares outputs.' },
+    { phase: 'Result', from: 'worker', to: 'notify', label: 'result event', state: { queue: null, db: 'Accepted' }, detail: 'The verdict goes to the result topic. The submission service updates the row idempotently, and the leaderboard updates if it is a contest.' },
     { from: 'notify', to: 'client', label: 'push verdict', tone: 'ok', detail: 'The browser shows Accepted with runtime and memory, typically a couple of seconds after the click.' },
   ]}
 />
@@ -454,6 +454,22 @@ Run after the contest, as a batch job, never in the verdict path.
 <Callout type="analogy">
 An online judge is an **exam hall with a sealed answer key**. Students hand in papers at the front desk (submission service), which stamps them and puts them in a tray (queue). Examiners (workers) take one paper at a time into a locked, soundproof room (sandbox) with a stopwatch and a fixed amount of scrap paper (time and memory limits). The answer key never enters the room: the examiner compares outside. On exam day (contest) the school hires extra examiners before the bell rings, not after the tray overflows.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In the final minutes of a contest, 50,000 contestants submit about once every 2 minutes and each submission needs about 2 CPU-seconds. Roughly how many cores must judge in parallel?"
+  options={['About 8,300', 'About 80', 'About 830', 'About 83,000']}
+  answer={2}
+  explain="50,000 / 120 s is about 420 submissions per second, times 2 CPU-seconds is about 830 busy cores. Pre-scaling before the contest beats reactive autoscaling."
+/>
+
+<Quiz
+  q="Why are the submission row and an outbox record written in one transaction instead of inserting the row and then publishing to the queue directly?"
+  options={['A crash between the two steps could leave a QUEUED submission that is never judged', 'The queue cannot accept messages larger than a row', 'It makes judging faster', 'It hides the hidden tests from the API tier']}
+  answer={0}
+  explain="The outbox makes the database the single commit point. A relay publishes afterwards and can retry, so the job is never silently lost."
+/>
 
 ## Interview questions
 

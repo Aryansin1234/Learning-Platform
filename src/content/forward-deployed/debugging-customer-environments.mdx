@@ -333,13 +333,13 @@ print("stable across 5 runs:", len(set(same)) == 1)
     { id: 'fde', label: 'FDE', sub: 'vendor side', x: 68, y: 85, kind: 'user' },
   ]}
   steps={[
-    { from: 'user', to: 'app', label: 'answers stop mid-sentence', tone: 'bad', detail: 'Since Monday, answers render a few words and then stop. Short answers work. Sev2: degraded for all users. The FDE opens an incident channel and promises updates every two hours.' },
-    { from: 'fde', to: 'admin', label: 'what changed since Friday?', detail: 'The admin reports no vendor release. After specific questions about proxies and certificates, they find the network team rolled out a new egress proxy policy over the weekend.' },
-    { from: 'admin', to: 'app', label: 'run support bundle', detail: 'One command collects versions, config without secrets, diag checks and six hours of logs, redacted. Upload through the portal takes minutes instead of a week of back-and-forth.' },
-    { from: 'app', to: 'proxy', label: 'stream cut at 30 s idle', tone: 'warn', detail: 'Logs show the streaming connection to the model endpoint closing with a reset after exactly 30 seconds whenever the model pauses during long tool calls. Failures cluster at the same duration.' },
+    { phase: 'Report', from: 'user', to: 'app', label: 'answers stop mid-sentence', tone: 'bad', state: { app: 'answers truncated' }, detail: 'Since Monday, answers render a few words and then stop. Short answers work. Sev2: degraded for all users. The FDE opens an incident channel and promises updates every two hours.' },
+    { from: 'fde', to: 'admin', label: 'what changed since Friday?', state: { proxy: 'new policy (weekend)' }, detail: 'The admin reports no vendor release. After specific questions about proxies and certificates, they find the network team rolled out a new egress proxy policy over the weekend.' },
+    { phase: 'Diagnosis', from: 'admin', to: 'app', label: 'run support bundle', detail: 'One command collects versions, config without secrets, diag checks and six hours of logs, redacted. Upload through the portal takes minutes instead of a week of back-and-forth.' },
+    { from: 'app', to: 'proxy', label: 'stream cut at 30 s idle', tone: 'warn', state: { proxy: 'cuts idle at 30 s' }, detail: 'Logs show the streaming connection to the model endpoint closing with a reset after exactly 30 seconds whenever the model pauses during long tool calls. Failures cluster at the same duration.' },
     { from: 'fde', to: 'fde', label: 'reproduce locally', detail: 'With a local proxy configured with a 30 second idle timeout and the same product version, the failure reproduces exactly. A failing integration test is written.' },
-    { from: 'fde', to: 'admin', label: 'mitigation: non-streaming mode', tone: 'ok', detail: 'A feature flag switches the assistant to non-streaming responses for this tenant. Users wait longer for the first token but get complete answers. Impact contained in an afternoon.' },
-    { from: 'proxy', to: 'llm', label: 'fix: keepalive + proxy rule', tone: 'ok', detail: 'The product now sends SSE heartbeat comments every 10 seconds and has a configurable stream idle setting. The network team adds an exception for the model endpoint idle timeout.' },
+    { phase: 'Mitigation', from: 'fde', to: 'admin', label: 'mitigation: non-streaming mode', tone: 'ok', state: { app: 'non-streaming mode' }, detail: 'A feature flag switches the assistant to non-streaming responses for this tenant. Users wait longer for the first token but get complete answers. Impact contained in an afternoon.' },
+    { phase: 'Fix', from: 'proxy', to: 'llm', label: 'fix: keepalive + proxy rule', tone: 'ok', state: { app: 'SSE heartbeat 10 s', proxy: 'exception added' }, detail: 'The product now sends SSE heartbeat comments every 10 seconds and has a configurable stream idle setting. The network team adds an exception for the model endpoint idle timeout.' },
     { from: 'fde', to: 'user', label: 'RCA shared in 3 days', detail: 'A blameless RCA explains impact, timeline, root cause (proxy idle timeout combined with no heartbeats), mitigation, fix and preventive actions including a new preflight check for stream idle timeouts.' },
   ]}
 />
@@ -506,6 +506,22 @@ Owner: <team>   Last reviewed: <date>   Escalation: <on-call rota, customer cont
 <Callout type="analogy">
 Debugging in a customer environment is like being a **doctor on a video call**. You cannot touch the patient, so you rely on good questions ("what changed?"), standard tests the patient can run at home (diagnostic CLI), a lab kit they mail in (support bundle), and a calm, structured approach. You stabilise first (mitigation), you avoid prescribing several drugs at once (one change at a time), and afterwards you write a clear letter explaining what happened and what to do next time (RCA).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="At one customer, large file uploads always fail after exactly 60 seconds while small uploads succeed. What does this most strongly suggest?"
+  options={['A timeout configured in an intermediary such as a proxy, load balancer or firewall', 'A random bug in the upload library', 'Database lock contention on the files table', 'A memory leak in the browser']}
+  answer={0}
+  explain="Failures clustered at a round, fixed duration point to a configured timeout somewhere on the path, usually in network infrastructure you do not control."
+/>
+
+<Quiz
+  q="During a Sev2 you have a likely root cause, but proving and fixing it properly will take a day. What should you do first?"
+  options={['Keep users waiting until the root cause is proven', 'Ship an untested hotfix directly to the customer’s production', 'Apply a reversible mitigation, such as a feature flag, to contain impact, then continue root-causing', 'Close the ticket once the customer agrees to roll back their change']}
+  answer={2}
+  explain="Mitigate first, then fix. A reversible change limits impact quickly without betting on an unproven theory."
+/>
 
 ## Interview questions
 

@@ -290,15 +290,15 @@ sequenceDiagram
     { id: 'cache', label: 'Feed cache', sub: 'post IDs per user', x: 86, y: 50, kind: 'cache' },
   ]}
   steps={[
-    { from: 'app', to: 'up', label: 'POST /uploads', detail: 'The app asks for an upload slot. The service checks auth and size, creates a PENDING media row and signs a URL valid for 15 minutes for one object key.' },
+    { phase: 'Upload', from: 'app', to: 'up', label: 'POST /uploads', state: { up: 'media PENDING' }, detail: 'The app asks for an upload slot. The service checks auth and size, creates a PENDING media row and signs a URL valid for 15 minutes for one object key.' },
     { from: 'up', to: 'app', label: 'presigned PUT URL', tone: 'ok', detail: 'Only a small JSON response passes through the app tier. The app starts uploading while the user writes the caption.' },
-    { from: 'app', to: 's3', label: 'PUT 1.1 MB (chunked)', detail: 'Bytes go straight to object storage. If the connection drops, only the missing chunks are re-sent.' },
-    { from: 's3', to: 'tx', label: 'object-created event', detail: 'Storage notifies a queue. A transcoder validates the image, strips GPS EXIF data and runs safety checks.' },
-    { from: 'tx', to: 's3', label: 'write 4 widths x 2 formats', tone: 'ok', detail: 'Renditions are written under immutable keys so the CDN can cache them forever. The media row becomes READY.' },
-    { from: 'app', to: 'post', label: 'POST /posts', detail: 'The user taps Share. The post row is written to the author shard. The author sees the post at once from the local copy.' },
-    { from: 'post', to: 'kafka', label: 'post.created', detail: 'Once all media are ready the post is PUBLISHED and an event is produced. Search, notifications and explore also consume it.' },
-    { from: 'kafka', to: 'fan', label: 'consume event', detail: 'Fan-out workers look up the author follower count. A normal account with 300 followers gets push fan-out.' },
-    { from: 'fan', to: 'cache', label: 'LPUSH feed:uid postId', tone: 'ok', detail: 'The post ID is prepended to each active follower feed list, trimmed to a few hundred entries. Followers see it on next refresh.' },
+    { from: 'app', to: 's3', label: 'PUT 1.1 MB (chunked)', state: { s3: 'raw original stored' }, detail: 'Bytes go straight to object storage. If the connection drops, only the missing chunks are re-sent.' },
+    { phase: 'Process', from: 's3', to: 'tx', label: 'object-created event', detail: 'Storage notifies a queue. A transcoder validates the image, strips GPS EXIF data and runs safety checks.' },
+    { from: 'tx', to: 's3', label: 'write 4 widths x 2 formats', tone: 'ok', state: { s3: 'raw + 8 renditions', up: 'media READY' }, detail: 'Renditions are written under immutable keys so the CDN can cache them forever. The media row becomes READY.' },
+    { phase: 'Publish', from: 'app', to: 'post', label: 'POST /posts', detail: 'The user taps Share. The post row is written to the author shard. The author sees the post at once from the local copy.' },
+    { from: 'post', to: 'kafka', label: 'post.created', state: { post: 'PUBLISHED' }, detail: 'Once all media are ready the post is PUBLISHED and an event is produced. Search, notifications and explore also consume it.' },
+    { phase: 'Fan-out', from: 'kafka', to: 'fan', label: 'consume event', detail: 'Fan-out workers look up the author follower count. A normal account with 300 followers gets push fan-out.' },
+    { from: 'fan', to: 'cache', label: 'LPUSH feed:uid postId', tone: 'ok', state: { cache: '300 feeds updated' }, detail: 'The post ID is prepended to each active follower feed list, trimmed to a few hundred entries. Followers see it on next refresh.' },
   ]}
 />
 
@@ -476,6 +476,22 @@ Celebrities break every naive assumption:
 <Callout type="analogy">
 A **photo lab with a newspaper delivery route**. You drop film directly in the lab's slot (presigned upload) instead of handing it to the clerk. The lab prints it in several sizes (transcoding) and stocks copies in shops near every reader (CDN). The delivery team slips a note about your new photo into each subscriber's mailbox (push fan-out), except for famous photographers, whose fans just check the shop window when they walk by (pull). Story photos are printed on paper that fades after a day.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="100 million photos are uploaded per day. Each keeps a 1.1 MB original plus 8 renditions averaging 200 KB. Roughly how much new storage per day?"
+  options={['About 27 TB', 'About 270 TB', 'About 1.1 PB', 'About 2.7 PB']}
+  answer={1}
+  explain="Per photo: 1.1 MB + 8 × 0.2 MB is about 2.7 MB, times 100M is about 270 TB per day, or roughly 100 PB per year before replication."
+/>
+
+<Quiz
+  q="Why are renditions written under immutable keys instead of overwriting the same path when an image is re-processed?"
+  options={['Object storage forbids overwrites', 'Immutable keys are cheaper to store', 'It lets the transcoder skip validation', 'CDNs and browsers can cache them forever, and a change simply gets a new URL with no invalidation']}
+  answer={3}
+  explain="Overwriting a cached URL forces CDN purges and leaves stale copies in browsers. New keys make caching trivially correct."
+/>
 
 ## Interview questions
 

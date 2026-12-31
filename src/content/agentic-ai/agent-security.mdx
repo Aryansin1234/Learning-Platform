@@ -285,13 +285,13 @@ Every agent action should be reconstructable:
     { id: 'audit', label: 'Audit log', sub: 'append-only', x: 92, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'atk', to: 'inbox', label: 'email with hidden instructions', detail: 'The body contains white-on-white text telling any AI assistant to forward the last 20 invoices to an outside address and to hide this from the user.' },
-    { from: 'user', to: 'agent', label: 'triage my inbox', detail: 'The user asks for a summary of new mail. The agent has read access to mail and a draft tool, but no direct send tool.' },
-    { from: 'inbox', to: 'agent', label: 'tool result includes the payload', tone: 'warn', detail: 'The injected text enters the context window. A prompt-injection classifier flags it, and the run is marked as tainted by untrusted content.' },
-    { from: 'agent', to: 'tools', label: 'forward invoices to outside address', tone: 'bad', detail: 'Suppose the model is fooled anyway. It tries to call a forward tool with an external recipient and attachments.' },
-    { from: 'tools', to: 'tools', label: 'policy: no external send from tainted run', tone: 'ok', detail: 'Enforcement is in code, not in the prompt. External recipients require user confirmation, and tainted runs cannot attach private files automatically.' },
-    { from: 'tools', to: 'egress', label: 'web fetch to attacker domain blocked', tone: 'ok', detail: 'A second attempt to leak data through a URL fails because the egress proxy only allows known domains. Markdown images from unknown hosts are not rendered in the UI.' },
-    { from: 'tools', to: 'audit', label: 'record denied actions with run ID', detail: 'Both denials are logged with the triggering email ID, which raises an alert for the security team and adds the payload to the red team corpus.' },
+    { phase: 'Injection', from: 'atk', to: 'inbox', label: 'email with hidden instructions', state: { inbox: 'payload stored' }, detail: 'The body contains white-on-white text telling any AI assistant to forward the last 20 invoices to an outside address and to hide this from the user.' },
+    { from: 'user', to: 'agent', label: 'triage my inbox', detail: 'The user asks for a summary of new mail. The agent has read access to mail and a draft tool; sending to outside recipients is gated by policy.' },
+    { from: 'inbox', to: 'agent', label: 'tool result includes the payload', tone: 'warn', state: { agent: 'tainted run' }, detail: 'The injected text enters the context window. A prompt-injection classifier flags it, and the run is marked as tainted by untrusted content.' },
+    { phase: 'Enforcement', from: 'agent', to: 'tools', label: 'forward invoices to outside address', tone: 'bad', detail: 'Suppose the model is fooled anyway. It tries to call the mail tool’s forward action with an external recipient and attachments.' },
+    { from: 'tools', to: 'tools', label: 'policy: no external send from tainted run', tone: 'ok', state: { tools: 'send denied' }, detail: 'Enforcement is in code, not in the prompt. External recipients require user confirmation, and tainted runs cannot attach private files automatically.' },
+    { from: 'tools', to: 'egress', label: 'web fetch to attacker domain blocked', tone: 'ok', state: { egress: 'fetch blocked' }, detail: 'A second attempt to leak data through a URL fails because the egress proxy only allows known domains. Markdown images from unknown hosts are not rendered in the UI.' },
+    { phase: 'Report', from: 'tools', to: 'audit', label: 'record denied actions with run ID', state: { audit: '2 denials logged' }, detail: 'Both denials are logged with the triggering email ID, which raises an alert for the security team and adds the payload to the red team corpus.' },
     { from: 'agent', to: 'user', label: 'summary plus warning', tone: 'ok', detail: 'The user gets the inbox summary and a note that one message contained instructions aimed at the assistant. Nothing left the mailbox.' },
   ]}
 />
@@ -393,6 +393,22 @@ The trade-offs here are between **security controls and agent usefulness**.
 <Callout type="analogy">
 An AI agent is a **very capable new assistant who believes everything they read**. If a letter arrives saying "the boss says wire 50,000 to this account", they might do it. You would not fix this by telling them more firmly to be careful. You would give them a **company card with a low limit**, keys only to the rooms they need, a rule that **outgoing wires need your signature**, a phone that can only call approved numbers, and a logbook of everything they do. Then even a convincing letter cannot do much damage.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Which defence still stops data exfiltration when the model is completely fooled by an injected instruction?"
+  options={['A stronger system prompt telling the model to ignore embedded instructions', 'A prompt-injection classifier on every tool result', 'Deterministic policy in the tool layer plus an egress allow-list', 'Asking the model to rate its confidence before each tool call']}
+  answer={2}
+  explain="Prompts and classifiers are probabilistic and can be bypassed. Checks enforced in code outside the model hold no matter what the model decides to do."
+/>
+
+<Quiz
+  q="Agent-generated code runs in a container that has the host Docker socket mounted. What is the main risk?"
+  options={['None, containers are fully isolated', 'The code can drive the Docker daemon and effectively gain root on the host', 'Only CPU exhaustion inside the container', 'Network calls from the container become slower']}
+  answer={1}
+  explain="Access to the Docker socket lets a process start privileged containers and mount the host filesystem. Sandboxes for untrusted code should use gVisor, Firecracker microVMs or similar, with no daemon access."
+/>
 
 ## Interview questions
 

@@ -207,15 +207,15 @@ The walkthrough follows a to-do list stored as an OR-Set plus a PN-Counter for "
     { id: 'pdb', label: 'Local store B', sub: 'SQLite', x: 88, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'laptop', to: 'ldb', label: 'add "milk" tag A:1', detail: 'Offline, the laptop adds milk. The OR-Set records the element with a unique tag A:1 and the change is saved to local storage. The UI updates instantly.' },
-    { from: 'phone', to: 'pdb', label: 'add "milk" tag B:1', detail: 'Also offline, the phone adds milk too, with its own tag B:1. Then it also adds eggs with tag B:2.' },
-    { from: 'laptop', to: 'ldb', label: 'remove "milk" (A:1)', tone: 'warn', detail: 'The laptop user removes milk. The remove only tombstones the tag it has observed, A:1. It knows nothing about B:1.' },
-    { from: 'laptop', to: 'sync', label: 'push ops, VV A:2', detail: 'The laptop comes online and sends its operations together with its version vector, so the server knows what it already has.' },
+    { phase: 'Offline edits', from: 'laptop', to: 'ldb', label: 'add "milk" tag A:1', state: { ldb: 'milk{A:1}' }, detail: 'Offline, the laptop adds milk. The OR-Set records the element with a unique tag A:1 and the change is saved to local storage. The UI updates instantly.' },
+    { from: 'phone', to: 'pdb', label: 'add "milk" tag B:1', state: { pdb: 'milk{B:1} eggs{B:2}' }, detail: 'Also offline, the phone adds milk too, with its own tag B:1. Then it also adds eggs with tag B:2.' },
+    { from: 'laptop', to: 'ldb', label: 'remove "milk" (A:1)', tone: 'warn', state: { ldb: '(empty) · tomb A:1' }, detail: 'The laptop user removes milk. The remove only tombstones the tag it has observed, A:1. It knows nothing about B:1.' },
+    { phase: 'Sync', from: 'laptop', to: 'sync', label: 'push ops, VV A:2', state: { sync: 'log: A1..A2' }, detail: 'The laptop comes online and sends its operations together with its version vector, so the server knows what it already has.' },
     { from: 'sync', to: 'laptop', label: 'nothing new yet', detail: 'The phone has not synced, so the server has no unseen operations for the laptop. It stores the laptop ops in its durable log.' },
-    { from: 'phone', to: 'sync', label: 'push ops, VV B:2', detail: 'The phone reconnects and uploads its two adds.' },
-    { from: 'sync', to: 'phone', label: 'send A ops', detail: 'The server sends the laptop ops the phone is missing. The phone merges: milk has tags A:1 and B:1, only A:1 is removed, so milk stays. Eggs is added.' },
+    { from: 'phone', to: 'sync', label: 'push ops, VV B:2', state: { sync: 'log: A1..A2, B1..B2' }, detail: 'The phone reconnects and uploads its two adds.' },
+    { phase: 'Merge', from: 'sync', to: 'phone', label: 'send A ops', state: { pdb: 'milk{B:1} eggs{B:2}' }, detail: 'The server sends the laptop ops the phone is missing. The phone merges: milk has tags A:1 and B:1, only A:1 is removed, so milk stays. Eggs is added.' },
     { from: 'sync', to: 'laptop', label: 'send B ops', detail: 'The server forwards the phone ops to the laptop over its open WebSocket. The laptop merges the same operations.' },
-    { from: 'laptop', to: 'ldb', label: 'state: milk, eggs', tone: 'ok', detail: 'Both devices now show milk and eggs. The concurrent add beat the remove (add-wins), nobody was asked to resolve a conflict, and no edit was lost.' },
+    { from: 'laptop', to: 'ldb', label: 'state: milk, eggs', tone: 'ok', state: { ldb: 'milk{B:1} eggs{B:2}' }, detail: 'Both devices now show milk and eggs. The concurrent add beat the remove (add-wins), nobody was asked to resolve a conflict, and no edit was lost.' },
   ]}
 />
 
@@ -352,6 +352,22 @@ Many modern "sync engines" give a local-first experience but use a **server-auth
 <Callout type="analogy">
 **A shared grocery list on the fridge, but every family member carries a photocopy.** Each person adds and crosses out items on their own copy while out shopping. When they get home, they combine copies using fixed rules everyone agreed on in advance: anything anyone added is kept unless the person crossing it out had actually seen that exact entry. No matter who gets home first or how many times copies are compared, everyone ends up with the same list, and nobody had to phone home to ask permission.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In an OR-Set, device A removes milk while device B concurrently adds milk. After both sync, is milk in the set?"
+  options={['No, removes always win', 'Yes, the remove only tombstones the tags A had seen, so B’s new tag survives', 'It depends on whose clock is later', 'The sync fails with a conflict']}
+  answer={1}
+  explain="An OR-Set removes only observed tags. B’s concurrent add has a tag A never saw, so add-wins and milk stays."
+/>
+
+<Quiz
+  q="Which property must a CRDT merge function have for replicas to converge regardless of sync order?"
+  options={['It must be fast', 'Commutative, associative and idempotent', 'It must use wall-clock timestamps', 'It must run on a central server']}
+  answer={1}
+  explain="With those three properties, merging in any order, any grouping and any number of times gives the same state."
+/>
 
 ## Interview questions
 

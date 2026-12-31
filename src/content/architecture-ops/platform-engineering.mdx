@@ -161,15 +161,15 @@ Here is the same flow step by step, including a policy guardrail catching a mist
     { id: 'xp', label: 'Crossplane', sub: 'PostgresDatabase', x: 9, y: 62, kind: 'db' },
   ]}
   steps={[
-    { from: 'dev', to: 'portal', label: 'template: java-grpc-service', detail: 'The developer fills in a form: name, owner team, system, and whether a database is needed. No tickets, no YAML from scratch.' },
-    { from: 'portal', to: 'git', label: 'create repo + catalog-info.yaml', detail: 'The scaffolder renders the skeleton, Dockerfile, CI workflow and catalog file, then registers the component in the catalog with its owner.' },
-    { from: 'git', to: 'ci', label: 'push triggers first build', detail: 'The shared, versioned CI workflow runs tests, SAST and dependency scans, builds the image, signs it and attaches an SBOM.' },
-    { from: 'ci', to: 'git', label: 'bump image digest in GitOps repo', tone: 'ok', detail: 'CI never touches the cluster directly. It commits the new digest, and the cluster pulls the change.' },
-    { from: 'argo', to: 'policy', label: 'apply Deployment', detail: 'Argo CD syncs the manifests. Every object passes through admission control on the way into the cluster.' },
-    { from: 'policy', to: 'argo', label: 'denied: no resource limits', tone: 'bad', detail: 'An early edit removed CPU and memory limits. The platform policy rejects it with a message that links to the docs, instead of letting a noisy neighbour reach production.' },
-    { from: 'argo', to: 'xp', label: 'PostgresDatabase size small', detail: 'After the fix is merged, the database claim is applied. Crossplane creates an encrypted, backed-up instance with the standard parameter group.' },
-    { from: 'xp', to: 'argo', label: 'secret orders-db-conn ready', tone: 'ok', detail: 'Credentials are written to a Secret the pod mounts. The developer never sees or copies the password.' },
-    { from: 'argo', to: 'dev', label: 'Healthy: dashboards + SLO linked', tone: 'ok', detail: 'The service runs in dev with default telemetry. The portal page shows deploys, dashboards, alerts and the owning team.' },
+    { phase: 'Scaffold', from: 'dev', to: 'portal', label: 'template: java-grpc-service', detail: 'The developer fills in a form: name, owner team, system, and whether a database is needed. No tickets, no YAML from scratch.' },
+    { from: 'portal', to: 'git', label: 'create repo + catalog-info.yaml', state: { git: 'repo + catalog entry' }, detail: 'The scaffolder renders the skeleton, Dockerfile, CI workflow and catalog file, then registers the component in the catalog with its owner.' },
+    { phase: 'Build', from: 'git', to: 'ci', label: 'push triggers first build', detail: 'The shared, versioned CI workflow runs tests, SAST and dependency scans, builds the image, signs it and attaches an SBOM.' },
+    { from: 'ci', to: 'git', label: 'bump image digest in GitOps repo', tone: 'ok', state: { git: 'new digest in GitOps' }, detail: 'CI never touches the cluster directly. It commits the new digest, and the cluster pulls the change.' },
+    { phase: 'Deploy', from: 'argo', to: 'policy', label: 'apply Deployment', detail: 'Argo CD syncs the manifests. Every object passes through admission control on the way into the cluster.' },
+    { from: 'policy', to: 'argo', label: 'denied: no resource limits', tone: 'bad', state: { policy: 'denied: no limits' }, detail: 'An early edit removed CPU and memory limits. The platform policy rejects it with a message that links to the docs, instead of letting a noisy neighbour reach production.' },
+    { from: 'argo', to: 'xp', label: 'PostgresDatabase size small', state: { xp: 'provisioning' }, detail: 'After the fix is merged, the database claim is applied. Crossplane creates an encrypted, backed-up instance with the standard parameter group.' },
+    { from: 'xp', to: 'argo', label: 'secret orders-db-conn ready', tone: 'ok', state: { xp: 'ready + Secret' }, detail: 'Credentials are written to a Secret the pod mounts. The developer never sees or copies the password.' },
+    { from: 'argo', to: 'dev', label: 'Healthy: dashboards + SLO linked', tone: 'ok', state: { argo: 'Healthy' }, detail: 'The service runs in dev with default telemetry. The portal page shows deploys, dashboards, alerts and the owning team.' },
   ]}
 />
 
@@ -315,6 +315,22 @@ Common shapes of a platform:
 <Callout type="analogy">
 An internal developer platform is like a **well-run shared kitchen** in a food hall. Each restaurant (product team) cooks its own menu, but nobody installs their own gas lines, fire suppression or health inspections. The kitchen operator (platform team) provides standard stations, pre-approved suppliers and a clear process for opening a new stall. A chef who needs a wood-fired oven can still ask for one, but the standard station is ready on day one and already passes inspection.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why enforce resource limits with an admission policy instead of only documenting the rule?"
+  options={['Documentation is hard to keep up to date', 'Admission control rejects a bad object before it reaches the cluster, with a clear message, for every team and every tool', 'Policies make pods start faster', 'Kubernetes ignores limits unless a policy exists']}
+  answer={1}
+  explain="Guardrails in the path catch mistakes from kubectl, Helm, GitOps or scripts alike. A doc only helps the people who read it."
+/>
+
+<Quiz
+  q="Forty services were created from a template, and the CI steps now need a security fix. Which design makes this cheap?"
+  options={['Copy the fix into all 40 repositories by hand', 'Ask every team to regenerate their service from the template', 'Services call a shared, versioned CI workflow by reference, so one release fixes all of them', 'Pause CI until each team patches its own pipeline']}
+  answer={2}
+  explain="Templates are copied once and then drift. Logic referenced as a versioned shared workflow or library can be updated centrally and rolled out like any dependency."
+/>
 
 ## Interview questions
 

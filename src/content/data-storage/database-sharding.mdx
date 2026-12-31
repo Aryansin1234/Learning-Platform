@@ -113,16 +113,16 @@ The walkthrough below shows both kinds of query through a Vitess router: a singl
     { id: 's3', label: 'Shard aa-', sub: 'MySQL primary', x: 80, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'gate', label: 'SELECT * FROM orders WHERE user_id=42', detail: 'The app talks to VTGate as if it were one MySQL server. It does not know how many shards exist.' },
-    { from: 'gate', to: 'gate', label: 'hash vindex(42) → keyspace id 0x6f..', detail: 'VTGate uses the VSchema: user_id is the sharding column with a hash vindex. The keyspace ID 0x6f.. falls in the range 55-aa.' },
-    { from: 'gate', to: 's2', label: 'same query → shard 55-aa', detail: 'Only one shard is contacted. This is the fast, cheap path that a good shard key makes common.' },
-    { from: 's2', to: 'gate', label: '3 rows', tone: 'ok', detail: 'The shard answers from its own local indexes.' },
-    { from: 'gate', to: 'app', label: '3 rows', tone: 'ok', detail: 'Latency is one shard plus one proxy hop.' },
-    { from: 'app', to: 'gate', label: 'ORDER BY total DESC LIMIT 10', detail: 'A global report: the top 10 orders by total. The filter has no user_id, so the router cannot pick a shard.' },
-    { from: 'gate', to: 's1', label: 'scatter: LIMIT 10 to all shards', tone: 'warn', detail: 'VTGate sends the query to every shard in parallel (shown for one), each asked for its own top 10.' },
-    { from: 's3', to: 'gate', label: 'local top 10 (slowest shard)', tone: 'warn', detail: 'Every shard answers. Total latency is set by the slowest shard, and load grows with the shard count.' },
-    { from: 'gate', to: 'gate', label: 'merge-sort 30 rows, keep 10', detail: 'The router merges the partial results and re-applies ORDER BY and LIMIT.' },
-    { from: 'gate', to: 'app', label: 'final top 10', tone: 'ok', detail: 'Correct result, but costlier than the single-shard path. Frequent queries like this belong in a precomputed table or analytics store.' },
+    { phase: 'Single shard', from: 'app', to: 'gate', label: 'SELECT * FROM orders WHERE user_id=42', ms: 0.5, detail: 'The app talks to VTGate as if it were one MySQL server. It does not know how many shards exist.' },
+    { from: 'gate', to: 'gate', label: 'hash vindex(42) → keyspace id 0x6f..', ms: 0.1, state: { gate: 'user 42 → 55-aa' }, detail: 'VTGate uses the VSchema: user_id is the sharding column with a hash vindex. The keyspace ID 0x6f.. falls in the range 55-aa.' },
+    { from: 'gate', to: 's2', label: 'same query → shard 55-aa', ms: 0.5, detail: 'Only one shard is contacted. This is the fast, cheap path that a good shard key makes common.' },
+    { from: 's2', to: 'gate', label: '3 rows', tone: 'ok', ms: 2, detail: 'The shard answers from its own local indexes.' },
+    { from: 'gate', to: 'app', label: '3 rows', tone: 'ok', ms: 0.5, state: { app: '1 shard queried' }, detail: 'Latency is one shard plus one proxy hop.' },
+    { phase: 'Scatter', from: 'app', to: 'gate', label: 'ORDER BY total DESC LIMIT 10', ms: 0.5, state: { gate: 'no shard key' }, detail: 'A global report: the top 10 orders by total. The filter has no user_id, so the router cannot pick a shard.' },
+    { from: 'gate', to: 's1', label: 'scatter: LIMIT 10 to all shards', tone: 'warn', ms: 0.5, state: { gate: 'waiting on 3 shards' }, detail: 'VTGate sends the query to every shard in parallel (shown for one), each asked for its own top 10.' },
+    { phase: 'Gather', from: 's3', to: 'gate', label: 'local top 10 (slowest shard)', tone: 'warn', ms: 30, detail: 'Every shard answers. Total latency is set by the slowest shard, and load grows with the shard count.' },
+    { from: 'gate', to: 'gate', label: 'merge-sort 30 rows, keep 10', ms: 0.2, state: { gate: '30 rows → top 10' }, detail: 'The router merges the partial results and re-applies ORDER BY and LIMIT.' },
+    { from: 'gate', to: 'app', label: 'final top 10', tone: 'ok', ms: 0.5, state: { app: '3 shards queried', gate: null }, detail: 'Correct result, but costlier than the single-shard path. Frequent queries like this belong in a precomputed table or analytics store.' },
   ]}
 />
 
@@ -248,6 +248,22 @@ Real systems combine them: shard for scale, replicate each shard for availabilit
 <Callout type="analogy">
 A **library with three librarians**: one handles authors A to F, one G to M, one N to Z. Each only searches their own shelves, so three people serve readers in parallel. But when every reader wants **Harry Potter** (Rowling, under R), the N to Z librarian is swamped while the other two sit idle. That is a hot shard. Splitting N to Z into smaller ranges, or keeping extra copies of the popular book at the front desk (a cache), fixes it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Orders are sharded by user_id. Support agents now need fast lookups by order_id alone. What is the usual solution?"
+  options={['A lookup table (secondary vindex) mapping order_id to its shard, or embedding the shard in the order id', 'Nothing; the router can hash order_id to the same shard', 'A distributed transaction around every lookup', 'Reshard the whole table by order_id']}
+  answer={0}
+  explain="Without the shard key the router must scatter. A lookup index or an id that encodes the shard turns it back into a single-shard query."
+/>
+
+<Quiz
+  q="A transfer moves credit between two users who live on different shards. How do you keep it atomic?"
+  options={['A normal local transaction on either shard', 'The router makes every multi-shard write atomic by default', 'Move both users to a third shard before each transfer', 'A distributed protocol such as two-phase commit, or a saga with compensating steps']}
+  answer={3}
+  explain="Each shard only guarantees local ACID. Cross-shard atomicity needs 2PC (slower, blocking on coordinator failure) or a saga that accepts temporary inconsistency."
+/>
 
 ## Interview questions
 

@@ -402,13 +402,13 @@ sequenceDiagram
     { id: 'chat', label: 'Team chat', sub: 'context', x: 74, y: 85, kind: 'external' },
   ]}
   steps={[
-    { from: 'db', to: 'svc', label: 'connections refused', tone: 'bad', detail: 'The orders database primary fails. Forty dependent services start returning errors within seconds.' },
+    { phase: 'Failure', from: 'db', to: 'svc', label: 'connections refused', tone: 'bad', state: { db: 'primary DOWN' }, detail: 'The orders database primary fails. Forty dependent services start returning errors within seconds.' },
     { from: 'svc', to: 'tsdb', label: 'error counters rise', detail: 'Scrapers collect the rising 5xx counters and a database exporter reports the primary as down.' },
-    { from: 'rule', to: 'tsdb', label: 'evaluate 20K rules', detail: 'Both evaluator replicas run their rule groups every 30 seconds. The DB down rule and 40 service error-rate rules turn pending.' },
-    { from: 'rule', to: 'am', label: '82 alert instances', tone: 'warn', detail: 'After their for durations, 41 alerts fire from each of two replicas. Without help that would be dozens of pages.' },
-    { from: 'am', to: 'am', label: 'dedup replicas to 41', detail: 'Identical fingerprints from the two evaluators collapse into one instance each.' },
-    { from: 'am', to: 'am', label: 'inhibit symptoms', tone: 'ok', detail: 'An inhibition rule says that when OrdersDBDown fires, service error alerts with the same dependency label do not page.' },
-    { from: 'am', to: 'pg', label: 'one page: OrdersDBDown', tone: 'ok', detail: 'The database on-call is paged once, with a runbook link and the list of affected services in the payload.' },
+    { phase: 'Evaluate', from: 'rule', to: 'tsdb', label: 'evaluate 20K rules', state: { rule: '41 rules pending' }, detail: 'Both evaluator replicas run their rule groups every 30 seconds. The DB down rule and 40 service error-rate rules turn pending.' },
+    { from: 'rule', to: 'am', label: '82 alert instances', tone: 'warn', state: { rule: '41 firing × 2', am: '82 alerts in' }, detail: 'After their for durations, 41 alerts fire from each of two replicas. Without help that would be dozens of pages.' },
+    { phase: 'Reduce', from: 'am', to: 'am', label: 'dedup replicas to 41', state: { am: '41 alerts' }, detail: 'Identical fingerprints from the two evaluators collapse into one instance each.' },
+    { from: 'am', to: 'am', label: 'inhibit symptoms', tone: 'ok', state: { am: '1 to page, 40 muted' }, detail: 'An inhibition rule says that when OrdersDBDown fires, service error alerts with the same dependency label do not page.' },
+    { phase: 'Notify', from: 'am', to: 'pg', label: 'one page: OrdersDBDown', tone: 'ok', state: { pg: 'DB on-call paged' }, detail: 'The database on-call is paged once, with a runbook link and the list of affected services in the payload.' },
     { from: 'am', to: 'chat', label: 'grouped summary', detail: 'Service teams get a single grouped chat message for context, not a page. When the DB recovers, resolved notifications follow.' },
   ]}
 />
@@ -501,6 +501,22 @@ sequenceDiagram
 <Callout type="analogy">
 A **hospital ward's patient monitors**. Every bed has sensors (exporters) reporting heart rate and oxygen; a central station polls them (pull) or receives readings from wearable devices (push). The station keeps a detailed recent chart and a summarized history (downsampling). Alarms do not sound for a single odd beat, only for a sustained problem (`for` duration). When the power fails on a whole floor, the nurse gets one alarm for the floor, not forty for each bed (grouping and inhibition), and it goes to the nurse responsible for that floor (routing). And the alarm system has its own battery and a test light, because a silent alarm is the worst failure (dead man's switch).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why run two identical rule evaluator replicas that both send every alert?"
+  options={['To halve evaluation time by splitting rules', 'So alerting survives losing one evaluator, while the alert manager deduplicates their identical alerts', 'To compare results and detect TSDB corruption', 'Because each replica only reads half the series']}
+  answer={1}
+  explain="Alerting must be the most available part of the system. Redundant evaluators cost little because duplicate alerts share a fingerprint and collapse."
+/>
+
+<Quiz
+  q="10,000 hosts each expose 2,000 series, scraped every 15 seconds. About how many samples per second must ingestion handle?"
+  options={['About 130,000', 'About 13 million', 'About 20 million', 'About 1.3 million']}
+  answer={3}
+  explain="20 million active series divided by a 15 s interval is about 1.3 million samples per second. Active series count, not hosts, drives memory and cost."
+/>
 
 ## Interview questions
 

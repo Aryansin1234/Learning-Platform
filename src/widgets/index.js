@@ -4,3 +4,7 @@ export { default as TokenBucket } from './TokenBucket.jsx';
 export { default as CapExplorer } from './CapExplorer.jsx';
 export { default as CacheEviction } from './CacheEviction.jsx';
 export { default as ShardingSim } from './ShardingSim.jsx';
+export { default as QuorumCalc } from './QuorumCalc.jsx';
+export { default as AvailabilityCalc } from './AvailabilityCalc.jsx';
+export { default as EstimationCalc } from './EstimationCalc.jsx';
+export { default as VectorClocks } from './VectorClocks.jsx';

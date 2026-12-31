@@ -140,15 +140,15 @@ Step by step, from Alice's handshake to Bob's screen. Bob is already connected t
     { id: 'bob', label: 'Bob', sub: 'browser', x: 89, y: 28, kind: 'client' },
   ]}
   steps={[
-    { from: 'alice', to: 'lb', label: 'GET /chat Upgrade: websocket', detail: 'After the TLS handshake, the browser sends a normal HTTP/1.1 GET with Upgrade, Connection: Upgrade and a random Sec-WebSocket-Key.' },
-    { from: 'lb', to: 'ws1', label: 'GET /chat Upgrade: websocket', detail: 'The load balancer must forward the Upgrade and Connection headers (NGINX needs explicit config for this) and picks server 1.' },
-    { from: 'ws1', to: 'lb', label: '101 Switching Protocols', tone: 'ok', detail: 'Server 1 checks the Origin and the session cookie or token, then accepts and returns Sec-WebSocket-Accept derived from the key.' },
-    { from: 'lb', to: 'alice', label: '101 + Sec-WebSocket-Accept', tone: 'ok', detail: 'From now on the TCP connection carries WebSocket frames. The load balancer just pipes bytes both ways for as long as it stays open.' },
-    { from: 'alice', to: 'lb', label: 'text frame: room 42, hi Bob', detail: 'Alice sends a small masked text frame. No new HTTP request and no headers, just a few bytes of framing.' },
-    { from: 'lb', to: 'ws1', label: 'same frame (tunnelled)', detail: 'The frame reaches server 1 over the already-open upstream connection.' },
-    { from: 'ws1', to: 'redis', label: 'PUBLISH room:42 msg', detail: 'Server 1 does not know where Bob is connected. It publishes the message to the room channel.' },
-    { from: 'redis', to: 'ws2', label: 'message on room:42', detail: 'Redis delivers it to every subscriber of the channel. Server 2 subscribed when Bob joined. Redis Pub/Sub is fire-and-forget, so missed messages are not stored.' },
-    { from: 'ws2', to: 'bob', label: 'text frame: hi Bob', tone: 'ok', detail: 'Server 2 writes the frame to Bob’s open socket (through his own load balancer connection). End-to-end latency is usually a few milliseconds.' },
+    { phase: 'Handshake', from: 'alice', to: 'lb', label: 'GET /chat Upgrade: websocket', ms: 5, detail: 'After the TLS handshake, the browser sends a normal HTTP/1.1 GET with Upgrade, Connection: Upgrade and a random Sec-WebSocket-Key.' },
+    { from: 'lb', to: 'ws1', label: 'GET /chat Upgrade: websocket', ms: 1, detail: 'The load balancer must forward the Upgrade and Connection headers (NGINX needs explicit config for this) and picks server 1.' },
+    { from: 'ws1', to: 'lb', label: '101 Switching Protocols', tone: 'ok', ms: 1, state: { ws1: 'Alice connected' }, detail: 'Server 1 checks the Origin and the session cookie or token, then accepts and returns Sec-WebSocket-Accept derived from the key.' },
+    { from: 'lb', to: 'alice', label: '101 + Sec-WebSocket-Accept', tone: 'ok', ms: 5, state: { alice: 'socket open' }, detail: 'From now on the TCP connection carries WebSocket frames. The load balancer just pipes bytes both ways for as long as it stays open.' },
+    { phase: 'Send', from: 'alice', to: 'lb', label: 'text frame: room 42, hi Bob', ms: 5, detail: 'Alice sends a small masked text frame. No new HTTP request and no headers, just a few bytes of framing.' },
+    { from: 'lb', to: 'ws1', label: 'same frame (tunnelled)', ms: 1, detail: 'The frame reaches server 1 over the already-open upstream connection.' },
+    { phase: 'Fan-out', from: 'ws1', to: 'redis', label: 'PUBLISH room:42 msg', ms: 1, detail: 'Server 1 does not know where Bob is connected. It publishes the message to the room channel.' },
+    { from: 'redis', to: 'ws2', label: 'message on room:42', ms: 1, state: { ws2: 'msg for Bob' }, detail: 'Redis delivers it to every subscriber of the channel. Server 2 subscribed when Bob joined. Redis Pub/Sub is fire-and-forget, so missed messages are not stored.' },
+    { from: 'ws2', to: 'bob', label: 'text frame: hi Bob', tone: 'ok', ms: 5, state: { bob: 'got hi Bob' }, detail: 'Server 2 writes the frame to Bob’s open socket (through his own load balancer connection). End-to-end latency is usually a few milliseconds.' },
   ]}
 />
 
@@ -236,6 +236,22 @@ Without `proxy_http_version 1.1` and the `Upgrade` / `Connection` headers, NGINX
 <Callout type="analogy">
 HTTP polling is like **sending letters**: every question needs a new letter and you wait for a reply. A WebSocket is a **phone call**: dial once, then both people talk whenever they want until someone hangs up. SSE is a **radio broadcast**: you listen, but you cannot talk back on the same channel.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="WS server 2 restarts and is down for 5 seconds. Messages are published to room:42 on Redis Pub/Sub during that time. What happens to them for Bob?"
+  options={['Redis buffers them until server 2 resubscribes', 'Server 1 retries them until Bob acknowledges', 'They are lost, because Pub/Sub only delivers to subscribers connected at publish time', 'The load balancer replays them on reconnect']}
+  answer={2}
+  explain="Pub/Sub is fire-and-forget. If missed messages matter, store them in Redis Streams or a database and let clients fetch everything after their last seen message ID on reconnect."
+/>
+
+<Quiz
+  q="You drain a WebSocket server holding 100,000 connections for a deploy. Every client reconnects immediately. What is the risk, and the usual fix?"
+  options={['A reconnect storm overloads the remaining servers and auth; clients should reconnect with randomised exponential backoff and servers should drain gradually', 'No risk, because WebSocket reconnects are free', 'Clients lose their cookies; store sessions in localStorage', 'The load balancer runs out of IP addresses; add more IPs']}
+  answer={0}
+  explain="Each reconnect costs a TLS handshake, an auth check and resubscriptions, all at the same instant. Jitter spreads them out, and closing connections in batches keeps the herd small."
+/>
 
 ## Interview questions
 

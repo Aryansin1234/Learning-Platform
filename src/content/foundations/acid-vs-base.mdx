@@ -70,16 +70,16 @@ flowchart LR
     { id: 'data', label: 'Data files', sub: 'heap tables', x: 90, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'pg', label: 'BEGIN', detail: 'The app opens a transaction to move 100 from account 1 to account 2.' },
+    { phase: 'Transaction', from: 'app', to: 'pg', label: 'BEGIN', state: { pg: 'txn 7041 open' }, detail: 'The app opens a transaction to move 100 from account 1 to account 2.' },
     { from: 'app', to: 'pg', label: 'UPDATE … balance - 100 id=1', detail: 'Debit account 1. If a CHECK (balance >= 0) constraint fails, the whole transaction is rolled back here.' },
-    { from: 'pg', to: 'buf', label: 'new row version, lock id=1', detail: 'MVCC: Postgres writes a new version of the row and marks the old one as replaced. A row lock makes a concurrent transfer on account 1 wait. A WAL record is added to the WAL buffer.' },
-    { from: 'app', to: 'pg', label: 'UPDATE … balance + 100 id=2', detail: 'Credit account 2. Same thing: a new row version, a row lock and a WAL record. Other sessions still see the old balances.' },
-    { from: 'app', to: 'pg', label: 'COMMIT', detail: 'The app asks to make both changes permanent at once.' },
-    { from: 'pg', to: 'wal', label: 'write commit record + fsync', detail: 'The commit record and everything before it are flushed to disk. This fsync is usually the slowest part of a small transaction.' },
-    { from: 'pg', to: 'app', label: 'COMMIT', tone: 'ok', detail: 'Only after the fsync returns does the app hear success. Data pages are still only in RAM; they are written to disk later by the checkpointer.' },
-    { from: 'buf', to: 'buf', label: 'power loss', tone: 'bad', detail: 'The server loses power. Every dirty page in shared buffers is gone.' },
+    { from: 'pg', to: 'buf', label: 'new row version, lock id=1', state: { buf: 'acct 1: 400 (dirty)' }, detail: 'MVCC: Postgres writes a new version of the row and marks the old one as replaced. A row lock makes a concurrent transfer on account 1 wait. A WAL record is added to the WAL buffer.' },
+    { from: 'app', to: 'pg', label: 'UPDATE … balance + 100 id=2', state: { buf: 'acct 1: 400 · acct 2: 600' }, detail: 'Credit account 2. Same thing: a new row version, a row lock and a WAL record. Other sessions still see the old balances.' },
+    { phase: 'Commit', from: 'app', to: 'pg', label: 'COMMIT', detail: 'The app asks to make both changes permanent at once.' },
+    { from: 'pg', to: 'wal', label: 'write commit record + fsync', state: { wal: 'commit 7041 durable' }, detail: 'The commit record and everything before it are flushed to disk. This fsync is usually the slowest part of a small transaction.' },
+    { from: 'pg', to: 'app', label: 'COMMIT', tone: 'ok', state: { pg: null }, detail: 'Only after the fsync returns does the app hear success. Data pages are still only in RAM; they are written to disk later by the checkpointer.' },
+    { phase: 'Crash and recovery', from: 'buf', to: 'buf', label: 'power loss', tone: 'bad', state: { buf: 'lost' }, detail: 'The server loses power. Every dirty page in shared buffers is gone.' },
     { from: 'wal', to: 'data', label: 'redo from last checkpoint', detail: 'On restart, Postgres replays WAL records since the last checkpoint and rebuilds the lost page changes.' },
-    { from: 'data', to: 'data', label: 'both rows or neither', tone: 'ok', detail: 'The transfer had a commit record, so both updates are restored. A transaction that crashed before its commit record would stay invisible, as if it never ran.' },
+    { from: 'data', to: 'data', label: 'both rows or neither', tone: 'ok', state: { data: 'acct 1: 400 · acct 2: 600', buf: null }, detail: 'The transfer had a commit record, so both updates are restored. A transaction that crashed before its commit record would stay invisible, as if it never ran.' },
   ]}
 />
 
@@ -226,6 +226,22 @@ Tools BASE systems give you to stay safe:
 <Callout type="analogy">
 **ACID** is a bank teller who locks the drawer, counts the money twice, writes the transfer in the ledger in ink and only then says "done". **BASE** is a group chat with friends: everyone posts instantly, messages may arrive in a different order on each phone, and after a while everyone has seen everything.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Postgres returns COMMIT, then the server loses power before data pages reach disk. What happens to the transaction?"
+  options={['It is lost, because the data files were never updated', 'It is restored by replaying the write-ahead log on restart', 'Half of it is applied', 'It depends on the isolation level']}
+  answer={1}
+  explain="Durability comes from the WAL: COMMIT returns only after the commit record is fsynced. Recovery replays the log and rebuilds the changed pages."
+/>
+
+<Quiz
+  q="Two doctors each check that at least one other doctor is on call, then both go off call. Which isolation level prevents this write skew?"
+  options={['Read committed', 'Repeatable read / snapshot isolation', 'Serializable', 'Read uncommitted']}
+  answer={2}
+  explain="Snapshot isolation lets both transactions read the same snapshot and write different rows. Serializable (or explicit `SELECT … FOR UPDATE`) detects or blocks the conflict."
+/>
 
 ## Interview questions
 

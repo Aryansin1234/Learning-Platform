@@ -214,14 +214,14 @@ Always sign and deploy by **digest** (`@sha256:...`), never by a mutable tag lik
     { id: 'k8s', label: 'Kubernetes', sub: 'admission policy', x: 92, y: 50, kind: 'service' },
   ]}
   steps={[
-    { from: 'dev', to: 'repo', label: 'PR merged after 2 reviews', detail: 'Branch protection requires review, passing checks and signed commits. A single stolen developer token cannot push straight to main.' },
-    { from: 'repo', to: 'ci', label: 'tag v1.8.0 triggers release', detail: 'The release workflow runs on a fresh, ephemeral runner. All third-party actions are pinned by full commit SHA, and the job token has only the permissions it needs.' },
+    { phase: 'Source', from: 'dev', to: 'repo', label: 'PR merged after 2 reviews', state: { repo: 'main updated' }, detail: 'Branch protection requires review, passing checks and signed commits. A single stolen developer token cannot push straight to main.' },
+    { phase: 'Build', from: 'repo', to: 'ci', label: 'tag v1.8.0 triggers release', state: { ci: 'building v1.8.0' }, detail: 'The release workflow runs on a fresh, ephemeral runner. All third-party actions are pinned by full commit SHA, and the job token has only the permissions it needs.' },
     { from: 'ci', to: 'proxy', label: 'install from lockfile', detail: 'Dependencies resolve through an internal proxy with exact versions and hashes from the lockfile. The proxy blocks packages that are brand new, flagged malicious or shadow internal names.' },
-    { from: 'ci', to: 'ci', label: 'build, SBOM, scan', detail: 'The image is built, an SBOM is generated from the build graph, and a vulnerability scan fails the build on critical issues without a VEX exemption.' },
-    { from: 'ci', to: 'reg', label: 'push by digest + sign + attest', tone: 'ok', detail: 'The image is pushed, signed keylessly with the workflow identity, and the SBOM and SLSA provenance are attached as signed attestations. Entries are recorded in the transparency log.' },
-    { from: 'k8s', to: 'reg', label: 'fetch signature + attestations', detail: 'When a deployment references the image digest, the admission controller (Kyverno, Sigstore policy-controller or a cloud equivalent) retrieves the signature and attestations.' },
-    { from: 'k8s', to: 'k8s', label: 'policy: builder, repo, branch', tone: 'ok', detail: 'The policy checks that the signer is the release workflow of example/shop, that provenance says it was built from a tag on main, and that the SBOM attestation exists. All match, so the pod is admitted.' },
-    { from: 'dev', to: 'k8s', label: 'kubectl apply unsigned image', tone: 'bad', detail: 'Someone tries to deploy an image built on a laptop. It has no valid signature or provenance, so admission rejects it with a clear error and the attempt is logged.' },
+    { from: 'ci', to: 'ci', label: 'build, SBOM, scan', state: { ci: 'SBOM ready · scan clean' }, detail: 'The image is built, an SBOM is generated from the build graph, and a vulnerability scan fails the build on critical issues without a VEX exemption.' },
+    { from: 'ci', to: 'reg', label: 'push by digest + sign + attest', tone: 'ok', state: { reg: 'signed + attested' }, detail: 'The image is pushed, signed keylessly with the workflow identity, and the SBOM and SLSA provenance are attached as signed attestations. Entries are recorded in the transparency log.' },
+    { phase: 'Deploy', from: 'k8s', to: 'reg', label: 'fetch signature + attestations', detail: 'When a deployment references the image digest, the admission controller (Kyverno, Sigstore policy-controller or a cloud equivalent) retrieves the signature and attestations.' },
+    { from: 'k8s', to: 'k8s', label: 'policy: builder, repo, branch', tone: 'ok', state: { k8s: 'v1.8.0 admitted' }, detail: 'The policy checks that the signer is the release workflow of example/shop, that provenance says it was built from a tag on main, and that the SBOM attestation exists. All match, so the pod is admitted.' },
+    { from: 'dev', to: 'k8s', label: 'kubectl apply unsigned image', tone: 'bad', state: { k8s: 'unsigned image denied' }, detail: 'Someone tries to deploy an image built on a laptop. It has no valid signature or provenance, so admission rejects it with a clear error and the attempt is logged.' },
   ]}
 />
 
@@ -363,6 +363,22 @@ jobs:
 <Callout type="analogy">
 Think of **food safety**. The **SBOM** is the ingredients label: you can instantly check whether a recalled ingredient is in your product. **SLSA provenance** is the factory's signed production record: which plant, which line, which batch of raw materials. **Signing** is the tamper-evident seal on the jar. And **verification at deploy** is the supermarket refusing any delivery whose seal is broken or whose paperwork does not match the approved supplier.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why do hardened pipelines pin third-party GitHub Actions to a full commit SHA instead of a tag such as v4?"
+  options={['A tag can be moved to point at malicious code, while a commit SHA is immutable', 'SHAs download faster than tags', 'GitHub only allows SHAs in public repositories', 'Tags disable the actions cache']}
+  answer={0}
+  explain="If an action maintainer or their account is compromised, the tag can be repointed, as in the 2025 tj-actions incident. A pinned SHA always runs the reviewed code."
+/>
+
+<Quiz
+  q="Versions are already pinned exactly. Why also install from a lockfile with integrity hashes?"
+  options={['It only speeds up installs', 'Lockfiles block typosquatted names from being added', 'The hash check detects a registry or proxy serving different bytes for the same version', 'The hashes encrypt the package contents at rest']}
+  answer={2}
+  explain="A version number is a label; the hash pins the exact content. A tampered or republished artifact fails verification even when the version matches."
+/>
 
 ## Interview questions
 

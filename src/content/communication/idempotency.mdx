@@ -154,16 +154,16 @@ Other ways to get the same guarantee: Redis `SET key value NX PX 86400000` as th
     { id: 'psp', label: 'Card processor', sub: 'Stripe', x: 64, y: 82, kind: 'external' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST /payments Idempotency-Key: k7f3', detail: 'The app generates a UUID for this checkout and sends it with the first attempt.' },
-    { from: 'api', to: 'keys', label: 'INSERT k7f3 status=in_progress', detail: 'The insert succeeds because the key is new. The primary key guarantees only one request can ever win this row.' },
-    { from: 'api', to: 'psp', label: 'charge 50.00 USD (key k7f3)', detail: 'The API passes the same key to the processor, so the downstream call is idempotent too.' },
-    { from: 'psp', to: 'api', label: 'approved ch_91', tone: 'ok', detail: 'The card is charged once.' },
-    { from: 'api', to: 'keys', label: 'UPDATE k7f3 completed, 201, body', detail: 'The final status code and response body are saved under the key before replying.' },
-    { from: 'api', to: 'client', label: '201 Created (lost in transit)', tone: 'bad', detail: 'The phone switches from Wi-Fi to cellular and the reply never arrives. The app times out and does not know if it paid.' },
-    { from: 'client', to: 'api', label: 'retry POST same key k7f3', detail: 'After a backoff, the app retries with the identical key and body.' },
-    { from: 'api', to: 'keys', label: 'INSERT k7f3 → conflict', tone: 'warn', detail: 'The insert hits the unique constraint, so the API reads the existing row instead. It is completed and the body hash matches.' },
-    { from: 'keys', to: 'api', label: 'stored 201 + body', detail: 'The original response is loaded. The card processor is not called again.' },
-    { from: 'api', to: 'client', label: '201 Created, Idempotent-Replayed', tone: 'ok', detail: 'The app gets the same answer as the first attempt. One charge, one order.' },
+    { phase: 'First attempt', from: 'client', to: 'api', label: 'POST /payments Idempotency-Key: k7f3', ms: 40, detail: 'The app generates a UUID for this checkout and sends it with the first attempt.' },
+    { from: 'api', to: 'keys', label: 'INSERT k7f3 status=in_progress', ms: 2, state: { keys: 'k7f3: in_progress' }, detail: 'The insert succeeds because the key is new. The primary key guarantees only one request can ever win this row.' },
+    { from: 'api', to: 'psp', label: 'charge 50.00 USD (key k7f3)', ms: 150, detail: 'The API passes the same key to the processor, so the downstream call is idempotent too.' },
+    { from: 'psp', to: 'api', label: 'approved ch_91', tone: 'ok', ms: 150, state: { psp: 'ch_91 charged' }, detail: 'The card is charged once.' },
+    { from: 'api', to: 'keys', label: 'UPDATE k7f3 completed, 201, body', ms: 2, state: { keys: 'k7f3: completed, 201' }, detail: 'The final status code and response body are saved under the key before replying.' },
+    { phase: 'Lost reply', from: 'api', to: 'client', label: '201 Created (lost in transit)', tone: 'bad', ms: 40, state: { client: 'timed out, unsure' }, detail: 'The phone switches from Wi-Fi to cellular and the reply never arrives. The app times out and does not know if it paid.' },
+    { phase: 'Retry', from: 'client', to: 'api', label: 'retry POST same key k7f3', ms: 40, detail: 'After a backoff, the app retries with the identical key and body.' },
+    { from: 'api', to: 'keys', label: 'INSERT k7f3 → conflict', tone: 'warn', ms: 2, detail: 'The insert hits the unique constraint, so the API reads the existing row instead. It is completed and the body hash matches.' },
+    { from: 'keys', to: 'api', label: 'stored 201 + body', ms: 1, detail: 'The original response is loaded. The card processor is not called again.' },
+    { from: 'api', to: 'client', label: '201 Created, Idempotent-Replayed', tone: 'ok', ms: 40, state: { client: 'paid once' }, detail: 'The app gets the same answer as the first attempt. One charge, one order.' },
   ]}
 />
 
@@ -304,6 +304,22 @@ Kafka's "exactly-once semantics" is a real example: the **idempotent producer** 
 <Callout type="analogy">
 A **lift call button**: pressing it ten times does not send ten lifts. The first press registers the request, and every later press sees "already called" and does nothing. An idempotency key is the button's memory of that first press, and the TTL is how long the button stays lit.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A retry arrives with the same Idempotency-Key k7f3, but the body now says 75.00 USD instead of 50.00. What should the API do?"
+  options={['Replay the stored 201 for the 50.00 charge', 'Treat it as a new payment and charge 75.00', 'Reject it with an error, because the key was reused with a different request body', 'Refund the 50.00 and charge 75.00']}
+  answer={2}
+  explain="Storing a hash of the request with the key lets the server detect misuse. Silently replaying or re-charging would both hide a client bug that touches money."
+/>
+
+<Quiz
+  q="Why does the Payment API forward the same idempotency key to the card processor instead of relying only on its own table?"
+  options={['If the API crashes after the charge succeeds but before it saves the result, the retry would otherwise charge the card twice', 'Card processors reject requests without a key', 'It makes the charge faster', 'It lets the processor pick the currency']}
+  answer={0}
+  explain="Between the processor call and the UPDATE there is a window where the local row still says in_progress. Downstream idempotency closes that gap end to end."
+/>
 
 ## Interview questions
 

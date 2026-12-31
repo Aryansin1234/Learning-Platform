@@ -351,15 +351,15 @@ sequenceDiagram
     { id: 'idx', label: 'Search index', sub: 'via CDC', x: 90, y: 82, kind: 'cache' },
   ]}
   steps={[
-    { from: 'g1', to: 'res', label: 'POST reservation key=kA', detail: 'Guest A asks for the nights of the 10th to the 13th. Search showed the listing as available.' },
+    { phase: 'Race', from: 'g1', to: 'res', label: 'POST reservation key=kA', detail: 'Guest A asks for the nights of the 10th to the 13th. Search showed the listing as available.' },
     { from: 'g2', to: 'res', label: 'POST reservation key=kB', detail: 'At almost the same time, Guest B asks for the 12th to the 14th. The two stays overlap on the 12th and 13th.' },
-    { from: 'res', to: 'db', label: 'A: conditional update 4 nights', detail: 'A transaction updates the 10th to 13th in date order, only where booked plus blocked is below total. It locks those rows.' },
-    { from: 'res', to: 'db', label: 'B: waits on row lock for the 12th', tone: 'warn', detail: 'B updates the 12th first and blocks behind A, because A holds the lock. No deadlock, since both lock in ascending date order.' },
-    { from: 'db', to: 'res', label: 'A: 4 of 4 rows, COMMIT', tone: 'ok', detail: 'All four nights were free. A commits, inserting the PENDING_PAYMENT reservation and an outbox event.' },
-    { from: 'db', to: 'res', label: 'B: 0 rows for the 12th, ROLLBACK', tone: 'bad', detail: 'After A commits, B re-evaluates the condition on the 12th, which is now full. B rolls back and gets 409 DATES_UNAVAILABLE with suggestions.' },
-    { from: 'res', to: 'pay', label: 'authorize A, key R1001-auth', detail: 'A card authorization holds the funds. A retry with the same key cannot create a second hold.' },
-    { from: 'pay', to: 'res', label: 'authorized, CONFIRMED', tone: 'ok', detail: 'The reservation moves to CONFIRMED with a conditional update. Had the auth failed, the nights would be released.' },
-    { from: 'db', to: 'idx', label: 'CDC: L88 nights 10 to 13 taken', detail: 'Within seconds the search document is updated, so the listing drops out of searches for these dates.' },
+    { from: 'res', to: 'db', label: 'A: conditional update 4 nights', state: { db: 'A locks nights 10–13' }, detail: 'A transaction updates the 10th to 13th in date order, only where booked plus blocked is below total. It locks those rows.' },
+    { from: 'res', to: 'db', label: 'B: waits on row lock for the 12th', tone: 'warn', state: { g2: 'waiting on lock' }, detail: 'B updates the 12th first and blocks behind A, because A holds the lock. No deadlock, since both lock in ascending date order.' },
+    { phase: 'Commit', from: 'db', to: 'res', label: 'A: 4 of 4 rows, COMMIT', tone: 'ok', state: { db: '10–13 booked (A)', g1: 'PENDING_PAYMENT' }, detail: 'All four nights were free. A commits, inserting the PENDING_PAYMENT reservation and an outbox event.' },
+    { from: 'db', to: 'res', label: 'B: 0 rows for the 12th, ROLLBACK', tone: 'bad', state: { g2: '409 unavailable' }, detail: 'After A commits, B re-evaluates the condition on the 12th, which is now full. B rolls back and gets 409 DATES_UNAVAILABLE with suggestions.' },
+    { phase: 'Payment', from: 'res', to: 'pay', label: 'authorize A, key R1001-auth', detail: 'A card authorization holds the funds. A retry with the same key cannot create a second hold.' },
+    { from: 'pay', to: 'res', label: 'authorized, CONFIRMED', tone: 'ok', state: { g1: 'CONFIRMED' }, detail: 'The reservation moves to CONFIRMED with a conditional update. Had the auth failed, the nights would be released.' },
+    { phase: 'Index', from: 'db', to: 'idx', label: 'CDC: L88 nights 10 to 13 taken', state: { idx: 'L88 hidden 10–13' }, detail: 'Within seconds the search document is updated, so the listing drops out of searches for these dates.' },
   ]}
 />
 
@@ -465,6 +465,22 @@ See [Caching](#/data-storage/caching) and [Database sharding](#/data-storage/dat
 <Callout type="analogy">
 A **wall calendar with one box per night**, kept in the hotel office. Brochures in travel agencies (the search index) say which nights look free, but they are printed a little while ago. When a guest actually books, the clerk walks to the wall calendar and writes the name in every box of the stay, all at once, only if every box is empty (atomic conditional update). If two clerks reach the calendar together, one waits for the other's pen (row lock). A pencilled name is erased if the deposit does not arrive in time (hold expiry), and a fax from a partner agency saying a night is taken is copied onto the wall too (calendar sync).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Both booking transactions lock the per-night rows in ascending date order. What does that ordering buy you?"
+  options={['Faster index scans', 'Cheaper CDC events', 'Fairness, so the earlier request always wins', 'No deadlocks, because overlapping stays always wait on the same first row instead of holding each other’s rows']}
+  answer={3}
+  explain="Deadlocks need two transactions acquiring locks in opposite orders. A global ordering turns contention into simple waiting followed by a clean conflict."
+/>
+
+<Quiz
+  q="Inventory keeps one row per listing per night, for 7 million listings and a 2-year booking horizon. Roughly how many rows is that?"
+  options={['About 51 million', 'About 510 million', 'About 5.1 billion', 'About 51 billion']}
+  answer={2}
+  explain="7M × 730 nights is about 5.1 billion small rows, which is why the inventory is sharded by listing so each booking stays on one shard."
+/>
 
 ## Interview questions
 

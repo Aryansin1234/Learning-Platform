@@ -1,0 +1,300 @@
+export const meta = {
+  title: 'Processes, Threads & Scheduling',
+  summary: 'How the OS runs many things on a few CPUs: processes, threads, lightweight tasks, the Linux scheduler and container CPU limits.',
+  level: 'Core',
+  tags: ['process', 'thread', 'goroutine', 'virtual threads', 'context switch', 'CFS', 'EEVDF', 'cgroups', 'thread pool'],
+  order: 3,
+};
+
+<Callout type="tldr">
+A **process** is an isolated program with its own memory; a **thread** is a unit of execution sharing its process's memory; **goroutines and virtual threads** are much cheaper tasks multiplexed by a language runtime onto a few OS threads. The Linux **scheduler** (CFS, now EEVDF) decides which runnable thread gets a CPU, and in containers **cgroup CPU quotas** can pause your threads even when the machine is idle.
+</Callout>
+
+## Definition
+
+- **Process**: a running program with its own virtual address space, file descriptors, credentials and at least one thread. Created with `fork()` / `exec()` or `clone()` on Linux.
+- **Thread**: an independent flow of execution (its own stack, registers and program counter) inside a process. Threads share heap, code and open files. On Linux a thread is a task created with `clone()` sharing the address space; the kernel schedules threads, not processes.
+- **User-space (green) threads**: tasks scheduled by a language runtime rather than the kernel. Go goroutines, Java virtual threads (JDK 21), Erlang processes, Kotlin coroutines and Rust async tasks are all variations.
+- **Scheduler**: the kernel component that picks which runnable thread runs on each CPU, and for how long.
+
+```mermaid
+%% Every thread moves through these states; the scheduler only picks among Ready ones
+stateDiagram-v2
+  [*] --> Ready: created
+  Ready --> Running: scheduler picks it
+  Running --> Ready: time slice used or preempted
+  Running --> Blocked: waits for I/O, lock or sleep
+  Blocked --> Ready: I/O done or lock released
+  Running --> Zombie: exit()
+  Zombie --> [*]: parent calls wait()
+```
+
+## Why it matters
+
+- **Concurrency model drives capacity.** A thread-per-request server with 200 threads can only have 200 requests in flight; an event loop or virtual threads can hold 100,000.
+- **Context switches are not free.** Each one costs microseconds of direct work plus cache and TLB pollution. Thousands of busy threads on 8 cores waste real CPU.
+- **Containers change the maths.** A pod with a 2-CPU limit on a 64-core node still sees 64 CPUs; runtimes that size thread pools from the core count will over-subscribe and get **throttled**, inflating p99 latency.
+- **Isolation and failure domains.** A crashing process does not take down its neighbours; a crashing thread usually takes down its whole process.
+
+## How it works
+
+### Process vs thread vs lightweight task
+
+| | Process | OS thread | Goroutine / virtual thread |
+| --- | --- | --- | --- |
+| Memory | Own address space | Shared with process | Shared with process |
+| Scheduled by | Kernel | Kernel | Language runtime onto OS threads |
+| Creation cost | ~100 µs–1 ms (`fork` + `exec`) | ~10–20 µs | ~1 µs or less |
+| Stack | Per thread | Fixed, 8 MB virtual default on Linux, 1 MB in Java | Starts tiny (2 KB in Go), grows on demand |
+| Switch cost | Highest (TLB flush unless PCID) | ~1–5 µs direct, more with cache misses | ~100–200 ns, no kernel entry |
+| Practical count per host | Hundreds to thousands | Thousands to tens of thousands | Millions |
+| Failure isolation | Strong | Weak | Weak |
+
+### Context switches
+
+A context switch saves one thread's registers and kernel state and restores another's. It happens when a thread blocks (I/O, lock, sleep), its time slice ends, or a higher-priority thread wakes.
+
+<Steps items={[
+  { title: 'Trap into the kernel', detail: 'A timer interrupt, system call or page fault enters kernel mode.' },
+  { title: 'Save state', detail: 'Registers, stack pointer and FPU state of the current thread are stored in its task struct.' },
+  { title: 'Pick next', detail: 'The scheduler chooses the next runnable thread for this CPU from its run queue.' },
+  { title: 'Switch address space if needed', detail: 'Moving to a different process loads a new page table root (CR3 on x86). PCID avoids a full TLB flush.' },
+  { title: 'Restore and return', detail: 'The new thread’s registers are loaded and it resumes in user space, often with cold caches.' },
+]} />
+
+The **voluntary** switches (thread blocked) are normal; many **involuntary** switches (preempted while runnable) mean CPU contention. Check with `pidstat -w 1` or `/proc/PID/status`.
+
+```bash
+pidstat -w -p 1234 1                 # cswch/s (voluntary) and nvcswch/s (involuntary)
+grep ctxt_switches /proc/1234/status # lifetime counts for the main thread
+vmstat 1                             # cs column: system-wide switches per second
+ps -eLf | wc -l                      # total threads on the host
+```
+
+### The Linux scheduler: CFS to EEVDF
+
+**CFS** (Completely Fair Scheduler, Linux 2.6.23, 2007) gave each runnable thread a **virtual runtime** and always ran the one with the smallest, kept in a red-black tree. Nice values weight how fast vruntime grows.
+
+**EEVDF** (Earliest Eligible Virtual Deadline First) replaced CFS's core in **Linux 6.6 (October 2023)**. It keeps fairness but gives each task a **virtual deadline** based on its requested slice, so latency-sensitive tasks with short slices get to run sooner without heuristics. Since 6.12 (2024), **sched_ext** also lets you load whole scheduling policies as eBPF programs (Meta and Google use it for experiments and game-like latency targets).
+
+Other scheduling classes sit above the fair class: `SCHED_FIFO` and `SCHED_RR` real-time, and `SCHED_DEADLINE`. Use them sparingly; a runaway real-time thread can starve the box.
+
+### Runtime schedulers: M:N threading
+
+```mermaid
+%% Go's G-M-P model: many goroutines, a few OS threads, one P per usable CPU
+flowchart TB
+  subgraph Runtime ["Go runtime"]
+    G1((G)) & G2((G)) & G3((G)) --> P1["P1 local run queue"]
+    G4((G)) & G5((G)) --> P2["P2 local run queue"]
+    GQ["Global run queue"] -.-> P1
+    GQ -.-> P2
+  end
+  P1 --> M1["M1 OS thread"]
+  P2 --> M2["M2 OS thread"]
+  M1 --> CPU1["CPU core"]
+  M2 --> CPU2["CPU core"]
+  NP["Netpoller (epoll)"] -.->|ready goroutines| GQ
+```
+
+- **Go**: goroutines (G) run on OS threads (M) through processors (P), one P per `GOMAXPROCS`. Blocking I/O parks the goroutine and the netpoller wakes it; idle Ps steal work. Since Go 1.25 (August 2025), `GOMAXPROCS` respects the container's cgroup CPU limit by default.
+- **Java virtual threads** (JDK 21, 2023): a virtual thread mounts on a carrier thread from a ForkJoinPool and unmounts when it blocks on I/O. JDK 24 (JEP 491) removed most pinning when blocking inside `synchronized`.
+- **Node.js**: one JavaScript thread runs an event loop; libuv's thread pool (default 4, `UV_THREADPOOL_SIZE`) handles file I/O, DNS and crypto.
+- **Python**: the GIL lets only one thread run Python bytecode at a time. A free-threaded build became officially supported in Python 3.14 (2025), but most production code still scales with processes (Gunicorn workers) or asyncio.
+
+### cgroups and CPU throttling in containers
+
+Kubernetes translates container CPU settings into cgroup v2 controls:
+
+- `requests.cpu` → `cpu.weight`: a relative share under contention. Guarantees a minimum, never caps.
+- `limits.cpu` → `cpu.max` as `quota period`, for example `200000 100000` = 200 ms of CPU every 100 ms = 2 CPUs.
+
+The quota is shared across **all threads** in the container. A process with 16 busy threads on a 2-CPU limit burns 200 ms of quota in about 12.5 ms of wall time and then is **frozen for the remaining 87.5 ms** of the period. Average CPU looks fine at 50%; p99 latency jumps by tens of milliseconds.
+
+```bash
+cat /sys/fs/cgroup/cpu.max        # e.g. "200000 100000"
+cat /sys/fs/cgroup/cpu.stat       # nr_periods, nr_throttled, throttled_usec
+# Prometheus: rate(container_cpu_cfs_throttled_periods_total[5m])
+#           / rate(container_cpu_cfs_periods_total[5m])
+```
+
+<Walkthrough
+  title="Why a half-idle pod still gets throttled"
+  height={340}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'p99 SLO 100 ms', x: 10, y: 50, kind: 'client' },
+    { id: 'pool', label: 'Java service', sub: '200-thread pool', x: 40, y: 50, kind: 'service' },
+    { id: 'sched', label: 'Kernel scheduler', sub: 'EEVDF', x: 75, y: 18, kind: 'worker' },
+    { id: 'cg', label: 'cgroup cpu.max', sub: 'limit 2 CPU', x: 75, y: 82, kind: 'edge' },
+  ]}
+  steps={[
+    { phase: 'Burst', from: 'client', to: 'pool', label: 'burst: 40 × GET /report', detail: 'A burst of CPU-heavy requests arrives at once.' },
+    { from: 'pool', to: 'pool', label: 'assign 40 worker threads', state: { pool: '40 threads busy' }, detail: 'The pool has plenty of threads, so all 40 requests start immediately.' },
+    { phase: 'Quota burn', from: 'pool', to: 'sched', label: '40 runnable threads', state: { sched: '32 threads on CPU' }, detail: 'The node has 32 idle cores, so the scheduler runs many threads in parallel.' },
+    { from: 'sched', to: 'cg', label: 'charge CPU time to quota', state: { cg: '200 ms used in ~6 ms' }, detail: '32 threads in parallel use the 200 ms quota for this 100 ms period in about 6 ms.' },
+    { phase: 'Throttled', from: 'cg', to: 'sched', label: 'quota spent: throttle 94 ms', tone: 'bad', state: { cg: 'throttled 94 ms', sched: 'all threads paused' }, detail: 'Every thread in the container is paused until the next period starts, even though the node is idle.' },
+    { from: 'sched', to: 'pool', label: 'resume next period', tone: 'warn', state: { cg: 'new period, 200 ms', sched: '32 threads on CPU' }, detail: 'Work resumes, burns quota again and stalls again. Each request takes several periods.' },
+    { from: 'pool', to: 'client', label: '200 OK after 310 ms', tone: 'bad', state: { client: 'p99 310 ms', pool: null }, detail: 'Average CPU use was under the limit, yet p99 latency tripled. `nr_throttled` shows the cause.' },
+  ]}
+/>
+
+### Sizing thread pools
+
+Two formulas cover most cases:
+
+- **Little's Law**: threads needed = throughput × time each request holds a thread. 500 requests/s × 0.2 s = 100 threads.
+- **CPU-bound vs I/O-bound** (Goetz): threads = cores × target utilisation × (1 + wait time / compute time). With 4 cores, 50 ms waiting and 5 ms computing per request: 4 × 1 × 11 = 44 threads.
+
+| Workload | Starting pool size | Notes |
+| --- | --- | --- |
+| Pure CPU (image resize, compression) | Number of usable cores | More threads only add switching |
+| Mixed web handlers | Little's Law from measured latency | Bound it, then load test |
+| Blocking I/O fan-out | Large, or use virtual threads / async | Watch downstream limits, not just CPU |
+| Database connection pool | Small: about cores × 2 + disks on the DB side | HikariCP guidance; more connections slow the DB |
+
+Always bound pools and their queues. An unbounded queue turns overload into unbounded latency and memory growth; a bounded one lets you shed load with fast errors.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'PID / TID', def: 'Process and thread IDs. On Linux every thread has a TID; the PID is the thread-group leader’s TID.' },
+  { term: 'Run queue', def: 'Per-CPU set of runnable threads waiting for that CPU. Long queues mean CPU saturation.' },
+  { term: 'Load average', def: 'Average runnable plus uninterruptible (D state) threads over 1, 5, 15 minutes. Includes disk waits on Linux.' },
+  { term: 'Preemption', def: 'The kernel interrupting a running thread to run another. Since 6.x kernels can be fully preemptible via PREEMPT_DYNAMIC.' },
+  { term: 'Nice value', def: 'Priority hint from -20 (greedy) to 19 (polite) that weights fair scheduling.' },
+  { term: 'CPU affinity', def: 'Restricting a thread to certain cores (taskset, cpusets) to keep caches warm or isolate noisy work.' },
+  { term: 'cgroup', def: 'Kernel control group that limits and accounts CPU, memory and I/O for a set of processes. The basis of containers.' },
+  { term: 'Throttling', def: 'cgroup pausing all tasks in a group after its CPU quota for the period is used up.' },
+  { term: 'Carrier thread', def: 'OS thread on which a Java virtual thread is mounted while it runs.' },
+  { term: 'Work stealing', def: 'Idle workers take tasks from busy workers’ queues. Used by Go, ForkJoinPool, Tokio.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '~1–5 µs', label: 'Direct cost of an OS thread context switch' },
+  { value: '~2 KB', label: 'Initial goroutine stack' },
+  { value: '8 MB', label: 'Default Linux thread stack reservation (virtual)' },
+  { value: '100 ms', label: 'Default CFS quota period in cgroups' },
+  { value: '4', label: 'Default libuv thread pool size in Node.js' },
+  { value: '6.6', label: 'Linux version where EEVDF replaced CFS (2023)' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Processes give strong isolation and simple crash containment',
+    'OS threads use all cores with shared memory and simple blocking code',
+    'Goroutines and virtual threads allow millions of concurrent tasks with blocking-style code',
+    'cgroups give fair, enforceable sharing of CPU between tenants',
+  ]}
+  cons={[
+    'Processes are expensive to create and need IPC to share data',
+    'Threads share memory, so races, deadlocks and lock contention appear',
+    'Runtime schedulers hide blocking; a CPU-heavy or pinned task can starve its carrier threads',
+    'CPU limits cause throttling and tail latency even on idle nodes',
+  ]}
+/>
+
+## Best practices
+
+- **Make runtimes container-aware.** Use Go 1.25+ (or `automaxprocs`), JDK 11+ with container support, and set `UV_THREADPOOL_SIZE` or worker counts from the CPU limit, not host cores.
+- **Prefer CPU requests over CPU limits** for latency-sensitive services, or set limits generously and alert on throttled periods above a few percent. Many platform teams drop CPU limits entirely and keep memory limits.
+- **Bound every pool and queue**; derive sizes from Little's Law and load tests, and reject early when full.
+- **Do not block event loops or carrier threads** with CPU-heavy work; offload to a dedicated pool.
+- **Use virtual threads or async** for high fan-out I/O services instead of giant OS thread pools.
+- **Pin and isolate** only when measured: `isolcpus`, cpusets and CPU Manager static policy in Kubernetes help latency-critical workloads like trading or packet processing.
+- **Watch** run-queue length (`vmstat` r column), involuntary switches, `nr_throttled`, and PSI (`/proc/pressure/cpu`).
+
+## Real-world examples
+
+<Callout type="example">
+- **Nginx and Postgres** use process models: Nginx one worker per core, Postgres one backend process per connection (which is why PgBouncer exists).
+- **Chrome** runs each site in its own process for security isolation (Site Isolation).
+- **Netflix, Datadog and others** published postmortems where CPU limits caused heavy throttling and high p99 despite low average CPU; removing limits or raising them fixed it.
+- **Uber** built `automaxprocs` for Go because `GOMAXPROCS` defaulted to host cores in containers, causing throttling.
+- **LinkedIn and others** moved Java services to virtual threads in JDK 21+ to replace large blocking thread pools.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2007', title: 'CFS', detail: 'Completely Fair Scheduler lands in Linux 2.6.23.' },
+  { when: '2016', title: 'cgroup v2', detail: 'Unified hierarchy in Linux 4.5; now the default in modern distros and Kubernetes.' },
+  { when: '2023', title: 'EEVDF and virtual threads', detail: 'EEVDF in Linux 6.6; Java 21 ships virtual threads as final.' },
+  { when: '2024', title: 'sched_ext', detail: 'Pluggable eBPF schedulers merged in Linux 6.12.' },
+  { when: '2025', title: 'Container-aware Go, free-threaded Python', detail: 'Go 1.25 honours cgroup CPU limits; Python 3.14 supports a no-GIL build.' },
+]} />
+
+<Callout type="trend">
+- **In-place pod resize** (Kubernetes, beta in 1.33) lets you change CPU and memory without restarting a pod, making vertical autoscaling less disruptive.
+- **sched_ext** schedulers like `scx_rusty` and `scx_lavd` are used to tune for specific workloads, from gaming to large server fleets.
+- **Structured concurrency** (Java preview APIs, Kotlin, Swift, Python TaskGroups) is becoming the default way to manage many lightweight tasks safely.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Thread per request', tagline: 'Simple blocking code', points: ['One OS thread holds each request', 'Easy to debug and profile', 'Memory and switches limit concurrency to thousands', 'Classic Tomcat, Spring MVC, Rails'] },
+  { title: 'Event loop / async', tagline: 'Few threads, many sockets', points: ['Non-blocking I/O with callbacks or async/await', 'Huge concurrency, low memory', 'One blocking call stalls everything', 'Node.js, Nginx, Netty, Python asyncio'] },
+  { title: 'Virtual threads / goroutines', tagline: 'Blocking code, async scale', points: ['Runtime parks tasks on I/O', 'Millions of tasks with readable code', 'Watch pinning and CPU-heavy tasks', 'Go, Java 21+, Erlang'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **process** is a restaurant kitchen with its own pantry. **Threads** are cooks in that kitchen sharing the pantry, so they must not grab the same knife at once. **Goroutines** are order tickets; a few cooks juggle hundreds of them, setting one aside while the oven heats. The **scheduler** is the head chef deciding who uses which stove next. A **CPU limit** is the landlord cutting the gas after you use your hourly allowance, even if other kitchens in the building are empty.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A container’s cgroup v2 file `cpu.max` contains `200000 100000`. What does that mean?"
+  options={['Each thread may use at most 2 cores', 'The container is pinned to cores 0 and 1', 'The container may use 200 ms of CPU time per 100 ms period, summed over all its threads', 'Two cores are reserved for the container on the node']}
+  answer={2}
+  explain="cpu.max is a quota and period in microseconds. It caps total CPU time per period, it does not pin or reserve cores, so a burst of many threads can exhaust it early."
+/>
+
+<Quiz
+  q="Why is locking an uncontended mutex on Linux cheap, often tens of nanoseconds?"
+  options={['The kernel caches mutex ownership per process', 'A futex does an atomic compare-and-swap in user space and only enters the kernel when there is contention', 'Mutexes are implemented as hardware spinlocks', 'The scheduler skips context switches between threads of the same process']}
+  answer={1}
+  explain="Futexes keep the fast path entirely in user space. The expensive syscall, sleep and wake-up only happen when another thread already holds the lock."
+/>
+
+## Interview questions
+
+<QA q="What is the difference between a process and a thread?">
+A process has its own virtual address space, file descriptors and security context; threads within it share all of that but have their own stack, registers and thread-local storage. Processes are isolated (a crash or memory corruption stays inside) but expensive to create and need IPC to communicate. Threads are cheaper and communicate through shared memory, which brings races and the need for locks. On Linux both are tasks created by `clone()` with different sharing flags.
+</QA>
+
+<QA q="What happens during a context switch and why is it expensive?">
+The kernel saves the current thread's registers and state, picks the next thread, switches the page table root if it belongs to another process, and restores the new thread's state. The direct cost is about 1–5 µs, but the bigger cost is indirect: cold CPU caches, TLB misses and branch predictor state. Thousands of switches per second per core are fine; hundreds of thousands mean too many runnable threads or lock contention.
+</QA>
+
+<QA q="How do goroutines or Java virtual threads achieve high concurrency?">
+They are scheduled by the language runtime, not the kernel. Each starts with a tiny, growable stack (2 KB in Go) instead of a fixed multi-megabyte one, and switching between them is a function-call-level operation in user space. When one blocks on network I/O, the runtime parks it and registers the socket with epoll, freeing the OS thread to run another task. So a handful of OS threads (one per core) can serve millions of tasks with blocking-style code.
+</QA>
+
+<QA q="Why does a container show CPU throttling when the node is mostly idle?">
+CPU limits become a CFS quota: for example 200 ms of CPU time every 100 ms period for a 2-CPU limit. The quota is consumed by all threads together. A multi-threaded burst can use the whole quota in a few milliseconds of wall time, and then every thread in the container is paused until the next period, regardless of free cores on the node. The fix is right-sizing threads to the limit, raising or removing CPU limits, and monitoring `nr_throttled` / `container_cpu_cfs_throttled_periods_total`.
+</QA>
+
+<QA q="How would you size a thread pool for a service that calls a slow downstream API?">
+Use **Little's Law**: concurrency = arrival rate × time held. At 1,000 requests/s and 150 ms per downstream call, about 150 threads are busy on average, so start around 200 with headroom and a bounded queue. Also cap concurrency to what the **downstream** can handle (bulkhead), add timeouts so threads are not held forever, and consider virtual threads or async I/O so waiting does not consume an OS thread at all.
+</QA>
+
+<QA q="What changed with EEVDF compared to CFS?">
+CFS picked the task with the lowest virtual runtime and used heuristics (wakeup preemption, sleeper credit) to keep interactive tasks responsive. EEVDF, the default since Linux 6.6, still tracks fair share via lag, but each task also gets a **virtual deadline** derived from its time slice. The scheduler runs the eligible task with the earliest deadline, so tasks requesting shorter slices get lower latency in a principled way, and many CFS heuristics were removed.
+</QA>
+
+<QA q="Why is load average not the same as CPU utilisation?">
+Load average counts threads that are **runnable or in uninterruptible sleep** (usually waiting on disk or NFS), averaged over 1, 5 and 15 minutes. CPU utilisation is the fraction of time cores were busy. A load of 16 on 16 cores might be fully used CPUs, or idle CPUs with 16 threads stuck on a slow disk. Compare load to core count, then check `vmstat` (r vs b columns), `mpstat` and PSI to tell CPU pressure from I/O waits.
+</QA>
+
+<QA q="When would you choose multiple processes over multiple threads?">
+When you need **isolation** (untrusted code, plugins, browser tabs), **fault containment** (one crash should not kill everything), to escape a global lock (Python's GIL, Node's single thread via cluster mode), or to use different privileges per component. Prefer threads or lightweight tasks when components need fast shared-memory communication and you can manage synchronisation.
+</QA>
+
+<Callout type="key">
+Processes isolate, threads share, lightweight tasks multiply. The **scheduler** gives fair CPU time to runnable threads, and in containers **cgroup quotas** can throttle you on an idle node. Size pools with **Little's Law**, make runtimes container-aware, and watch run-queue length and throttling, not just average CPU.
+</Callout>

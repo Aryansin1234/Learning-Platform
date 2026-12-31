@@ -144,16 +144,16 @@ In Prometheus the fast-burn rule looks like this (tools such as Sloth and Pyrra 
     { id: 'board', label: 'SLO review', sub: 'eng + product', x: 10, y: 55, kind: 'user' },
   ]}
   steps={[
-    { from: 'cd', to: 'api', label: 'sync v2.14.0 (100% rollout)', detail: 'A release goes to all pods at once. It contains a bug that makes about 3% of payment calls return 500.' },
-    { from: 'api', to: 'prom', label: '5xx ratio 3% (SLO 99.9%)', tone: 'bad', detail: 'Prometheus scrapes request counters. The error ratio is 30 times the allowed 0.1%, a burn rate of 30.' },
-    { from: 'prom', to: 'prom', label: '1h and 5m burn > 14.4', tone: 'warn', detail: 'After a few minutes both the 1 hour and 5 minute windows cross 14.4, so the fast-burn rule fires. About 2% of the month is already gone.' },
+    { phase: 'Bad deploy', from: 'cd', to: 'api', label: 'sync v2.14.0 (100% rollout)', state: { api: 'v2.14.0 · 100%' }, detail: 'A release goes to all pods at once. It contains a bug that makes about 3% of payment calls return 500.' },
+    { from: 'api', to: 'prom', label: '5xx ratio 3% (SLO 99.9%)', tone: 'bad', state: { prom: 'burn rate 30' }, detail: 'Prometheus scrapes request counters. The error ratio is 30 times the allowed 0.1%, a burn rate of 30.' },
+    { phase: 'Alerting', from: 'prom', to: 'prom', label: '1h and 5m burn > 14.4', tone: 'warn', state: { prom: '~2% of budget spent' }, detail: 'The 5 minute window crosses 14.4 almost at once. After about half an hour the 1 hour average also crosses it, so the fast-burn rule fires. About 2% of the month’s budget is already gone.' },
     { from: 'prom', to: 'am', label: 'alert CheckoutFastBurn', detail: 'The firing alert goes to Alertmanager, which groups it and routes severity=page to the checkout team.' },
     { from: 'am', to: 'pd', label: 'create incident (high urgency)', detail: 'PagerDuty opens an incident and starts the escalation policy.' },
-    { from: 'pd', to: 'eng', label: 'phone + push: page', detail: 'The primary on-call is paged. The alert links to the SLO dashboard and the runbook.' },
-    { from: 'eng', to: 'cd', label: 'rollback to v2.13.2', detail: 'The dashboard shows the error jump lines up with the deploy. Roll back first, debug later.' },
-    { from: 'api', to: 'prom', label: '5xx ratio 0.02%', tone: 'ok', detail: 'Errors drop. The 5 minute window falls below the threshold, so the alert resolves quickly even though the 1 hour window is still high.' },
-    { from: 'eng', to: 'board', label: 'budget used: 35% in 40 min', detail: 'The incident spent a third of the 30 day budget. The postmortem is attached to the SLO review.' },
-    { from: 'board', to: 'cd', label: 'policy: canary required, freeze', tone: 'warn', detail: 'Per the budget policy, risky launches pause if the budget runs out, and this service must use canary rollouts from now on.' },
+    { from: 'pd', to: 'eng', label: 'phone + push: page', state: { eng: 'paged' }, detail: 'The primary on-call is paged. The alert links to the SLO dashboard and the runbook.' },
+    { phase: 'Recovery', from: 'eng', to: 'cd', label: 'rollback to v2.13.2', state: { api: 'v2.13.2' }, detail: 'The dashboard shows the error jump lines up with the deploy. Roll back first, debug later.' },
+    { from: 'api', to: 'prom', label: '5xx ratio 0.02%', tone: 'ok', state: { prom: 'alert resolved' }, detail: 'Errors drop. The 5 minute window falls below the threshold, so the alert resolves quickly even though the 1 hour window is still high.' },
+    { phase: 'Policy', from: 'eng', to: 'board', label: 'budget used: ~3% in 40 min', state: { board: '~3% budget used' }, detail: 'Forty minutes at burn rate 30 spent about 3% of the 30 day budget. The postmortem is attached to the SLO review.' },
+    { from: 'board', to: 'cd', label: 'policy: canary required, freeze', tone: 'warn', state: { cd: 'canary required' }, detail: 'Per the budget policy, risky launches pause if the budget runs out, and this service must use canary rollouts from now on.' },
   ]}
 />
 
@@ -241,6 +241,22 @@ stateDiagram-v2
 <Callout type="analogy">
 A **monthly phone data plan**. The SLO is the plan size, the error budget is the data you can use, and burn rate is how fast you are using it. Streaming 4K video on day 2 (a bad deploy) means a text warning (fast-burn page). Once the data is gone, you stop streaming (release freeze) until next cycle. The SLA is what the carrier refunds you if the network itself was down.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An SLO is 99.9% over 30 days. Errors run at 0.5% for 6 hours. Roughly how much of the error budget is spent?"
+  options={['About 4%', 'About 25%', 'About 50%', 'About 0.5%']}
+  answer={0}
+  explain="0.5% errors against an allowed 0.1% is burn rate 5. Six hours at burn 5 equals 30 budget-hours out of 720, about 4%."
+/>
+
+<Quiz
+  q="On day 25 a team still has 60% of its monthly error budget left. What is the most reasonable use of it?"
+  options={['Freeze deploys to protect the remaining budget', 'Carry the unused budget into next month', 'Tighten the SLO to 99.99% right away', 'Spend it: ship riskier changes or run planned experiments, since spare budget is room for velocity']}
+  answer={3}
+  explain="The budget exists to balance reliability against change. Hoarding it slows delivery for no user benefit; consistently large leftovers may later justify a stricter SLO."
+/>
 
 ## Interview questions
 

@@ -146,15 +146,15 @@ flowchart LR
     { id: 'l1', label: 'L1 SSTables', sub: 'non-overlapping', x: 86, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'db', label: 'Put(user:42, profile_v2)', detail: 'The application writes a key. It is an overwrite, but the engine never looks up or modifies the old value.' },
-    { from: 'db', to: 'wal', label: 'append WriteBatch record', detail: 'The record goes to the end of the WAL. With WriteOptions.sync = true it is fsynced before returning; the default only hands it to the OS, trading a little durability for speed.' },
-    { from: 'db', to: 'mem', label: 'insert into skiplist', detail: 'The key is placed in sorted order in the active memtable. Readers see it immediately.' },
+    { phase: 'Write', from: 'client', to: 'db', label: 'Put(user:42, profile_v2)', detail: 'The application writes a key. It is an overwrite, but the engine never looks up or modifies the old value.' },
+    { from: 'db', to: 'wal', label: 'append WriteBatch record', state: { wal: 'record appended' }, detail: 'The record goes to the end of the WAL. With WriteOptions.sync = true it is fsynced before returning; the default only hands it to the OS, trading a little durability for speed.' },
+    { from: 'db', to: 'mem', label: 'insert into skiplist', state: { mem: 'user:42 = v2' }, detail: 'The key is placed in sorted order in the active memtable. Readers see it immediately.' },
     { from: 'db', to: 'client', label: 'Status::OK()', tone: 'ok', detail: 'The write is acknowledged after one sequential append and one in-memory insert, which is why LSM writes are fast.' },
-    { from: 'mem', to: 'mem', label: 'reaches 64 MB → immutable', tone: 'warn', detail: 'When the memtable hits write_buffer_size it is frozen. A fresh memtable and a new WAL file take new writes without pausing.' },
-    { from: 'mem', to: 'l0', label: 'flush → 000123.sst', detail: 'A background thread writes the frozen memtable as one sorted SSTable with index blocks and a bloom filter. L0 files may overlap each other in key range.' },
-    { from: 'db', to: 'wal', label: 'delete 000122.log', detail: 'Everything in that WAL is now safely in an SSTable, so the log file is no longer needed for recovery.' },
-    { from: 'l0', to: 'l1', label: 'compaction: merge L0 + overlapping L1', detail: 'Leveled compaction merge-sorts the L0 files with the L1 files whose ranges overlap. Only the newest version of user:42 survives; older versions and tombstoned keys are dropped.' },
-    { from: 'l1', to: 'l1', label: 'install new files, drop inputs', tone: 'ok', detail: 'The new SSTables are recorded in the MANIFEST and the input files are deleted. Each level is about 10 times larger than the one above it.' },
+    { phase: 'Flush', from: 'mem', to: 'mem', label: 'reaches 64 MB → immutable', tone: 'warn', state: { mem: 'frozen at 64 MB' }, detail: 'When the memtable hits write_buffer_size it is frozen. A fresh memtable and a new WAL file take new writes without pausing.' },
+    { from: 'mem', to: 'l0', label: 'flush → 000123.sst', state: { mem: 'fresh memtable', l0: 'user:42 = v2 on disk' }, detail: 'A background thread writes the frozen memtable as one sorted SSTable with index blocks and a bloom filter. L0 files may overlap each other in key range.' },
+    { from: 'db', to: 'wal', label: 'delete 000122.log', state: { wal: '000122.log deleted' }, detail: 'Everything in that WAL is now safely in an SSTable, so the log file is no longer needed for recovery.' },
+    { phase: 'Compaction', from: 'l0', to: 'l1', label: 'compaction: merge L0 + overlapping L1', state: { l1: 'merging' }, detail: 'Leveled compaction merge-sorts the L0 files with the L1 files whose ranges overlap. Only the newest version of user:42 survives; older versions and tombstoned keys are dropped.' },
+    { from: 'l1', to: 'l1', label: 'install new files, drop inputs', tone: 'ok', state: { l1: 'only user:42 = v2', l0: null }, detail: 'The new SSTables are recorded in the MANIFEST and the input files are deleted. Each level is about 10 times larger than the one above it.' },
   ]}
 />
 
@@ -258,6 +258,22 @@ The **RUM conjecture** says you can optimise at most two of read, update and mem
 <Callout type="analogy">
 A **B+tree** is a carefully ordered **filing cabinet**: to change a document you open the right drawer and edit it in place, and when a drawer overflows you split it into two. An **LSM tree** is an **inbox plus a sorting room**: new papers are dropped in a tray instantly (memtable), the tray is bundled into a sorted folder when full (SSTable), and at night clerks merge folders and throw away outdated copies (compaction). The **WAL** is the receipt book you write in first, so nothing is lost if the lights go out.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An application deletes user:42 in RocksDB. What happens on disk right away?"
+  options={['The key is erased in place from every SSTable that holds it', 'A tombstone record is written; the old value’s space is reclaimed only when compaction drops it', 'The SSTable containing the key is rewritten synchronously', 'The memtable is flushed immediately']}
+  answer={1}
+  explain="SSTables are immutable, so a delete is just another write. Until compaction merges the tombstone with older versions, reads must skip them and the space stays used."
+/>
+
+<Quiz
+  q="Why does leveled compaction usually need less disk space than size-tiered compaction for the same data?"
+  options={['Leveled compaction compresses blocks more aggressively', 'Size-tiered compaction never removes tombstones', 'Leveled compaction does not build bloom filters', 'Each level holds one sorted run, so obsolete copies are about 10% of data, while size-tiered can briefly need about twice the space']}
+  answer={3}
+  explain="With a fanout of 10, most data sits in the last level with few stale duplicates above it. Size-tiered merges whole runs of similar size, keeping several versions around and needing room for the merge output."
+/>
 
 ## Interview questions
 

@@ -224,16 +224,16 @@ Step through a delivery to a failing endpoint, from fan-out to circuit breaker a
     { id: 'epb', label: 'Endpoint B', sub: 'returning 503', x: 92, y: 80, kind: 'external' },
   ]}
   steps={[
-    { from: 'bus', to: 'fan', label: 'invoice.paid evt_9f2', detail: 'The billing service wrote the event through its outbox. Fan-out consumes it from Kafka.' },
-    { from: 'fan', to: 'sch', label: '2 messages: A and B', detail: 'Two endpoints of this tenant subscribe to invoice.paid. Fan-out stores the payload once and enqueues one message per endpoint in their own lanes.' },
-    { from: 'sch', to: 'wrk', label: 'dispatch A and B', detail: 'The fair scheduler hands both messages to workers. Each endpoint is under its concurrency cap.' },
+    { phase: 'Fan-out', from: 'bus', to: 'fan', label: 'invoice.paid evt_9f2', detail: 'The billing service wrote the event through its outbox. Fan-out consumes it from Kafka.' },
+    { from: 'fan', to: 'sch', label: '2 messages: A and B', state: { sch: 'A, B queued' }, detail: 'Two endpoints of this tenant subscribe to invoice.paid. Fan-out stores the payload once and enqueues one message per endpoint in their own lanes.' },
+    { phase: 'Delivery', from: 'sch', to: 'wrk', label: 'dispatch A and B', detail: 'The fair scheduler hands both messages to workers. Each endpoint is under its concurrency cap.' },
     { from: 'wrk', to: 'eg', label: 'POST signed, webhook-id evt_9f2', detail: 'The worker signs the body with each endpoint secret and sends both requests through the egress proxy, which resolves DNS, rejects private IPs and uses the published static egress addresses.' },
-    { from: 'eg', to: 'epa', label: '200 OK in 180 ms', tone: 'ok', detail: 'Endpoint A succeeds. The attempt is logged and the message is marked delivered.' },
-    { from: 'eg', to: 'epb', label: '503 after 2 s', tone: 'bad', detail: 'Endpoint B is down for a deploy. The attempt is logged with the status and a truncated response body.' },
-    { from: 'wrk', to: 'sch', label: 'retry B in about 5 s plus jitter', tone: 'warn', detail: 'The message goes into the delay structure, not back to the head of a shared queue, so Endpoint A and other tenants are not affected.' },
-    { from: 'sch', to: 'sch', label: 'breaker open for B', tone: 'warn', detail: 'After many consecutive failures on B across thousands of messages, the breaker opens. New messages for B are paused instead of burning worker slots.' },
-    { from: 'sch', to: 'wrk', label: 'half-open probe to B', detail: 'Minutes later the scheduler sends one probe. B is back and returns 200.' },
-    { from: 'wrk', to: 'epb', label: 'drain backlog, ramp up', tone: 'ok', detail: 'The breaker closes and paused messages drain with gradually increasing concurrency so the recovering endpoint is not flooded. Receivers dedupe by webhook-id if a message arrives twice.' },
+    { from: 'eg', to: 'epa', label: '200 OK in 180 ms', tone: 'ok', state: { epa: 'delivered' }, detail: 'Endpoint A succeeds. The attempt is logged and the message is marked delivered.' },
+    { from: 'eg', to: 'epb', label: '503 after 2 s', tone: 'bad', state: { epb: '503, attempt 1' }, detail: 'Endpoint B is down for a deploy. The attempt is logged with the status and a truncated response body.' },
+    { phase: 'Retries', from: 'wrk', to: 'sch', label: 'retry B in about 5 s plus jitter', tone: 'warn', state: { sch: 'B: retry in ~5 s' }, detail: 'The message goes into the delay structure, not back to the head of a shared queue, so Endpoint A and other tenants are not affected.' },
+    { from: 'sch', to: 'sch', label: 'breaker open for B', tone: 'warn', state: { sch: 'breaker B: open' }, detail: 'After many consecutive failures on B across thousands of messages, the breaker opens. New messages for B are paused instead of burning worker slots.' },
+    { phase: 'Recovery', from: 'sch', to: 'wrk', label: 'half-open probe to B', state: { sch: 'breaker B: half-open' }, detail: 'Minutes later the scheduler sends one probe. B is back and returns 200.' },
+    { from: 'wrk', to: 'epb', label: 'drain backlog, ramp up', tone: 'ok', state: { sch: 'breaker B: closed', epb: 'backlog draining' }, detail: 'The breaker closes and paused messages drain with gradually increasing concurrency so the recovering endpoint is not flooded. Receivers dedupe by webhook-id if a message arrives twice.' },
   ]}
 />
 
@@ -452,6 +452,22 @@ Related topics: [rate limiting](#/traffic-edge/rate-limiting), [notification sys
 <Callout type="analogy">
 **A courier company delivering to thousands of businesses.** Each business gets its own delivery route, so one shop that never answers the door does not hold up every other truck. Drivers try again later at growing intervals, and after enough failed attempts the parcel goes to a depot where the business can collect it (dead letters, replay). Every parcel has a tracking number and a tamper-proof seal (event id, signature). And drivers refuse to deliver to addresses inside the courier's own warehouse, no matter what the label says (SSRF protection).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="One endpoint hangs until your 30 s timeout and receives 100 messages per second. There is no per-endpoint concurrency cap. Roughly how many worker slots does it tie up?"
+  options={['About 100', 'About 3,000', 'About 30', 'None, because the HTTP client is async']}
+  answer={1}
+  explain="By Little’s law, in-flight requests equal arrival rate times time in system: 100 × 30 s = 3,000. Even async clients hold connections and memory, which is why caps and breakers matter."
+/>
+
+<Quiz
+  q="Why do webhook signature schemes sign a timestamp together with the body, and tell receivers to reject old timestamps?"
+  options={['So receivers can sort events by time', 'So the sender can compute the retry schedule', 'So a captured request cannot be replayed later, since changing the timestamp breaks the signature', 'Because HTTP requires a Date header on POST']}
+  answer={2}
+  explain="An attacker who sniffs one valid request could resend it forever if only the body were signed. A tolerance of a few minutes bounds that window."
+/>
 
 ## Interview questions
 

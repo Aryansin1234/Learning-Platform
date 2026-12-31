@@ -158,15 +158,15 @@ Twitter's well-known **hybrid**: push posts from normal users into followers' ca
     { id: 'db', label: 'PostgreSQL', sub: 'posts table', x: 90, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'users', to: 'app', label: 'GET /posts/viral123', detail: 'The post hits the front page. Traffic for this one ID jumps from 50 to 200,000 requests per second.' },
-    { from: 'app', to: 'r2', label: 'GET post:viral123 (x200k/s)', tone: 'warn', detail: 'Every pod asks Redis for the same key. The cluster slot for that key lives on shard 2, so it gets all of it.' },
-    { from: 'r2', to: 'app', label: 'timeouts, CPU 100 percent', tone: 'bad', detail: 'One Redis thread cannot serve that rate. Other keys on shard 2 start timing out too.' },
-    { from: 'app', to: 'db', label: 'SELECT * FROM posts WHERE id=..', tone: 'bad', detail: 'Pods treat timeouts as misses and fall back to the database, creating a stampede. This is the outage.' },
-    { from: 'app', to: 'app', label: 'hot key detected: enable L1', tone: 'ok', detail: 'A top-K sketch in the client flags post:viral123. Pods now keep it in an in-process LRU with a 2 second TTL.' },
-    { from: 'app', to: 'app', label: 'singleflight: 1 fetch per pod', tone: 'ok', detail: 'When the L1 entry expires, concurrent requests in a pod share one in-flight fetch instead of each calling Redis.' },
+    { phase: 'Read storm', from: 'users', to: 'app', label: 'GET /posts/viral123', detail: 'The post hits the front page. Traffic for this one ID jumps from 50 to 200,000 requests per second.' },
+    { from: 'app', to: 'r2', label: 'GET post:viral123 (x200k/s)', tone: 'warn', state: { r2: 'hot: 200k req/s' }, detail: 'Every pod asks Redis for the same key. The cluster slot for that key lives on shard 2, so it gets all of it.' },
+    { phase: 'Outage', from: 'r2', to: 'app', label: 'timeouts, CPU 100 percent', tone: 'bad', state: { r2: 'CPU 100%' }, detail: 'One Redis thread cannot serve that rate. Other keys on shard 2 start timing out too.' },
+    { from: 'app', to: 'db', label: 'SELECT * FROM posts WHERE id=..', tone: 'bad', state: { db: 'stampede' }, detail: 'Pods treat timeouts as misses and fall back to the database, creating a stampede. This is the outage.' },
+    { phase: 'Mitigation', from: 'app', to: 'app', label: 'hot key detected: enable L1', tone: 'ok', state: { app: 'L1 on · TTL 2 s' }, detail: 'A top-K sketch in the client flags post:viral123. Pods now keep it in an in-process LRU with a 2 second TTL.' },
+    { from: 'app', to: 'app', label: 'singleflight: 1 fetch per pod', tone: 'ok', state: { app: 'L1 + 1 fetch per pod' }, detail: 'When the L1 entry expires, concurrent requests in a pod share one in-flight fetch instead of each calling Redis.' },
     { from: 'app', to: 'r5', label: 'GET post:viral123#5 (random)', tone: 'ok', detail: 'That one fetch reads a random salted copy, so even the refreshes are spread over 8 shards.' },
-    { from: 'r5', to: 'app', label: 'post JSON', tone: 'ok', detail: 'Redis load drops to about 500 pods divided by 2 seconds, around 250 requests per second, spread across shards.' },
-    { from: 'app', to: 'users', label: '200 OK from L1', tone: 'ok', detail: 'Almost every request is now served from pod memory in microseconds. The cost is up to 2 seconds of staleness.' },
+    { from: 'r5', to: 'app', label: 'post JSON', tone: 'ok', state: { r2: 'load normal', r5: 'salted copy served', db: null }, detail: 'Redis load drops to about 500 pods divided by 2 seconds, around 250 requests per second, spread across shards.' },
+    { from: 'app', to: 'users', label: '200 OK from L1', tone: 'ok', state: { users: 'served from L1' }, detail: 'Almost every request is now served from pod memory in microseconds. The cost is up to 2 seconds of staleness.' },
   ]}
 />
 
@@ -263,6 +263,22 @@ sequenceDiagram
 <Callout type="analogy">
 A supermarket has 20 checkout lanes, but a celebrity is signing autographs at lane 7. Opening more lanes does nothing for the queue at lane 7. You can give out printed signed photos at the door (L1 cache), let one person collect autographs for a whole group (singleflight), bring in look-alike signing tables at other lanes (salted copies), or, for the guest book everyone wants to sign, put out 16 guest books and count the signatures at the end of the day (split counters).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="To spread a hot read key you store 8 salted copies (post:viral123#0 to #7) on different shards. What does an update to the post now require?"
+  options={['Nothing extra; Redis keeps the copies in sync', 'A cluster-wide lock on the key', 'Resharding the cluster', 'Writing or invalidating all 8 copies, with a brief window where they disagree']}
+  answer={3}
+  explain="Salting trades write cost and consistency for read spread. Each copy is an independent key, so updates fan out and readers may briefly see different versions."
+/>
+
+<Quiz
+  q="1,000 API pods each cache a hot key in process with a 5 second TTL and use singleflight for refreshes. Roughly how many reads per second reach Redis for that key?"
+  options={['About 5', 'About 200', 'About 5,000', 'About 200,000']}
+  answer={1}
+  explain="Each pod refreshes at most once per TTL: 1,000 pods / 5 s = 200 reads per second, no matter how much user traffic arrives."
+/>
 
 ## Interview questions
 

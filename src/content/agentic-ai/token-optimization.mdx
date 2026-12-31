@@ -322,13 +322,13 @@ Parameter names differ by provider and change over time; the pattern of a per-st
     { id: 'meter', label: 'Token meter', sub: 'per step logs', x: 32, y: 88, kind: 'worker' },
   ]}
   steps={[
-    { from: 'orch', to: 'state', label: 'load state block', detail: 'Instead of replaying 40 turns, the loop loads a 400-token state block with goal, facts, decisions and next actions.' },
-    { from: 'orch', to: 'llm', label: 'stable prefix + state + new obs', tone: 'ok', detail: 'System prompt and a fixed toolset form a byte-stable prefix that is a cache read. Only the state block and newest observation are new tokens.' },
-    { from: 'llm', to: 'orch', label: 'tool call, low effort', detail: 'This is an argument-filling step, so reasoning effort is set low. Hidden reasoning is a few hundred tokens instead of thousands.' },
-    { from: 'orch', to: 'tool', label: 'search_invoices(status=failed)', detail: 'The tool returns 3,000 rows, about 90,000 tokens if pasted raw.' },
-    { from: 'orch', to: 'art', label: 'store full result as a17', detail: 'The full result goes to the artifact store. Context gets a count, the column names, the first 10 rows as CSV and a cursor.' },
-    { from: 'orch', to: 'state', label: 'update facts and next', detail: 'Code updates the state block: 3,000 failed invoices, artifact a17, next step aggregate by error code.' },
-    { from: 'orch', to: 'meter', label: 'log tokens by component', tone: 'ok', detail: 'Step added about 450 tokens to context instead of 90,000. The meter records input, cached, output and reasoning tokens for this step.' },
+    { phase: 'Context', from: 'orch', to: 'state', label: 'load state block', state: { orch: 'state: 400 tokens' }, detail: 'Instead of replaying 40 turns, the loop loads a 400-token state block with goal, facts, decisions and next actions.' },
+    { from: 'orch', to: 'llm', label: 'stable prefix + state + new obs', tone: 'ok', state: { llm: 'prefix cache read' }, detail: 'System prompt and a fixed toolset form a byte-stable prefix that is a cache read. Only the state block and newest observation are new tokens.' },
+    { phase: 'Tool call', from: 'llm', to: 'orch', label: 'tool call, low effort', state: { llm: 'effort: low' }, detail: 'This is an argument-filling step, so reasoning effort is set low. Hidden reasoning is a few hundred tokens instead of thousands.' },
+    { from: 'orch', to: 'tool', label: 'search_invoices(status=failed)', state: { tool: '3,000 rows, ~90k tok' }, detail: 'The tool returns 3,000 rows, about 90,000 tokens if pasted raw.' },
+    { phase: 'Compact', from: 'orch', to: 'art', label: 'store full result as a17', state: { art: 'a17 stored' }, detail: 'The full result goes to the artifact store. Context gets a count, the column names, the first 10 rows as CSV and a cursor.' },
+    { from: 'orch', to: 'state', label: 'update facts and next', state: { state: 'next: aggregate' }, detail: 'Code updates the state block: 3,000 failed invoices, artifact a17, next step aggregate by error code.' },
+    { from: 'orch', to: 'meter', label: 'log tokens by component', tone: 'ok', state: { meter: '+450 tokens, not 90k' }, detail: 'Step added about 450 tokens to context instead of 90,000. The meter records input, cached, output and reasoning tokens for this step.' },
   ]}
 />
 
@@ -442,6 +442,22 @@ Track alongside it: **steps per run** (distribution, not mean), **max context si
 <Callout type="analogy">
 An agent's context is a **briefcase** it must carry into every meeting, and it is charged by weight at each door. Re-sent history is carrying every page from every previous meeting. Tool result hygiene is asking for the one-page summary instead of the whole binder. Out-of-band storage is leaving the binder in the office with a note saying where it is. Structured state is a single page of current decisions. A sub-agent is a junior colleague who reads the whole library and comes back with three sentences. The briefcase gets lighter, and the agent also finds things faster.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Output tokens typically cost several times more than input tokens. A step writes a 2,000-token prose explanation that no one reads before emitting its action. What saves the most?"
+  options={['Caching the system prompt', 'Shortening the tool descriptions', 'Switching to a model with a larger context window', 'Asking for a compact structured action with no prose explanation']}
+  answer={3}
+  explain="The waste is in expensive output tokens, which also add decoding latency. Prefix caching and shorter tool text only reduce cheaper input tokens."
+/>
+
+<Quiz
+  q="A step sends 30k input tokens, of which 28k are cache reads billed at 10 percent of the normal input price. Roughly what share of the full input price do you pay?"
+  options={['About 10 percent', 'About 16 percent', 'About 50 percent', 'About 93 percent']}
+  answer={1}
+  explain="2k uncached tokens at full price plus 28k at 0.1 equals 4.8k token-equivalents, about 16 percent of 30k. The uncached tail dominates the bill."
+/>
 
 ## Interview questions
 

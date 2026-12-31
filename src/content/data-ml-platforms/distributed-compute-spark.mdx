@@ -1,0 +1,335 @@
+export const meta = {
+  title: 'Distributed Compute: MapReduce to Spark',
+  summary: 'How big data jobs are split across many machines: the MapReduce model, Spark’s lazy DAG and shuffles, partition skew, AQE, native engines, Ray and single-node DuckDB.',
+  level: 'Intermediate',
+  tags: ['MapReduce', 'Spark', 'RDD', 'DataFrame', 'shuffle', 'skew', 'AQE', 'Photon', 'Velox', 'Ray', 'DuckDB'],
+  order: 2,
+};
+
+<Callout type="tldr">
+Distributed compute engines split a dataset into **partitions**, run the same function on each partition in parallel, and **shuffle** data across the network when rows with the same key must meet. **MapReduce** proved the model; **Spark** made it fast by keeping data in memory, planning a lazy **DAG** and optimising SQL. Most performance problems come down to three things: too much shuffle, skewed partitions, and wrongly sized partitions.
+</Callout>
+
+## Definition
+
+**Distributed batch compute** runs one logical job over data too large or too slow for one machine by splitting it across a cluster.
+
+- **MapReduce** (Google, 2004; Hadoop, 2006): a job is a `map` function applied to every record, a **shuffle** that groups intermediate pairs by key, and a `reduce` function per key. Every stage reads from and writes to disk (HDFS).
+- **Apache Spark** (UC Berkeley AMPLab, 2009–2014): a general engine that represents a job as a **DAG of stages**, keeps intermediate data in memory where possible, and offers high-level APIs: **RDDs** (low-level distributed collections) and **DataFrames / Spark SQL** (tables with a schema, optimised by the Catalyst planner).
+
+```mermaid
+%% MapReduce word count: map in parallel, shuffle by key, reduce per key
+flowchart LR
+  subgraph Input ["Input splits (128 MB each)"]
+    I1["split 1"]
+    I2["split 2"]
+    I3["split 3"]
+  end
+  I1 --> M1["map: (word, 1)"]
+  I2 --> M2["map: (word, 1)"]
+  I3 --> M3["map: (word, 1)"]
+  M1 & M2 & M3 -->|"shuffle: hash(word) mod R"| R1["reduce: a–m"]
+  M1 & M2 & M3 -->|"shuffle"| R2["reduce: n–z"]
+  R1 --> O1[("part-00000")]
+  R2 --> O2[("part-00001")]
+```
+
+## Why it matters
+
+- **Data outgrew single machines.** A day of clickstream at a large company is tens of TB; a single server reading at 2 GB/s needs hours just to scan it.
+- **Parallelism is the only lever left.** Splitting a scan over 1,000 cores turns hours into seconds, as long as the work divides evenly.
+- **It underpins everything else**: lakehouse ETL, ML feature generation, training-data preparation and backfills all run on Spark or a similar engine.
+- **It is expensive.** Spark clusters are often the biggest line in a data platform bill. Understanding shuffles and skew is the difference between a 20-minute job and a 4-hour one.
+
+<KeyNumbers items={[
+  { value: '128 MB', label: 'Default max input partition size (spark.sql.files.maxPartitionBytes)' },
+  { value: '200', label: 'Default shuffle partitions before AQE coalesces them' },
+  { value: '10 MB', label: 'Default auto-broadcast join threshold' },
+  { value: '2–4×', label: 'Partitions per core as a starting rule of thumb' },
+  { value: '10–100×', label: 'Spark vs Hadoop MapReduce on iterative, in-memory workloads' },
+  { value: '100 TB', label: 'Sort benchmark Spark won in 2014 using 10× fewer machines' },
+]} />
+
+## How it works
+
+### From MapReduce to Spark
+
+MapReduce was robust (each stage persisted to disk, failed tasks simply re-ran) but slow for anything multi-step: a 10-step pipeline was 10 jobs, each writing and re-reading HDFS. Iterative algorithms (ML training, graph algorithms) suffered most.
+
+Spark’s key ideas:
+
+- **RDD lineage instead of replication.** Each partition remembers how it was computed from its parents. If an executor dies, Spark recomputes just the lost partitions.
+- **Lazy evaluation.** Transformations (`filter`, `select`, `join`) only build a plan. Nothing runs until an **action** (`count`, `write`, `collect`).
+- **DAG scheduler.** The plan is cut into **stages** at every shuffle boundary. Within a stage, operations are pipelined in memory per partition.
+- **Catalyst + Tungsten.** For DataFrames, Catalyst rewrites the logical plan (predicate pushdown, column pruning, join reordering) and Tungsten generates compact JVM bytecode for whole stages.
+
+<Steps items={[
+  { title: 'Write transformations', detail: 'df.filter(...).groupBy(...).agg(...) builds a logical plan. No data is read yet.' },
+  { title: 'Call an action', detail: 'write.parquet or count tells Spark it needs a result, which triggers planning.' },
+  { title: 'Optimise', detail: 'Catalyst pushes filters into the Parquet scan, prunes columns and picks join strategies.' },
+  { title: 'Cut into stages', detail: 'The physical plan is split at shuffle boundaries (wide dependencies) into a DAG of stages.' },
+  { title: 'Run tasks', detail: 'Each stage runs one task per partition on executor cores; narrow operations are pipelined.' },
+  { title: 'Shuffle', detail: 'Map-side tasks write partitioned shuffle files; reduce-side tasks fetch their blocks over the network.' },
+  { title: 'Re-optimise', detail: 'With AQE, Spark looks at real shuffle sizes and adjusts the remaining plan before the next stage.' },
+]} />
+
+### Architecture
+
+<Layers title="A Spark application" items={[
+  { title: 'Your code', detail: 'PySpark, Scala, SQL or Spark Connect clients describe the job.', tags: ['PySpark', 'Spark SQL', 'Spark Connect'] },
+  { title: 'Driver', detail: 'Builds and optimises the plan, schedules stages and tasks, tracks results. One per application.', tags: ['Catalyst', 'DAGScheduler'] },
+  { title: 'Cluster manager', detail: 'Allocates executor containers and restarts failed ones.', tags: ['Kubernetes', 'YARN', 'Databricks', 'EMR'] },
+  { title: 'Executors', detail: 'JVM processes with N cores each; run tasks, cache data, write shuffle files.', tags: ['tasks', 'block manager'] },
+  { title: 'Storage', detail: 'Input and output tables in object storage, ideally in an open table format.', tags: ['S3', 'ADLS', 'Iceberg', 'Delta'] },
+]} />
+
+<Walkthrough
+  title="A groupBy aggregation: two stages and a shuffle"
+  height={340}
+  nodes={[
+    { id: 'nb', label: 'Notebook', sub: 'PySpark', x: 10, y: 50, kind: 'client' },
+    { id: 'driver', label: 'Driver', sub: 'plan + schedule', x: 36, y: 50, kind: 'service' },
+    { id: 'e1', label: 'Executor 1', sub: 'stage 1 tasks', x: 64, y: 16, kind: 'worker' },
+    { id: 'e2', label: 'Executor 2', sub: 'stage 2 tasks', x: 64, y: 84, kind: 'worker' },
+    { id: 's3', label: 'S3', sub: 'Parquet / Iceberg', x: 90, y: 50, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Planning', from: 'nb', to: 'driver', label: 'groupBy(country).sum(amount)', detail: 'The notebook only builds a plan. The write action at the end triggers execution.' },
+    { from: 'driver', to: 'driver', label: 'plan: scan → partial agg | final agg', state: { driver: 'plan: 2 stages' }, detail: 'Catalyst pushes the date filter into the scan and splits the job into two stages at the shuffle.' },
+    { phase: 'Stage 1', from: 'driver', to: 'e1', label: 'stage 1: 400 tasks', state: { e1: '400 tasks running' }, detail: 'One task per 128 MB input split. Each task runs scan, filter and a partial sum per country in memory.' },
+    { from: 'e1', to: 's3', label: 'GET part-0042.parquet (2 cols)', detail: 'Only the needed columns and row groups are read, thanks to column pruning and min/max statistics.' },
+    { phase: 'Shuffle', from: 'e1', to: 'e2', label: 'shuffle blocks, hash(country)', state: { e1: 'shuffle files written' }, detail: 'Partial sums are written to local shuffle files; stage 2 tasks fetch the block for their key range.' },
+    { phase: 'Stage 2', from: 'driver', to: 'driver', label: 'AQE: 200 → 24 partitions', state: { driver: '24 partitions' }, detail: 'Shuffle output was small, so AQE coalesces partitions and avoids 176 tiny tasks.' },
+    { from: 'e2', to: 'e2', label: 'task 7: country=US is 40% of rows', tone: 'warn', state: { e2: 'straggler: US key' }, detail: 'One key dominates. AQE skew-join handling or salting would split it; otherwise this task is the straggler.' },
+    { from: 'e2', to: 's3', label: 'PUT result files + commit', state: { s3: 'new snapshot committed' }, detail: 'Results are written and committed atomically through the table format, so readers never see half a write.' },
+    { from: 'driver', to: 'nb', label: 'job done in 48 s', tone: 'ok', detail: 'The Spark UI shows per-stage time, shuffle bytes and task skew for tuning.' },
+  ]}
+/>
+
+### Narrow vs wide transformations
+
+| | Narrow | Wide |
+| --- | --- | --- |
+| Data movement | None; each output partition depends on one input partition | Shuffle; output partitions depend on many inputs |
+| Examples | `select`, `filter`, `map`, `union` | `groupBy`, `join`, `distinct`, `orderBy`, `repartition` |
+| Cost | CPU only, pipelined in one stage | Disk + network + serialization, new stage |
+| Failure recovery | Recompute one partition | May need to recompute many parent partitions |
+
+### Joins
+
+```mermaid
+%% Spark picks a join strategy from table sizes; AQE can switch at runtime
+flowchart TD
+  Q{"Is one side under the broadcast threshold?"} -->|yes| BHJ["Broadcast hash join: copy small table to every executor, no shuffle"]
+  Q -->|no| S{"Both sides large?"}
+  S -->|"yes, equi-join"| SMJ["Sort-merge join: shuffle both sides by key, sort, merge"]
+  S -->|"one side fits per-partition hash"| SHJ["Shuffled hash join: shuffle, build hash table per partition"]
+  SMJ --> SK{"Skewed key?"}
+  SK -->|yes| AQE["AQE skew join: split hot partition, replicate other side"]
+```
+
+### Partitions and skew
+
+A stage is only as fast as its **slowest task**. If one partition holds 40% of the data (a popular customer, `country = 'US'`, or a `NULL` join key), one core works for an hour while 999 sit idle.
+
+```python
+from pyspark.sql import functions as F
+
+# Diagnose: rows per key
+df.groupBy("customer_id").count().orderBy(F.desc("count")).show(5)
+
+# Fix 1: let AQE split skewed partitions (Spark 3.x+, on by default)
+spark.conf.set("spark.sql.adaptive.enabled", "true")
+spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+
+# Fix 2: broadcast the small dimension so the big side never shuffles
+orders.join(F.broadcast(customers), "customer_id")
+
+# Fix 3: salt a hot key for an aggregation, then combine
+salted = events.withColumn("salt", (F.rand() * 16).cast("int"))
+partial = salted.groupBy("page_id", "salt").agg(F.count("*").alias("c"))
+result = partial.groupBy("page_id").agg(F.sum("c").alias("views"))
+```
+
+Partition sizing rules of thumb:
+
+- Aim for **100–200 MB per task** after compression; tasks should take seconds to a few minutes.
+- **Too few partitions**: idle cores, spills to disk, out-of-memory errors.
+- **Too many**: scheduler overhead and the **small files problem** on write (millions of 1 MB files slow every later reader).
+- Filter `NULL` join keys before joining; they all hash to the same partition.
+
+### Adaptive Query Execution (AQE)
+
+AQE, default-on since Spark 3.2, re-plans at every shuffle boundary using **real** statistics instead of estimates:
+
+- **Coalesce shuffle partitions**: merge many tiny partitions into fewer right-sized ones.
+- **Switch join strategy**: convert a sort-merge join into a broadcast join if one side turned out small after filtering.
+- **Skew join optimisation**: split an oversized partition into several tasks and replicate the matching side.
+
+### Beyond the JVM: native engines
+
+Spark’s JVM row processing leaves CPU performance on the table. **Vectorised native engines** process columnar batches in C++ or Rust with SIMD:
+
+- **Photon** (Databricks, C++): proprietary engine behind Databricks SQL and Spark jobs; typically 2–3× faster on SQL-heavy workloads.
+- **Velox** (Meta, open-source C++ library) powers Presto (Prestissimo) and, through **Apache Gluten**, can replace Spark’s execution for supported operators.
+- **Apache DataFusion Comet** (originally from Apple, Rust) is a Spark plugin that offloads scans and operators to DataFusion.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Partition', def: 'A chunk of a dataset processed by one task; the unit of parallelism.' },
+  { term: 'Task / stage / job', def: 'A task runs on one partition; a stage is tasks with no shuffle between them; a job is triggered by one action.' },
+  { term: 'Shuffle', def: 'Redistributing rows across executors by key; costs disk, network and serialization.' },
+  { term: 'Lineage', def: 'The recipe for recomputing a partition from its parents, used for fault tolerance.' },
+  { term: 'Lazy evaluation', def: 'Transformations build a plan; only actions run it, allowing whole-plan optimisation.' },
+  { term: 'Skew', def: 'Uneven data per key or partition, causing straggler tasks.' },
+  { term: 'Spill', def: 'Writing intermediate data to disk when it does not fit in executor memory.' },
+  { term: 'Predicate pushdown', def: 'Applying filters inside the file scan using Parquet statistics to skip data.' },
+  { term: 'AQE', def: 'Adaptive Query Execution: runtime re-planning using actual shuffle statistics.' },
+  { term: 'Speculative execution', def: 'Launching a duplicate of a slow task elsewhere and taking whichever finishes first.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Scales from a laptop to thousands of nodes with the same API',
+    'One engine for SQL, ETL, streaming and ML preprocessing',
+    'Fault tolerant through lineage; failed tasks are simply recomputed',
+    'Catalyst and AQE optimise plans automatically',
+    'Huge ecosystem: every cloud, every table format, every BI tool connects',
+  ]}
+  cons={[
+    'Cluster startup and per-task overhead make small jobs slow and costly',
+    'Shuffles and skew dominate runtime and need expert tuning',
+    'JVM memory tuning (executor memory, overhead, off-heap) is a common source of OOMs',
+    'Python UDFs cross the JVM–Python boundary and can be 10× slower than built-ins',
+    'Overkill for data that fits on one large machine',
+  ]}
+/>
+
+## Best practices
+
+- **Use DataFrames or SQL, not RDDs**, so Catalyst can optimise. Prefer built-in functions over Python UDFs; when you need Python, use vectorised Pandas or Arrow UDFs.
+- **Filter and project early** on columnar formats (Parquet, Iceberg, Delta) so pushdown skips data.
+- **Broadcast small dimensions** explicitly when you know they are small.
+- **Leave AQE on** and set a sensible advisory partition size rather than hand-tuning `spark.sql.shuffle.partitions` per job.
+- **Find skew in the Spark UI**: compare max vs median task time per stage. Fix with AQE, salting or a separate path for hot keys.
+- **Compact small files** on write (`OPTIMIZE`, Iceberg rewrite-data-files) and partition tables by low-cardinality columns like date.
+- **Avoid `collect()` on big data**; it pulls everything into the driver.
+- **Right-size the cluster**: autoscaling or serverless for spiky jobs; spot instances for stateless executors with decommissioning enabled.
+
+## Real-world examples
+
+<Callout type="example">
+- **Google** ran MapReduce for indexing and analytics from 2004 before moving to Flume and Dataflow.
+- **Yahoo and Facebook** ran some of the largest Hadoop clusters (tens of thousands of nodes) for logs and Hive warehousing.
+- **Netflix, Apple and Uber** run Spark on Iceberg tables for ETL and ML feature pipelines at petabyte scale.
+- **Meta** built Velox to share one fast execution engine across Presto, Spark and stream processing.
+- **OpenAI and Uber** use Ray for distributed ML workloads and large-scale data processing with GPUs.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2004', title: 'MapReduce paper', detail: 'Dean and Ghemawat describe map, shuffle, reduce on commodity clusters.' },
+  { when: '2006', title: 'Hadoop', detail: 'Open-source HDFS + MapReduce at Yahoo; Hive adds SQL on top in 2008.' },
+  { when: '2014', title: 'Spark 1.0', detail: 'In-memory DAG engine becomes an Apache top-level project.' },
+  { when: '2016', title: 'Spark 2.0', detail: 'DataFrames everywhere, Tungsten whole-stage code generation, Structured Streaming.' },
+  { when: '2020', title: 'Spark 3.0', detail: 'Adaptive Query Execution and dynamic partition pruning.' },
+  { when: '2025', title: 'Spark 4.0', detail: 'ANSI SQL mode on by default, VARIANT type for semi-structured data, SQL pipe syntax, mature Spark Connect and a Python data source API.' },
+]} />
+
+<Callout type="trend">
+- **Native vectorised execution** (Photon, Velox via Gluten, DataFusion Comet) is becoming the norm; the JVM increasingly just plans.
+- **Spark Connect** decouples thin clients from the cluster, so notebooks and apps talk to Spark over gRPC.
+- **Declarative pipelines**: Databricks contributed its declarative pipeline framework to Apache Spark as Spark Declarative Pipelines.
+- **Single-node renaissance**: DuckDB 1.x and Polars handle hundreds of GB on one machine; many teams skip clusters for mid-size data.
+- **Ray for AI data**: Ray Data handles GPU-heavy preprocessing (embedding, video decoding, batch inference), and Ray joined the PyTorch Foundation in 2025.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Apache Spark', tagline: 'General distributed data engine', points: ['SQL, DataFrames, streaming', 'Best for TB–PB ETL on lakehouses', 'JVM driver/executors, native engines plug in', 'Cluster overhead for small jobs'] },
+  { title: 'Ray', tagline: 'Distributed Python for AI', points: ['Tasks and actors, fine-grained scheduling', 'Mixes CPU and GPU stages in one pipeline', 'Ray Data, Train, Serve, Tune', 'Less mature for SQL analytics'] },
+  { title: 'DuckDB', tagline: 'In-process analytical database', points: ['Single node, vectorised, zero setup', 'Queries Parquet and Iceberg on S3 directly', 'Hundreds of GB on a laptop or big VM', 'No distribution or multi-writer concurrency'] },
+]} />
+
+| | Hadoop MapReduce | Spark | Ray | DuckDB / Polars |
+| --- | --- | --- | --- | --- |
+| Data between steps | Disk (HDFS) | Memory, spills to disk | Shared-memory object store | Memory, single process |
+| Programming model | map and reduce | DataFrame / SQL DAG | Python tasks and actors | SQL / DataFrame |
+| Sweet spot | Legacy batch | Large ETL and SQL | ML and GPU pipelines | Up to a few hundred GB |
+| Startup cost | Tens of seconds | Seconds to minutes | Seconds | Milliseconds |
+
+## Analogy
+
+<Callout type="analogy">
+Counting every vote in a national election. **Map**: each polling station counts its own ballots by candidate. **Shuffle**: the tallies are sent to regional centres, one centre per candidate. **Reduce**: each centre adds up its candidate’s totals. **Skew** is one candidate getting 90% of votes, so one centre is swamped while the rest wait. **Spark** is the same process, but stations phone results in instead of mailing paper forms between every step.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="You join a 2 TB fact table with a 20 MB country dimension table. Which strategy should Spark use?"
+  options={['A sort-merge join that shuffles both sides', 'A broadcast hash join that ships the 20 MB table to every executor so the large side is not shuffled', 'A Cartesian join followed by a filter', 'Collect both tables to the driver and join there']}
+  answer={1}
+  explain="Broadcasting a small table avoids shuffling 2 TB across the network. Spark does this automatically below spark.sql.autoBroadcastJoinThreshold, and AQE can switch to it at runtime."
+/>
+
+<Quiz
+  q="A notebook calls `df.count()` and then `df.write.parquet(...)` on the same DataFrame built from an expensive scan and join, without caching. What happens?"
+  options={['Spark reuses the count result for the write automatically', 'The second action fails because the plan was consumed', 'Only the write runs; count is optimised away', 'Each action launches its own job, so the scan and join run twice']}
+  answer={3}
+  explain="Actions trigger execution of the full lineage. If a DataFrame feeds several actions, cache or persist it, or avoid the extra action, to stop paying for the work twice."
+/>
+
+## Interview questions
+
+<QA q="What is a shuffle in Spark, and why is it expensive?">
+
+A shuffle redistributes rows across executors so that all rows with the same key end up in the same partition. It is needed for `groupBy`, `join`, `distinct` and `orderBy`.
+
+It is expensive because map-side tasks must **serialize** and **write** partitioned files to local disk, reduce-side tasks **fetch** them over the network, and the stage boundary forces everything before it to finish. It also creates a failure dependency: losing shuffle files can force recomputation of upstream tasks. Reduce shuffles with broadcast joins, pre-aggregation (partial aggregates happen automatically) and partitioning data by the join key ahead of time.
+
+</QA>
+
+<QA q="Explain lazy evaluation and why it helps performance.">
+Transformations only add to a logical plan; execution waits for an action. Because Spark sees the whole plan, it can push filters into the file scan, prune unused columns, combine projections, reorder joins and pipeline narrow operations in one pass over the data. Eager execution would materialise every intermediate step.
+</QA>
+
+<QA q="A Spark job has 999 tasks finishing in 1 minute and one taking 50 minutes. What do you do?">
+
+That is **skew**. Steps:
+
+1. In the Spark UI, find the stage and compare max vs median task input size.
+2. Find the hot key with a `groupBy(key).count()`; check for `NULL` or default values.
+3. Fixes, cheapest first: filter or separately handle `NULL` keys; enable AQE skew join; broadcast the smaller side; **salt** the hot key (add a random suffix, aggregate twice); or process hot keys on a separate path.
+4. Upstream, consider whether the data model can avoid the join entirely.
+
+</QA>
+
+<QA q="How does Spark recover from an executor failure?">
+The driver notices the lost executor (heartbeat timeout) and reschedules its running tasks elsewhere. Lost cached partitions are recomputed from **lineage**. If shuffle output on that executor is lost, the parent map tasks are re-run (unless an external shuffle service or decommissioning migrated the files). Driver failure kills the application, so long jobs need checkpoints or idempotent, restartable stages.
+</QA>
+
+<QA q="What does Adaptive Query Execution change?">
+Static plans rely on estimated statistics that are often wrong after filters and joins. AQE re-optimises at shuffle boundaries using actual sizes: it **coalesces** small shuffle partitions, **switches** sort-merge joins to broadcast joins when one side is small, and **splits skewed partitions**. The result is fewer tuning knobs and better plans by default.
+</QA>
+
+<QA q="When would you choose DuckDB or Polars over Spark?">
+When the data fits on one machine (up to a few hundred GB with columnar compression and spill), when latency matters more than throughput, or when you want zero infrastructure: CI tests, notebooks, embedded analytics, small ETL. A single large VM with 64 cores and 512 GB RAM beats a small Spark cluster on cost and simplicity. Move to Spark when you need multi-TB scans, many concurrent heavy jobs or tight integration with a lakehouse platform.
+</QA>
+
+<QA q="Spark vs Ray: what is each good at?">
+**Spark** is optimised for relational, columnar data processing: SQL, joins, aggregations, with a mature optimiser. **Ray** is a general distributed Python runtime with tasks and stateful actors and fine-grained resource scheduling (including fractional GPUs). Use Ray for ML training, hyperparameter search, batch inference and pipelines that mix CPU decoding with GPU models. Many platforms use both: Spark for ETL into tables, Ray for the GPU-heavy last mile.
+</QA>
+
+<QA q="Why is the small files problem bad, and how do you fix it?">
+Each file adds metadata lookups, an open call and a task or split. Millions of tiny files make query planning slow and object storage listing expensive, and reduce compression efficiency. Fix it by sizing output partitions (AQE coalescing, `repartition` by the table partition column before writing), running **compaction** (`OPTIMIZE`, Iceberg `rewrite_data_files`) and avoiding very high-cardinality partition columns.
+</QA>
+
+<Callout type="key">
+Distributed compute = **partition, run in parallel, shuffle only when keys must meet**. Spark wins over MapReduce through memory, lazy DAG planning and an optimiser. In interviews, talk about stages and shuffles, skew and how to fix it, AQE, and when one big machine with DuckDB is the better answer.
+</Callout>

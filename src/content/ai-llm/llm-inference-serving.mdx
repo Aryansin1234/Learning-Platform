@@ -123,14 +123,14 @@ The result is far less wasted memory, which translates directly into larger batc
     { id: 'gpu', label: 'Model workers', sub: 'GPUs, TP=4', x: 84, y: 50, kind: 'worker' },
   ]}
   steps={[
-    { from: 'client', to: 'gw', label: 'POST /v1/chat/completions stream=true', detail: 'The request arrives with a system prompt, history and the new user message, about 3,000 tokens after tokenization.' },
-    { from: 'gw', to: 'sched', label: 'enqueue request', detail: 'The API server tokenizes and hands the request to the engine scheduler, which keeps waiting, running and preempted queues.' },
-    { from: 'sched', to: 'kv', label: 'prefix lookup + allocate blocks', detail: 'The scheduler hashes prompt blocks. The shared 2,000-token system prompt is already cached, so only about 1,000 new tokens need prefill and new blocks.' },
-    { from: 'sched', to: 'gpu', label: 'prefill chunk in next step', tone: 'ok', detail: 'The new tokens are prefilled, possibly in chunks mixed with other users decode steps so nobody stalls.' },
-    { from: 'gpu', to: 'client', label: 'first token (TTFT)', detail: 'The first token streams back over server-sent events. TTFT is queue time plus prefill time.' },
-    { from: 'gpu', to: 'gpu', label: 'decode step, batch of 180', detail: 'Each step reads the weights once and produces one token for every running sequence. New K and V vectors fill the current block.' },
-    { from: 'sched', to: 'kv', label: 'block full, allocate next', detail: 'Every 16 tokens the sequence needs one more block. If the pool is empty, the scheduler preempts the lowest-priority sequence.' },
-    { from: 'gpu', to: 'client', label: 'EOS, finish_reason=stop', tone: 'ok', detail: 'Generation ends. Blocks are released, except prefix blocks that stay cached for the next request with the same system prompt.' },
+    { phase: 'Admission', from: 'client', to: 'gw', label: 'POST /v1/chat/completions stream=true', ms: 20, detail: 'The request arrives with a system prompt, history and the new user message, about 3,000 tokens after tokenization.' },
+    { from: 'gw', to: 'sched', label: 'enqueue request', ms: 5, detail: 'The API server tokenizes and hands the request to the engine scheduler, which keeps waiting, running and preempted queues.' },
+    { phase: 'Prefill', from: 'sched', to: 'kv', label: 'prefix lookup + allocate blocks', ms: 1, state: { kv: 'prefix hit 2,000 tok' }, detail: 'The scheduler hashes prompt blocks. The shared 2,000-token system prompt is already cached, so only about 1,000 new tokens need prefill and new blocks.' },
+    { from: 'sched', to: 'gpu', label: 'prefill chunk in next step', tone: 'ok', ms: 150, state: { gpu: 'prefill 1,000 tok' }, detail: 'The new tokens are prefilled, possibly in chunks mixed with other users decode steps so nobody stalls.' },
+    { from: 'gpu', to: 'client', label: 'first token (TTFT)', ms: 10, state: { client: 'TTFT ~185 ms' }, detail: 'The first token streams back over server-sent events. TTFT is queue time plus prefill time.' },
+    { phase: 'Decode', from: 'gpu', to: 'gpu', label: 'decode step, batch of 180', ms: 30, state: { gpu: 'decode, batch 180' }, detail: 'Each step reads the weights once and produces one token for every running sequence. New K and V vectors fill the current block.' },
+    { from: 'sched', to: 'kv', label: 'block full, allocate next', ms: 1, state: { kv: '+1 block (16 tok)' }, detail: 'Every 16 tokens the sequence needs one more block. If the pool is empty, the scheduler preempts the lowest-priority sequence.' },
+    { from: 'gpu', to: 'client', label: 'EOS, finish_reason=stop', tone: 'ok', ms: 6000, state: { kv: 'freed, prefix kept' }, detail: 'Generation ends. Blocks are released, except prefix blocks that stay cached for the next request with the same system prompt.' },
   ]}
 />
 
@@ -400,6 +400,22 @@ spec:
 <Callout type="analogy">
 A **busy restaurant kitchen**. Prefill is reading and prepping the whole order at once. Decode is plating one bite at a time for every table. The KV cache is counter space: each table's half-finished dishes occupy it, so counter space, not the number of chefs, limits how many tables you can serve. PagedAttention is using small trays instead of reserving a whole counter per table. Continuous batching seats a new table the moment one leaves. Speculative decoding is a junior cook plating several bites ahead and the head chef approving them in one glance.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Decode on your GPU is memory-bandwidth bound. You raise the running batch from 64 to 128 sequences and still have KV cache room. What usually happens?"
+  options={['Total tokens per second nearly doubles while per-token latency rises only modestly', 'Throughput stays flat and per-token latency doubles', 'Both throughput and latency halve', 'Throughput halves because of contention']}
+  answer={0}
+  explain="Each decode step reads the weights once regardless of batch size, so more sequences share that cost. Latency per step grows slowly until the GPU becomes compute bound or the KV cache runs out."
+/>
+
+<Quiz
+  q="Streaming users see their tokens stall for about a second whenever someone submits a 30,000-token document. Which engine feature targets this?"
+  options={['A larger KV block size', 'Speculative decoding', 'Chunked prefill, which splits the long prefill across steps mixed with running decodes', 'Turning off prefix caching']}
+  answer={2}
+  explain="Without chunking, one huge prefill monopolises a step and every decode waits. Chunked prefill caps the tokens per step, trading a slightly longer TTFT for that request for smooth inter-token latency for everyone else."
+/>
 
 ## Interview questions
 

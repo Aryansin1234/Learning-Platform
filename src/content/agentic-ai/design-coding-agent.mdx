@@ -337,15 +337,15 @@ sequenceDiagram
     { id: 'obj', label: 'Object store', sub: 'diffs, logs', x: 92, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'dev', to: 'host', label: 'assign issue 4821 to agent', detail: 'The issue says partial refunds return 500. Assigning it fires a webhook to the agent platform.' },
-    { from: 'host', to: 'orch', label: 'webhook: create task', detail: 'The orchestrator starts a durable workflow, checks org budgets and repo policy, and mints a short-lived token scoped to this repo. The token stays outside the sandbox.' },
-    { from: 'orch', to: 'sbx', label: 'restore snapshot, fetch SHA', tone: 'ok', detail: 'A microVM restores from last night\u2019s snapshot with dependencies installed, then fetches the few commits since. Ready in seconds instead of a ten-minute install.' },
-    { from: 'orch', to: 'idx', label: 'search: refund partial amount', detail: 'Symbol search finds RefundService.partialRefund and its callers. Lexical search finds the 500 error string in a handler.' },
+    { phase: 'Setup', from: 'dev', to: 'host', label: 'assign issue 4821 to agent', detail: 'The issue says partial refunds return 500. Assigning it fires a webhook to the agent platform.' },
+    { from: 'host', to: 'orch', label: 'webhook: create task', state: { orch: 'workflow started' }, detail: 'The orchestrator starts a durable workflow, checks org budgets and repo policy, and mints a short-lived token scoped to this repo. The token stays outside the sandbox.' },
+    { from: 'orch', to: 'sbx', label: 'restore snapshot, fetch SHA', tone: 'ok', state: { sbx: 'snapshot restored' }, detail: 'A microVM restores from last night\u2019s snapshot with dependencies installed, then fetches the few commits since. Ready in seconds instead of a ten-minute install.' },
+    { phase: 'Investigate', from: 'orch', to: 'idx', label: 'search: refund partial amount', detail: 'Symbol search finds RefundService.partialRefund and its callers. Lexical search finds the 500 error string in a handler.' },
     { from: 'orch', to: 'llm', label: 'plan + first edit', detail: 'The model reads the files, writes a failing test reproducing the bug, and proposes a patch. The stable prefix with repo map is served from the prompt cache.' },
-    { from: 'orch', to: 'sbx', label: 'run targeted tests', tone: 'warn', detail: 'The new test fails as expected, then after the patch an unrelated test fails because of a rounding change. The truncated output goes back to the model.' },
-    { from: 'sbx', to: 'obj', label: 'checkpoint diff + logs', detail: 'After each edit the diff and logs are stored, so a host failure can resume from here without redoing work.' },
-    { from: 'orch', to: 'sbx', label: 'fix rounding, run suite', tone: 'ok', detail: 'The second patch keeps the original rounding. Lint, type check and the affected test suites pass.' },
-    { from: 'orch', to: 'host', label: 'push branch, open draft PR', tone: 'ok', detail: 'The PR describes the root cause, the new test and the commands run. CI runs required checks and a human reviewer is requested. The agent cannot merge.' },
+    { phase: 'Iterate', from: 'orch', to: 'sbx', label: 'run targeted tests', tone: 'warn', state: { sbx: '1 unrelated failure' }, detail: 'The new test fails as expected, then after the patch an unrelated test fails because of a rounding change. The truncated output goes back to the model.' },
+    { from: 'sbx', to: 'obj', label: 'checkpoint diff + logs', state: { obj: 'checkpoint saved' }, detail: 'After each edit the diff and logs are stored, so a host failure can resume from here without redoing work.' },
+    { from: 'orch', to: 'sbx', label: 'fix rounding, run suite', tone: 'ok', state: { sbx: 'suite green' }, detail: 'The second patch keeps the original rounding. Lint, type check and the affected test suites pass.' },
+    { phase: 'Deliver', from: 'orch', to: 'host', label: 'push branch, open draft PR', tone: 'ok', state: { host: 'draft PR, review' }, detail: 'The PR describes the root cause, the new test and the commands run. CI runs required checks and a human reviewer is requested. The agent cannot merge.' },
   ]}
 />
 
@@ -487,6 +487,22 @@ flowchart TB
 <Callout type="analogy">
 A **contractor working in a locked workshop**. You hand them a work order (issue). They get a workshop already stocked with your blueprints and tools (snapshot), look things up in the building's index (code search), build and test their part on the bench (sandbox), and keep a logbook of every step so a replacement could pick up mid-job (durable history). They cannot leave with the keys or walk into other rooms (egress and credentials), and nothing is installed in the building until your foreman inspects it (PR review).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A test run in the sandbox prints 40,000 lines of output. What should go back into the model context?"
+  options={['All of it, modern context windows are large enough', 'Only a pass or fail flag', 'A filtered view with failing test names, assertion messages and relevant stack frames, with the full log stored for lookup', 'The first 100 lines, whatever they contain']}
+  answer={2}
+  explain="Raw logs waste tokens and bury the signal, while a bare flag gives the model nothing to fix. Summarised failures plus an on-demand pointer to the full log balance cost and usefulness."
+/>
+
+<Quiz
+  q="Why does the repo-scoped push token stay in the orchestrator instead of inside the sandbox?"
+  options={['Code running in the sandbox, possibly steered by injected text in the repo, could read and exfiltrate it, so the orchestrator pushes on its behalf', 'Tokens slow down microVM startup', 'Git cannot use tokens from inside a VM', 'It saves sandbox memory']}
+  answer={0}
+  explain="Anything the sandbox can read, untrusted code can leak. Keeping credentials in a trusted component that performs the push limits what a compromised run can do."
+/>
 
 ## Interview questions
 

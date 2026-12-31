@@ -255,13 +255,13 @@ Roll out to people the way you roll out code: in rings, with exit criteria per r
     { id: 'ops', label: 'Customer IT', sub: 'future owner', x: 76, y: 18, kind: 'external' },
   ]}
   steps={[
-    { from: 'fde', to: 'flag', label: 'enable ring 1: 8 named users', detail: 'Pilot users are chosen with the team lead: two champions, a sceptic, and a mix of junior and senior handlers.' },
-    { from: 'pilot', to: 'dash', label: 'week 2: 6 of 8 use it daily', detail: 'Usage and draft acceptance are tracked per user. Two users stopped after day three.' },
+    { phase: 'Pilot', from: 'fde', to: 'flag', label: 'enable ring 1: 8 named users', state: { flag: 'ring 1 on' }, detail: 'Pilot users are chosen with the team lead: two champions, a sceptic, and a mix of junior and senior handlers.' },
+    { from: 'pilot', to: 'dash', label: 'week 2: 6 of 8 use it daily', state: { pilot: '6 of 8 daily' }, detail: 'Usage and draft acceptance are tracked per user. Two users stopped after day three.' },
     { from: 'fde', to: 'pilot', label: 'shadow the 2 drop-offs', tone: 'warn', detail: 'Both said the panel was slow on large claims. The fix is caching policy retrieval, not a better model.' },
-    { from: 'fde', to: 'flag', label: 'enable ring 2: North team', detail: 'The South team, doing the same work without the tool, becomes a comparison group for the business metric.' },
-    { from: 'team', to: 'dash', label: 'median check 14 to 6 min', tone: 'ok', detail: 'North moves from 14 to 6 minutes median, South is flat. Escalations fall from 12% to 7%. The comparison makes the effect credible.' },
-    { from: 'fde', to: 'ops', label: 'runbooks, alerts, shadow on-call', detail: 'Customer IT shadows two weeks of on-call with the FDE before taking primary. Alerts now route to their tool.' },
-    { from: 'ops', to: 'flag', label: 'ring 3: all 40 plus South team', tone: 'ok', detail: 'Customer IT runs the final rollout themselves, which proves the handover worked.' },
+    { phase: 'Expansion', from: 'fde', to: 'flag', label: 'enable ring 2: North team', state: { flag: 'ring 2 on' }, detail: 'The South team, doing the same work without the tool, becomes a comparison group for the business metric.' },
+    { from: 'team', to: 'dash', label: 'median check 14 to 6 min', tone: 'ok', state: { team: 'median 6 min' }, detail: 'North moves from 14 to 6 minutes median, South is flat. Escalations fall from 12% to 7%. The comparison makes the effect credible.' },
+    { phase: 'Handover', from: 'fde', to: 'ops', label: 'runbooks, alerts, shadow on-call', state: { ops: 'shadowing on-call' }, detail: 'Customer IT shadows two weeks of on-call with the FDE before taking primary. Alerts now route to their tool.' },
+    { from: 'ops', to: 'flag', label: 'ring 3: all 40 plus South team', tone: 'ok', state: { flag: 'ring 3: everyone', ops: 'primary owner' }, detail: 'Customer IT runs the final rollout themselves, which proves the handover worked.' },
   ]}
 />
 
@@ -406,6 +406,22 @@ A useful pre-pilot agreement: "If by week 8 median coverage check time is below 
 <Callout type="analogy">
 Going from prototype to production is like opening a **restaurant**. The POC is cooking the dish in your own kitchen to see if it tastes right. The pilot is a soft opening for friends and a few locals, in the real restaurant, with real staff and suppliers, to see whether people come back. Production is opening to the public with health inspections passed, a trained kitchen team, suppliers under contract, and a head chef who is not you. Pilot purgatory is a soft opening that never ends because nobody signed the lease.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In week two, two of eight pilot users stopped using the assistant after day three. What should the FDE do first?"
+  options={['Report 75 percent adoption to the sponsor and move on', 'Request a stronger model from the vendor', 'Shadow the two users to learn why, then fix the real friction', 'Replace them with more enthusiastic pilot users']}
+  answer={2}
+  explain="Drop-offs are the most useful signal in a pilot. Here the cause was latency on large claims, which no model upgrade would have fixed."
+/>
+
+<Quiz
+  q="Why keep the South team on the old process while ring 2 rolls out to the North team?"
+  options={['To save licence costs during the pilot', 'It gives a comparison group, so the drop from 14 to 6 minutes can be credited to the tool rather than seasonal or other changes', 'Because South team managers refused the tool', 'Because feature flags can only target one team at a time']}
+  answer={1}
+  explain="A concurrent control group separates the tool’s effect from everything else that changed in the same weeks, which makes the result credible to the sponsor."
+/>
 
 ## Interview questions
 

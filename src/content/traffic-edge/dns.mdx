@@ -82,16 +82,16 @@ Glue records solve a chicken-and-egg problem: if `example.com`'s name server is 
     { id: 'auth', label: 'Authoritative NS', sub: 'ns1.example.com', x: 76, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'browser', to: 'browser', label: 'cache lookup: miss', tone: 'warn', detail: 'Neither the browser’s DNS cache nor the OS cache has a fresh entry for www.example.com.' },
-    { from: 'browser', to: 'resolver', label: 'UDP 53 · A www.example.com? RD=1', detail: 'The stub asks its configured resolver to do the full recursion and return a final answer.' },
-    { from: 'resolver', to: 'root', label: 'www.example.com A?', detail: 'The resolver also misses its cache, so it starts at the root. Modern resolvers use QNAME minimisation and only reveal com. to the root.' },
-    { from: 'root', to: 'resolver', label: 'referral: com. NS a.gtld-servers.net', detail: 'The root does not know the answer, only who runs .com. The referral comes with glue IPs and a 2-day TTL.' },
-    { from: 'resolver', to: 'tld', label: 'www.example.com A?', detail: 'Next hop down the tree: ask a .com server, which Verisign operates.' },
-    { from: 'tld', to: 'resolver', label: 'referral: NS ns1.example.com + glue', detail: 'The TLD knows which name servers are authoritative for example.com, plus their IPs (glue).' },
-    { from: 'resolver', to: 'auth', label: 'www.example.com A?', detail: 'Finally ask the server that actually holds the zone.' },
-    { from: 'auth', to: 'resolver', label: 'A 203.0.113.25 · TTL 300 · AA', tone: 'ok', detail: 'An authoritative answer, valid for 300 seconds. With GeoDNS, this is where the answer could depend on the user’s location.' },
-    { from: 'resolver', to: 'resolver', label: 'cache answer + referrals', detail: 'The A record is cached for 300 s; the com. and example.com referrals for their own TTLs, so the next lookup skips most hops.' },
-    { from: 'resolver', to: 'browser', label: 'A 203.0.113.25', tone: 'ok', detail: 'The browser can now open a TCP or QUIC connection. A warm-cache lookup takes a few ms; this cold one took several round trips.' },
+    { phase: 'Local cache', from: 'browser', to: 'browser', label: 'cache lookup: miss', tone: 'warn', ms: 1, detail: 'Neither the browser’s DNS cache nor the OS cache has a fresh entry for www.example.com.' },
+    { phase: 'Recursion', from: 'browser', to: 'resolver', label: 'UDP 53 · A www.example.com? RD=1', ms: 10, detail: 'The stub asks its configured resolver to do the full recursion and return a final answer.' },
+    { from: 'resolver', to: 'root', label: 'www.example.com A?', ms: 10, detail: 'The resolver also misses its cache, so it starts at the root. Modern resolvers use QNAME minimisation and only reveal com. to the root.' },
+    { from: 'root', to: 'resolver', label: 'referral: com. NS a.gtld-servers.net', ms: 10, state: { resolver: 'knows com. NS' }, detail: 'The root does not know the answer, only who runs .com. The referral comes with glue IPs and a 2-day TTL.' },
+    { from: 'resolver', to: 'tld', label: 'www.example.com A?', ms: 15, detail: 'Next hop down the tree: ask a .com server, which Verisign operates.' },
+    { from: 'tld', to: 'resolver', label: 'referral: NS ns1.example.com + glue', ms: 15, state: { resolver: 'knows example.com NS' }, detail: 'The TLD knows which name servers are authoritative for example.com, plus their IPs (glue).' },
+    { from: 'resolver', to: 'auth', label: 'www.example.com A?', ms: 20, detail: 'Finally ask the server that actually holds the zone.' },
+    { from: 'auth', to: 'resolver', label: 'A 203.0.113.25 · TTL 300 · AA', tone: 'ok', ms: 20, detail: 'An authoritative answer, valid for 300 seconds. With GeoDNS, this is where the answer could depend on the user’s location.' },
+    { phase: 'Caching', from: 'resolver', to: 'resolver', label: 'cache answer + referrals', ms: 1, state: { resolver: 'A cached, TTL 300' }, detail: 'The A record is cached for 300 s; the com. and example.com referrals for their own TTLs, so the next lookup skips most hops.' },
+    { from: 'resolver', to: 'browser', label: 'A 203.0.113.25', tone: 'ok', ms: 10, state: { browser: 'A 203.0.113.25' }, detail: 'The browser can now open a TCP or QUIC connection. A warm-cache lookup takes a few ms; this cold one took several round trips.' },
   ]}
 />
 
@@ -243,6 +243,22 @@ Production systems layer them: DNS or anycast picks the region, a load balancer 
 <Callout type="analogy">
 Asking for directions in a new city. You ask a **concierge** (recursive resolver). If they do not know, they ask the **national tourist office** (root), which points to the **city office** (TLD), which points to the **building's front desk** (authoritative). The concierge writes the answer on a sticky note that is valid until it expires (TTL), so the next guest gets it instantly.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="DNS normally runs over UDP port 53. In which case does a client switch to TCP for an ordinary query?"
+  options={['Whenever the answer has a TTL above one hour', 'Whenever the name has more than three labels', 'Only when the resolver is an anycast address', 'When the UDP response comes back truncated (TC bit set) because it is too large']}
+  answer={3}
+  explain="Large answers such as big DNSSEC responses get the TC flag, and the client retries over TCP. Zone transfers and DNS over TLS also use TCP."
+/>
+
+<Quiz
+  q="A user mistypes a new hostname before you create it and gets NXDOMAIN. You add the record a minute later, but that user keeps getting NXDOMAIN for a while. Why?"
+  options={['Resolvers cache negative answers for the zone’s negative TTL from the SOA record', 'Root servers need a day to learn new records', 'Browsers permanently block names that once failed', 'DNSSEC delays new records by 24 hours']}
+  answer={0}
+  explain="Negative caching (RFC 2308) stores NXDOMAIN for the SOA negative TTL. Keep that value modest in zones where you create names often."
+/>
 
 ## Interview questions
 

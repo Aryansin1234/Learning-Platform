@@ -93,13 +93,13 @@ A structure that works for almost any case:
     { id: 'pilot', label: 'Pilot and metric', sub: 'how we will know', x: 92, y: 50, kind: 'queue' },
   ]}
   steps={[
-    { from: 'cand', to: 'int', label: 'min 0-8: clarifying questions', detail: 'Goal, metric, scale, users, data available, constraints. Write the answers down where the interviewer can see them.' },
-    { from: 'int', to: 'cand', label: 'waste is 4% of sales, 200 stores', detail: 'The interviewer gives numbers when asked. Candidates who do not ask never get them, and their estimates float.' },
-    { from: 'cand', to: 'tree', label: 'min 8-18: decompose into drivers', detail: 'Over-ordering, poor forecasts, shelf-life handling, markdown timing, store execution. Each leaf is a candidate use case.' },
-    { from: 'tree', to: 'pick', label: 'min 18-23: prioritise and choose', tone: 'ok', detail: 'Rough value and feasibility for each leaf. Choose one and say why, out loud, including what you are not doing.' },
-    { from: 'pick', to: 'design', label: 'min 23-38: design it', detail: 'Data sources, joins, model or rules, how a store manager sees the output, how it runs nightly, what happens when data is late.' },
-    { from: 'int', to: 'cand', label: 'curveball: data is a mess', tone: 'warn', detail: 'Interviewers commonly inject a constraint. Adapt the plan rather than defending it: what is the simplest version that still works?' },
-    { from: 'design', to: 'pilot', label: 'min 38-46: metric, pilot, risks', detail: 'Baseline, pilot stores versus control stores, adoption risk with store managers, next use cases.' },
+    { phase: 'Clarify', from: 'cand', to: 'int', label: 'min 0-8: clarifying questions', detail: 'Goal, metric, scale, users, data available, constraints. Write the answers down where the interviewer can see them.' },
+    { from: 'int', to: 'cand', label: 'waste is 4% of sales, 200 stores', state: { cand: 'waste 4%, 200 stores' }, detail: 'The interviewer gives numbers when asked. Candidates who do not ask never get them, and their estimates float.' },
+    { phase: 'Decompose', from: 'cand', to: 'tree', label: 'min 8-18: decompose into drivers', state: { tree: '5 drivers' }, detail: 'Over-ordering, poor forecasts, shelf-life handling, markdown timing, store execution. Each leaf is a candidate use case.' },
+    { from: 'tree', to: 'pick', label: 'min 18-23: prioritise and choose', tone: 'ok', state: { pick: 'one leaf chosen' }, detail: 'Rough value and feasibility for each leaf. Choose one and say why, out loud, including what you are not doing.' },
+    { phase: 'Design', from: 'pick', to: 'design', label: 'min 23-38: design it', state: { design: 'nightly job + UI' }, detail: 'Data sources, joins, model or rules, how a store manager sees the output, how it runs nightly, what happens when data is late.' },
+    { from: 'int', to: 'cand', label: 'curveball: data is a mess', tone: 'warn', state: { design: 'simplified v1' }, detail: 'Interviewers commonly inject a constraint. Adapt the plan rather than defending it: what is the simplest version that still works?' },
+    { phase: 'Close', from: 'design', to: 'pilot', label: 'min 38-46: metric, pilot, risks', state: { pilot: 'pilot vs control' }, detail: 'Baseline, pilot stores versus control stores, adoption risk with store managers, next use cases.' },
     { from: 'cand', to: 'int', label: 'min 46-50: summarise', tone: 'ok', detail: 'Thirty seconds: the problem, the first project, the expected impact and how you would know. Ending crisply is a strong signal.' },
   ]}
 />
@@ -476,6 +476,22 @@ Reading order on this site: [What a Forward Deployed Engineer Does](#/forward-de
 <Callout type="analogy">
 An FDE loop is like the hiring process for an **expedition guide** rather than a gym trainer. They check you are fit (coding), but mostly they want to see you read a confusing map (decomposition), cope when the weather turns (curveballs and debugging), keep an anxious client calm and honest about the risks (role-play), plan a route with the gear you actually have (system design), and tell stories of past trips where you got people home (behavioural).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Twenty-five minutes into a 50 minute decomposition case, you have a detailed driver tree but have not chosen a first project. What is the best move?"
+  options={['Keep adding branches to show thoroughness', 'Pick one leaf, say why and what you are deferring, and move on to the design', 'Ask the interviewer which leaf they prefer and wait for an answer', 'Restart with a different framework that fits the case better']}
+  answer={1}
+  explain="Pacing is part of the signal. Committing to one use case with explicit reasoning leaves time for design, metrics and the pilot."
+/>
+
+<Quiz
+  q="For the grocery food-waste case, which first project is strongest?"
+  options={['A company-wide data lake before any use case is chosen', 'Computer vision to detect spoiled produce in every store', 'Better ordering for a few high-waste fresh categories in pilot stores, measured against control stores', 'A chatbot that lets store managers ask questions about waste']}
+  answer={2}
+  explain="It targets a large driver with data the chain already has, is small enough to ship quickly and has a credible way to measure impact."
+/>
 
 ## Interview questions
 

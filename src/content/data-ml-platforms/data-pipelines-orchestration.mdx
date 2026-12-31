@@ -1,0 +1,385 @@
+export const meta = {
+  title: 'Data Pipelines & Orchestration',
+  summary: 'How raw data becomes trusted tables: ETL vs ELT, DAG orchestrators like Airflow and Dagster, dbt, and jobs you can safely re-run and backfill.',
+  level: 'Core',
+  tags: ['ETL', 'ELT', 'DAG', 'Airflow', 'Dagster', 'Prefect', 'dbt', 'backfill', 'idempotency', 'modern data stack'],
+  order: 1,
+};
+
+<Callout type="tldr">
+A data pipeline moves data from where it is produced (apps, SaaS tools, event streams) to where it is used (warehouse tables, dashboards, ML features). An **orchestrator** runs the steps as a **DAG** on a schedule or on events, retries failures and tracks what ran. Good pipelines are **idempotent** (safe to re-run), **partitioned** (process one day or hour at a time) and **backfillable** (re-run history without hand edits).
+</Callout>
+
+## Definition
+
+A **data pipeline** is a sequence of steps that **extracts** data from sources, **transforms** it (clean, join, aggregate) and **loads** it into a destination. A **workflow orchestrator** is the system that decides **when** each step runs, **in what order**, **with what parameters**, and what to do when one fails.
+
+- **ETL** (extract, transform, load): transform on a separate engine before loading. The classic pattern from the Informatica and SSIS era, still used when data must be cleaned or masked before it lands.
+- **ELT** (extract, load, transform): load raw data first, then transform **inside** the warehouse or lakehouse with SQL. The default since cloud warehouses made compute cheap and elastic.
+- **DAG** (directed acyclic graph): tasks are nodes, dependencies are edges, and there are no cycles, so there is always a valid run order.
+
+```mermaid
+%% ELT: land raw data first, then model it in layers inside the warehouse
+flowchart LR
+  subgraph Sources
+    PG[("Postgres (orders)")]
+    SF["Salesforce API"]
+    EV["Click events (Kafka)"]
+  end
+  PG -->|"CDC / batch extract"| RAW
+  SF -->|"Fivetran / Airbyte"| RAW
+  EV -->|"Kafka Connect / Snowpipe"| RAW
+  subgraph Warehouse ["Warehouse or lakehouse"]
+    RAW["raw / bronze"] --> STG["staging / silver (dbt)"] --> MART["marts / gold (dbt)"]
+  end
+  MART --> BI["BI dashboards"]
+  MART --> ML["ML features"]
+  MART --> RETL["Reverse ETL to CRM"]
+```
+
+## Why it matters
+
+- **Every number a company trusts goes through a pipeline.** Revenue dashboards, finance close, ML training sets and regulatory reports are all outputs of pipelines. A silent bug in one is a wrong board slide.
+- **Failures are normal.** Source APIs rate-limit, files arrive late, schemas change. Orchestration turns those into retries and alerts instead of a 3 a.m. manual fix.
+- **History gets rewritten.** Business logic changes ("count refunds differently from March"), so you must recompute months of data. Without idempotent, partitioned jobs that is a week of risky manual work.
+- **Cost.** Warehouse compute is billed per second. A pipeline that reprocesses all history every night instead of one new partition can cost 100x more.
+
+<KeyNumbers items={[
+  { value: '1 partition', label: 'Unit of work: one day or hour of data per task run' },
+  { value: '3 retries', label: 'Typical per-task retry budget with exponential backoff' },
+  { value: '15 min–24 h', label: 'Common batch freshness SLAs' },
+  { value: '~200–2,000', label: 'Models in a mid-size company’s dbt project' },
+  { value: '30M+', label: 'Monthly PyPI downloads of Apache Airflow (2025)' },
+  { value: '128 MB–1 GB', label: 'Healthy Parquet file size range for lake tables' },
+]} />
+
+## How it works
+
+### ETL vs ELT
+
+| | ETL | ELT |
+| --- | --- | --- |
+| Where transforms run | Separate engine (Spark, Informatica, custom Python) | Inside the warehouse or lakehouse (SQL, dbt) |
+| Raw data kept? | Often not; only cleaned output lands | Yes, raw tables are kept and replayable |
+| Who writes transforms | Data engineers | Analytics engineers and analysts in SQL |
+| Good for | PII masking before landing, heavy non-SQL processing, legacy systems | Most analytics, fast iteration, cheap re-modelling |
+| Typical tools | Spark, Informatica, AWS Glue, SSIS | Fivetran or Airbyte + Snowflake / BigQuery / Databricks + dbt |
+
+Most real platforms are hybrid: ELT for business data, Spark or Flink ETL for heavy logs and events, and a streaming path where latency matters (see [batch vs stream](#/communication/batch-vs-stream)).
+
+### The orchestrator
+
+An orchestrator has the same core parts regardless of brand:
+
+<Layers title="Inside a workflow orchestrator" items={[
+  { title: 'UI and API', detail: 'See runs, logs, lineage of tasks; trigger, pause, clear and backfill.', tags: ['Airflow UI', 'Dagster UI', 'Prefect Cloud'] },
+  { title: 'Scheduler', detail: 'Turns schedules (cron), data events and sensors into DAG runs with a logical date or partition key.', tags: ['cron', 'assets', 'sensors'] },
+  { title: 'Executor', detail: 'Hands ready tasks to workers and enforces concurrency, pools and priorities.', tags: ['Celery', 'Kubernetes', 'ECS'] },
+  { title: 'Workers', detail: 'Run task code: SQL, Python, Spark submit, dbt build. Should be stateless and disposable.', tags: ['pods', 'containers'] },
+  { title: 'Metadata DB', detail: 'Stores DAG runs, task states, retries, XComs and partition status.', tags: ['Postgres', 'MySQL'] },
+]} />
+
+<Steps items={[
+  { title: 'Parse', detail: 'The orchestrator loads pipeline definitions from code (Python files, YAML, dbt manifest) and builds the DAG.' },
+  { title: 'Schedule', detail: 'When a schedule fires or upstream data lands, it creates a run for a specific interval, for example ds = 2026-03-14.' },
+  { title: 'Resolve dependencies', detail: 'Tasks whose upstream tasks succeeded become ready. Independent branches run in parallel.' },
+  { title: 'Execute', detail: 'Workers run each task with the interval as a parameter, so the same code processes any day.' },
+  { title: 'Retry or alert', detail: 'Failures retry with backoff. After the retry budget, the run fails and pages the owner.' },
+  { title: 'Record', detail: 'State, duration, rows written and partition status go to the metadata DB, enabling backfills and SLAs.' },
+]} />
+
+### A daily incremental load, step by step
+
+<Walkthrough
+  title="Airflow runs one daily partition of the orders pipeline"
+  height={340}
+  nodes={[
+    { id: 'sched', label: 'Airflow', sub: 'scheduler + worker', x: 12, y: 50, kind: 'service' },
+    { id: 'src', label: 'Orders DB', sub: 'Postgres replica', x: 40, y: 16, kind: 'db' },
+    { id: 'lake', label: 'S3 raw zone', sub: 'Parquet', x: 40, y: 84, kind: 'external' },
+    { id: 'wh', label: 'Snowflake', sub: 'raw + marts', x: 66, y: 50, kind: 'db' },
+    { id: 'dbt', label: 'dbt', sub: 'build + tests', x: 90, y: 16, kind: 'worker' },
+    { id: 'bi', label: 'Dashboard', sub: 'Looker', x: 90, y: 84, kind: 'client' },
+  ]}
+  steps={[
+    { phase: 'Extract', from: 'sched', to: 'sched', label: 'run orders_daily ds=2026-03-14', state: { sched: 'ds=2026-03-14 running' }, detail: 'At 01:00 UTC the scheduler creates a run for the previous day. The date is a parameter, not now().' },
+    { from: 'sched', to: 'src', label: 'SELECT … WHERE updated_at in ds', detail: 'Extract only rows changed in that window from a read replica, so the primary is not loaded.' },
+    { from: 'src', to: 'lake', label: 'PUT dt=2026-03-14/part-0.parquet', state: { lake: 'dt=2026-03-14 written' }, detail: 'The extract overwrites the whole day folder. Re-running writes the same files again, not duplicates.' },
+    { phase: 'Load', from: 'lake', to: 'wh', label: 'COPY INTO raw.orders', detail: 'The raw table is loaded for that partition. Raw data is kept forever so models can be rebuilt.' },
+    { from: 'wh', to: 'wh', label: 'DELETE ds + INSERT ds (one txn)', state: { wh: 'raw ds replaced' }, detail: 'Replacing the partition in one transaction is what makes the load idempotent.' },
+    { phase: 'Transform', from: 'sched', to: 'dbt', label: 'dbt build --select orders+', state: { dbt: 'building orders+' }, detail: 'Airflow triggers dbt for the orders model and everything downstream of it.' },
+    { from: 'dbt', to: 'wh', label: 'MERGE INTO fct_orders', state: { wh: 'fct_orders merged' }, detail: 'Incremental models only process the new partition, then run not_null, unique and freshness tests.' },
+    { from: 'dbt', to: 'sched', label: 'build OK · 42 tests passed', tone: 'ok', state: { dbt: '42 tests passed', sched: 'ds=2026-03-14 success' }, detail: 'If any test failed, downstream marts would not be published and the owner would be paged.' },
+    { phase: 'Publish', from: 'sched', to: 'bi', label: 'asset updated → refresh', tone: 'ok', state: { bi: 'refreshed' }, detail: 'The dashboard refresh is triggered by the data landing, not by a guessed cron time.' },
+  ]}
+/>
+
+### Idempotent and backfillable jobs
+
+A job is **idempotent** if running it twice for the same input gives the same result as running it once. That is what lets you retry blindly and backfill safely. The rules:
+
+- **Parameterise by interval.** The task receives `ds` or a partition key; it never reads the wall clock to decide what to process.
+- **Overwrite, don't append.** Write a whole partition with `INSERT OVERWRITE`, `DELETE … INSERT` in one transaction, or `MERGE` on a natural key. Plain `INSERT` duplicates rows on retry.
+- **Deterministic inputs.** Read from immutable, partitioned raw data, not from a live table that changes between retries.
+- **No side effects mid-task.** Sending emails or calling external APIs belongs in a separate, explicitly deduplicated step (see [idempotency](#/communication/idempotency)).
+
+```sql
+-- dbt incremental model: reprocess a 3-day lookback window, merge on the key
+{{ config(
+    materialized = 'incremental',
+    unique_key = 'order_id',
+    incremental_strategy = 'merge',
+    partition_by = {'field': 'order_date', 'data_type': 'date'}
+) }}
+
+select
+    order_id,
+    customer_id,
+    cast(created_at as date)  as order_date,
+    amount_cents / 100.0      as amount,
+    status,
+    updated_at
+from {{ source('raw', 'orders') }}
+{% if is_incremental() %}
+  -- late-arriving updates: look back 3 days, not just 1
+  where updated_at >= (select max(updated_at) - interval '3 days' from {{ this }})
+{% endif %}
+```
+
+A **backfill** re-runs the same DAG for a range of past intervals, for example every day of 2025 after a logic change. With partitioned, idempotent tasks it is one command and the orchestrator parallelises it with a concurrency limit so you don't melt the warehouse:
+
+```bash
+# Airflow 3: scheduler-managed backfill, 8 days at a time
+airflow backfill create --dag-id orders_daily \
+  --from-date 2025-01-01 --to-date 2025-12-31 --max-active-runs 8
+
+# Dagster: materialise a partition range of an asset
+dagster asset materialize --select fct_orders --partition-range 2025-01-01...2025-12-31
+```
+
+### Task-centric vs asset-centric orchestration
+
+```python
+# Airflow 3 TaskFlow: tasks, with an asset as the output
+from airflow.sdk import dag, task, Asset
+from pendulum import datetime
+
+orders = Asset("s3://lake/raw/orders")
+
+@dag(schedule="@daily", start_date=datetime(2025, 1, 1), catchup=False)
+def orders_daily():
+    @task(retries=3, outlets=[orders])
+    def extract(ds=None):
+        copy_partition("orders", ds)   # overwrite dt=ds
+
+    extract()
+
+orders_daily()
+```
+
+```python
+# Dagster: declare the asset; the framework derives the DAG and partitions
+import dagster as dg
+
+daily = dg.DailyPartitionsDefinition(start_date="2025-01-01")
+
+@dg.asset(partitions_def=daily)
+def raw_orders(context: dg.AssetExecutionContext):
+    copy_partition("orders", context.partition_key)
+
+@dg.asset(partitions_def=daily, deps=[raw_orders])
+def fct_orders(context: dg.AssetExecutionContext):
+    run_sql("fct_orders.sql", ds=context.partition_key)
+```
+
+**Task-centric** tools (classic Airflow) describe *what to run*. **Asset-centric** tools (Dagster, and Airflow 3 assets) describe *what data should exist*, which makes lineage, freshness and "what is stale?" first-class questions.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'DAG', def: 'Directed acyclic graph of tasks; edges are dependencies, so there is always a valid order.' },
+  { term: 'Logical date / ds', def: 'The data interval a run is responsible for, not the time it actually ran.' },
+  { term: 'Partition', def: 'A slice of a table (usually by date) that is written and re-written as one unit.' },
+  { term: 'Idempotent task', def: 'Running it N times for the same input leaves the same output as running it once.' },
+  { term: 'Backfill', def: 'Running a pipeline for past intervals, after a bug fix or a new model.' },
+  { term: 'Catchup', def: 'Airflow behaviour that schedules all missed intervals since start_date.' },
+  { term: 'Sensor', def: 'A task that waits for a condition, such as a file landing or a partition existing.' },
+  { term: 'Asset', def: 'A named data product (table, file, model) whose freshness the orchestrator tracks.' },
+  { term: 'Medallion', def: 'Bronze (raw), silver (cleaned), gold (business-ready) layering of lake tables.' },
+  { term: 'Reverse ETL', def: 'Syncing modelled warehouse data back into operational tools like Salesforce or HubSpot.' },
+]} />
+
+### The modern data stack
+
+| Layer | Job | Common tools (2025–26) |
+| --- | --- | --- |
+| Ingestion | Copy data from DBs, SaaS and events | Fivetran, Airbyte, dlt, Debezium, Kafka Connect |
+| Storage | Durable, cheap, queryable tables | Snowflake, BigQuery, Databricks, Iceberg on S3 |
+| Transformation | SQL models, tests, docs | dbt, SQLMesh, Spark, Databricks Lakeflow |
+| Orchestration | Scheduling, dependencies, retries | Airflow, Dagster, Prefect, Temporal for app workflows |
+| Quality and catalog | Tests, lineage, ownership | dbt tests, Soda, Great Expectations, DataHub, Unity Catalog |
+| Activation | Dashboards, reverse ETL, ML | Looker, Power BI, Hightouch, Census, feature stores |
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'ELT keeps raw data, so any model can be rebuilt from scratch when logic changes',
+    'DAG orchestration gives retries, parallelism, alerting and a history of every run',
+    'Partitioned, idempotent jobs make backfills a single command instead of a project',
+    'dbt brings software practice to SQL: version control, code review, tests, docs, CI',
+    'Asset-aware orchestration answers what is stale and who is affected by a failure',
+  ]}
+  cons={[
+    'Batch pipelines add latency; hourly or daily freshness is not enough for fraud or pricing',
+    'Self-hosted Airflow is real operational work: scheduler tuning, upgrades, worker scaling',
+    'ELT can run up large warehouse bills when models are full refreshes',
+    'Many small tools in the modern data stack mean many vendors, contracts and failure points',
+    'DAG sprawl: thousands of loosely owned tasks become hard to reason about',
+  ]}
+/>
+
+## Best practices
+
+- **One task, one partition, one responsibility.** Keep tasks small enough to retry cheaply and large enough to avoid scheduler overhead (seconds-long tasks are too small).
+- **Never use the wall clock inside a task.** Use the logical date or partition key passed in by the orchestrator.
+- **Write with overwrite or merge semantics,** and make the write atomic (transaction, Iceberg or Delta commit, or write-then-rename).
+- **Handle late data** with a lookback window (re-process the last 2–3 days) or event-time partitions plus CDC.
+- **Keep orchestration thin.** The orchestrator should trigger Spark, dbt or SQL, not run heavy pandas jobs on its own workers.
+- **Trigger on data, not time.** Use assets, sensors or dataset events so downstream jobs start when inputs actually land.
+- **Gate publishing on tests.** Build into a staging schema, run tests, then swap (blue-green tables or dbt `--defer` + clone).
+- **Set SLAs and owners** on every important asset so failures page the right team.
+- **Pin and containerise** task environments so a library upgrade does not break unrelated DAGs.
+
+## Real-world examples
+
+<Callout type="example">
+- **Airbnb** created Airflow in 2014 to manage thousands of interdependent batch jobs; it became an Apache top-level project in 2019.
+- **Shopify, GitLab and JetBlue** run large dbt projects with thousands of models and CI that builds only changed models and their children.
+- **Lyft** built Flyte for ML and data workflows with typed, versioned tasks on Kubernetes.
+- **Netflix** runs Maestro, its open-sourced workflow orchestrator, scheduling hundreds of thousands of workflows a day.
+- **Uber** migrated much of its batch scheduling to Kubernetes-based infrastructure while keeping Hive and Spark pipelines partitioned by date for easy backfill.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2004–2010', title: 'Cron + Hadoop', detail: 'Pipelines were cron jobs and Oozie XML workflows on Hadoop clusters.' },
+  { when: '2014–2015', title: 'Airflow and Luigi', detail: 'Pipelines as Python code, DAGs with a UI. Spotify’s Luigi and Airbnb’s Airflow lead.' },
+  { when: '2016–2020', title: 'Cloud warehouses + ELT', detail: 'Snowflake, BigQuery and Redshift make in-warehouse transforms cheap; dbt and Fivetran define the modern data stack.' },
+  { when: '2019–2022', title: 'Asset-centric orchestrators', detail: 'Dagster and Prefect focus on data assets, typing and local development.' },
+  { when: '2024', title: 'Open table formats win', detail: 'Iceberg and Delta become the shared storage layer; Databricks buys Tabular and Snowflake supports Iceberg natively.' },
+  { when: '2025', title: 'Airflow 3 and dbt Fusion', detail: 'Airflow 3 adds DAG versioning, assets, a task execution API and managed backfills. dbt ships the Rust-based Fusion engine.' },
+]} />
+
+<Callout type="trend">
+- **Consolidation**: Fivetran acquired Tobiko (SQLMesh) and announced a merger with dbt Labs in 2025, pulling ingestion and transformation into one vendor.
+- **Declarative pipelines**: Databricks Lakeflow Declarative Pipelines (formerly Delta Live Tables) and Snowflake Dynamic Tables let you declare target tables and freshness; the engine works out the incremental plan.
+- **Python-native ingestion** with `dlt` and DuckDB lets small teams build pipelines without a heavy platform.
+- **AI agents in pipelines**: LLM steps for classification and extraction run as tasks, which makes cost controls and caching part of pipeline design.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Apache Airflow', tagline: 'The default, task-centric', points: ['Largest ecosystem of providers and operators', 'Airflow 3 adds assets and DAG versioning', 'Managed: Astronomer, MWAA, Cloud Composer', 'Heavier to run yourself'] },
+  { title: 'Dagster', tagline: 'Asset-centric and typed', points: ['Software-defined assets with partitions', 'Strong local dev, testing and lineage UI', 'Native dbt integration per model', 'Smaller ecosystem than Airflow'] },
+  { title: 'Prefect', tagline: 'Pythonic and dynamic', points: ['Any Python function becomes a flow', 'Dynamic, runtime-generated workflows', 'Events and automations built in', 'Less opinionated about data assets'] },
+]} />
+
+| | Data orchestrator (Airflow, Dagster) | Durable execution (Temporal) | Stream processor (Flink) |
+| --- | --- | --- | --- |
+| Unit of work | Task over a data interval | Code function with durable state | Event or window |
+| Latency | Minutes to hours | Milliseconds to days | Milliseconds to seconds |
+| Typical use | Batch ETL/ELT, ML training jobs | Business workflows, sagas | Real-time aggregations, alerts |
+
+## Analogy
+
+<Callout type="analogy">
+A pipeline is a **restaurant kitchen’s prep list**. Raw ingredients arrive (extract), get stored in the walk-in (load) and are prepped into dishes (transform). The orchestrator is the **head chef’s ticket rail**: it knows the sauce must be done before plating, re-assigns work when a cook is out, and can remake yesterday’s batch exactly the same way because the recipe takes the date as an input.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A daily Airflow DAG run with logical date ds = 2026-03-14 starts at 01:00 UTC on 2026-03-15. Which data should it process?"
+  options={['Data from 2026-03-15, the day the run starts', 'The data interval for 2026-03-14, which has closed by the time the run starts', 'Everything up to the current wall-clock time', 'The last 24 hours counted back from the start time']}
+  answer={1}
+  explain="A scheduled run fires after its data interval ends and is parameterised by that interval. Reading the clock instead makes retries and backfills process the wrong window."
+/>
+
+<Quiz
+  q="A Looker dashboard refreshes on a 06:00 cron, but the upstream pipeline sometimes finishes at 06:30, so users see yesterday’s numbers. What is the best fix?"
+  options={['Move the cron to 08:00 to be safe', 'Run the pipeline twice a night', 'Add more Airflow workers', 'Trigger the refresh from data availability, such as dataset or asset events, instead of a fixed time']}
+  answer={3}
+  explain="Data-aware scheduling ties downstream work to the actual landing of upstream data. A later cron only shrinks the race window and delays data every day."
+/>
+
+## Interview questions
+
+<QA q="What is the difference between ETL and ELT, and why did ELT become the default?">
+
+In **ETL** data is transformed on a separate engine before it is loaded, so only cleaned data lands. In **ELT** raw data is loaded first and transformed inside the warehouse with SQL.
+
+ELT won because cloud warehouses made storage cheap and compute elastic, so keeping raw data and transforming in place is simpler. Raw data is replayable, analysts can own SQL models with dbt, and logic changes just rebuild models. ETL is still right when data must be masked before landing, or when processing is heavy and not SQL-shaped (images, logs at petabyte scale).
+
+</QA>
+
+<QA q="What makes a pipeline task idempotent, and why does it matter?">
+
+Running it twice for the same interval leaves the same result as running it once. You get there by:
+
+- taking the interval as a parameter instead of reading the clock,
+- reading immutable inputs,
+- writing with overwrite or merge semantics in an atomic commit,
+- isolating external side effects behind deduplication keys.
+
+It matters because orchestrators retry automatically and backfills re-run history. A non-idempotent `INSERT` doubles revenue on the first retry.
+
+</QA>
+
+<QA q="How would you backfill two years of data after changing a business rule?">
+
+1. Make sure the model is **partitioned** and **idempotent**.
+2. Build the new version into a **separate table or schema** so production keeps serving.
+3. Run the backfill through the orchestrator for the date range with a **concurrency limit** to protect warehouse capacity and source systems.
+4. **Validate**: compare row counts and key metrics old vs new per partition, explain the differences.
+5. **Swap** atomically (rename, view switch or table clone) and notify downstream owners.
+6. Keep the old table for a rollback window.
+
+</QA>
+
+<QA q="How do you handle late-arriving data in a daily batch pipeline?">
+
+Options, often combined:
+
+- **Lookback window**: each run re-processes the last N days and merges on a key.
+- **Partition by processing date** for raw data, and by event date for marts that are rebuilt for affected days.
+- **CDC with updated_at** so changed rows are picked up whenever they arrive.
+- **Sensors / completeness checks** that wait until the source signals the day is closed.
+
+The trade-off is cost (more reprocessing) versus correctness and freshness.
+
+</QA>
+
+<QA q="Airflow vs Dagster vs Prefect: how would you choose?">
+
+- **Airflow** if you need the broadest integrations, a managed offering in your cloud, and a team that already knows it. Airflow 3 closes much of the asset gap.
+- **Dagster** if your platform is data-asset centric (dbt-heavy, lots of partitions) and you value lineage, local testing and type checks.
+- **Prefect** if workflows are dynamic Python code and you want minimal ceremony.
+
+The bigger decisions are usually: managed vs self-hosted, how you run compute (Kubernetes, Databricks, warehouse), and whether you trigger on data events.
+
+</QA>
+
+<QA q="What should and should not run inside the orchestrator?">
+The orchestrator should **coordinate**: trigger Spark jobs, dbt builds, warehouse SQL, Kubernetes pods, and track state. It should **not** do heavy compute on its own workers (large pandas joins, model training), pass large data between tasks through its metadata DB (big XComs), or hold business state. Keeping it thin makes it reliable and lets compute scale independently.
+</QA>
+
+<QA q="How does dbt fit into a data platform?">
+dbt is the **transformation layer** of ELT. You write `SELECT` statements as models; dbt resolves dependencies with `ref()`, builds them in order as tables, views or incremental models, runs tests (unique, not_null, relationships, custom), and generates docs and lineage. It does not extract or schedule by itself; an orchestrator or dbt Cloud triggers it. In CI, `state:modified+` builds only changed models and their children.
+</QA>
+
+<Callout type="key">
+A good pipeline is **boring to re-run**: partitioned by interval, idempotent writes, raw data kept, tests gate publishing, and the orchestrator only coordinates. In interviews, say ELT for analytics, explain idempotency and backfills concretely, and pick an orchestrator by its model (tasks vs assets), not by fashion.
+</Callout>

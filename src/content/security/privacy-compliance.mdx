@@ -152,16 +152,16 @@ Deleting a user from every database, log, cache, search index and **backup** is 
     { id: 'audit', label: 'Audit log', sub: 'append-only', x: 88, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'user', to: 'dsr', label: 'POST /privacy/requests erasure', detail: 'The user asks to be forgotten from account settings. The request gets an ID and a one-month deadline.' },
-    { from: 'dsr', to: 'dsr', label: 'verify identity, check legal holds', detail: 'Re-authenticate the user. Some data must be kept by law, for example invoices for tax, so it is restricted rather than erased.' },
-    { from: 'dsr', to: 'bus', label: 'user.erasure.requested u-42', detail: 'One event fans out to every service registered in the data map as holding personal data.' },
-    { from: 'bus', to: 'svc', label: 'consume: delete or anonymise u-42', detail: 'Each service deletes rows, anonymises what it must keep (order totals for finance), and purges caches and search indexes.' },
-    { from: 'svc', to: 'bus', label: 'user.erasure.completed', tone: 'ok', detail: 'Each service reports back with its name and what it did. Missing replies are retried and escalated.' },
-    { from: 'bus', to: 'dsr', label: 'all 14 services confirmed', tone: 'ok', detail: 'The orchestrator tracks completion per service, so it can prove every system handled the request.' },
-    { from: 'dsr', to: 'keys', label: 'DELETE key u-42 (crypto-shred)', tone: 'warn', detail: 'The user’s data key is destroyed. Copies of their data in backups, Kafka topics and data lake files were encrypted with it.' },
-    { from: 'keys', to: 'dsr', label: 'key destroyed', tone: 'ok', detail: 'Those copies are now unreadable ciphertext. Backups still expire on their normal schedule, and restores cannot bring the user back.' },
-    { from: 'dsr', to: 'audit', label: 'append: request id, done, no PII', detail: 'Record that the erasure happened, when, and which systems confirmed, without storing the erased personal data again.' },
-    { from: 'dsr', to: 'user', label: 'erasure confirmed', tone: 'ok', detail: 'The user is notified, within the legal deadline.' },
+    { phase: 'Request', from: 'user', to: 'dsr', label: 'POST /privacy/requests erasure', state: { dsr: 'request open · 1 month' }, detail: 'The user asks to be forgotten from account settings. The request gets an ID and a one-month deadline.' },
+    { from: 'dsr', to: 'dsr', label: 'verify identity, check legal holds', state: { dsr: 'verified · holds noted' }, detail: 'Re-authenticate the user. Some data must be kept by law, for example invoices for tax, so it is restricted rather than erased.' },
+    { phase: 'Fan-out', from: 'dsr', to: 'bus', label: 'user.erasure.requested u-42', detail: 'One event fans out to every service registered in the data map as holding personal data.' },
+    { from: 'bus', to: 'svc', label: 'consume: delete or anonymise u-42', state: { svc: 'erasing u-42' }, detail: 'Each service deletes rows, anonymises what it must keep (order totals for finance), and purges caches and search indexes.' },
+    { from: 'svc', to: 'bus', label: 'user.erasure.completed', tone: 'ok', state: { svc: 'u-42 erased' }, detail: 'Each service reports back with its name and what it did. Missing replies are retried and escalated.' },
+    { from: 'bus', to: 'dsr', label: 'all 14 services confirmed', tone: 'ok', state: { dsr: '14/14 confirmed' }, detail: 'The orchestrator tracks completion per service, so it can prove every system handled the request.' },
+    { phase: 'Shred', from: 'dsr', to: 'keys', label: 'DELETE key u-42 (crypto-shred)', tone: 'warn', detail: 'The user’s data key is destroyed. Copies of their data in backups, Kafka topics and data lake files were encrypted with it.' },
+    { from: 'keys', to: 'dsr', label: 'key destroyed', tone: 'ok', state: { keys: 'u-42 key gone' }, detail: 'Those copies are now unreadable ciphertext. Backups still expire on their normal schedule, and restores cannot bring the user back.' },
+    { phase: 'Close', from: 'dsr', to: 'audit', label: 'append: request id, done, no PII', state: { audit: 'erasure recorded' }, detail: 'Record that the erasure happened, when, and which systems confirmed, without storing the erased personal data again.' },
+    { from: 'dsr', to: 'user', label: 'erasure confirmed', tone: 'ok', state: { dsr: 'request closed' }, detail: 'The user is notified, within the legal deadline.' },
   ]}
 />
 
@@ -244,6 +244,22 @@ Deleting a user from every database, log, cache, search index and **backup** is 
 <Callout type="analogy">
 Treat personal data like **someone else's belongings left in your care**. GDPR is the agreement about what you may do with them and the owner's right to see them or take them back. HIPAA and PCI DSS are the **safe deposit rules** for especially valuable items. Tokenization is giving the item to a bank vault and keeping only a **claim ticket**. Crypto-shredding is **destroying the only key** to a locked box, so wherever copies of the box ended up, nobody can open them.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="After user u-42 was crypto-shredded, an old backup containing their encrypted records is restored. What happens to that data?"
+  options={['It is readable again, so the erasure must be repeated', 'It stays unreadable ciphertext, because the per-user key no longer exists', 'The restore fails as a whole', 'KMS re-creates the key from the backup metadata']}
+  answer={1}
+  explain="Crypto-shredding works only if the keys are not restored with the data. With the key destroyed, every copy encrypted under it stays opaque."
+/>
+
+<Quiz
+  q="Under GDPR, how long does a controller normally have to answer a right-to-erasure request?"
+  options={['72 hours', '7 days', 'One month, extendable by two more months for complex requests', 'One year']}
+  answer={2}
+  explain="Data subject requests have a one-month deadline with a possible extension. 72 hours is the deadline for notifying a regulator about a personal data breach."
+/>
 
 ## Interview questions
 

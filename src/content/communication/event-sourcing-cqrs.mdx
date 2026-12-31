@@ -131,16 +131,16 @@ A **projection** (projector) subscribes to events and updates a **read model**: 
     { id: 'query', label: 'Query API', sub: 'GET endpoints', x: 36, y: 84, kind: 'service' },
   ]}
   steps={[
-    { from: 'user', to: 'cmd', label: 'POST /orders/42/ship', detail: 'The client sends a ShipOrder command. Commands are requests that can be rejected; events are facts that already happened.' },
-    { from: 'cmd', to: 'store', label: 'read stream order-42', detail: 'The handler loads the order stream (or its latest snapshot plus newer events). It finds 7 events.' },
-    { from: 'cmd', to: 'cmd', label: 'replay v1..v7, check paid', detail: 'Events are folded into the aggregate state. The rule says only paid, unshipped orders can ship, and this one qualifies.' },
-    { from: 'cmd', to: 'store', label: 'append OrderShipped, expected v7', detail: 'The append succeeds only if nobody else wrote to order-42 since version 7. The stream is now at version 8.' },
-    { from: 'cmd', to: 'user', label: '202 Accepted, version 8', tone: 'ok', detail: 'The command side is done. It returns the new version so the client can wait for read models that have caught up to it.' },
-    { from: 'store', to: 'proj', label: 'event OrderShipped @ pos 99812', detail: 'The projector has a catch-up subscription on all order events and receives the new one a few milliseconds later.' },
-    { from: 'proj', to: 'read', label: 'UPDATE status, checkpoint=99812', detail: 'In one DB transaction it updates the summary row and its checkpoint, so a crash cannot apply the event twice.' },
-    { from: 'user', to: 'query', label: 'GET /orders/42', detail: 'The client reads through the query side, which never touches the event store.' },
-    { from: 'query', to: 'read', label: 'SELECT * FROM order_summary', detail: 'A single indexed lookup on a denormalised row: fast and cheap to scale with replicas.' },
-    { from: 'query', to: 'user', label: '200 status=shipped', tone: 'ok', detail: 'Had the query arrived before the projector ran, it would show paid. That gap is the eventual consistency CQRS accepts.' },
+    { phase: 'Command', from: 'user', to: 'cmd', label: 'POST /orders/42/ship', ms: 30, detail: 'The client sends a ShipOrder command. Commands are requests that can be rejected; events are facts that already happened.' },
+    { from: 'cmd', to: 'store', label: 'read stream order-42', ms: 2, detail: 'The handler loads the order stream (or its latest snapshot plus newer events). It finds 7 events.' },
+    { from: 'cmd', to: 'cmd', label: 'replay v1..v7, check paid', ms: 1, state: { cmd: 'order-42 paid, v7' }, detail: 'Events are folded into the aggregate state. The rule says only paid, unshipped orders can ship, and this one qualifies.' },
+    { from: 'cmd', to: 'store', label: 'append OrderShipped, expected v7', ms: 3, state: { store: 'order-42 at v8' }, detail: 'The append succeeds only if nobody else wrote to order-42 since version 7. The stream is now at version 8.' },
+    { from: 'cmd', to: 'user', label: '202 Accepted, version 8', tone: 'ok', ms: 30, state: { user: 'saw version 8' }, detail: 'The command side is done. It returns the new version so the client can wait for read models that have caught up to it.' },
+    { phase: 'Projection', from: 'store', to: 'proj', label: 'event OrderShipped @ pos 99812', ms: 5, detail: 'The projector has a catch-up subscription on all order events and receives the new one a few milliseconds later.' },
+    { from: 'proj', to: 'read', label: 'UPDATE status, checkpoint=99812', ms: 3, state: { read: 'shipped, ckpt 99812' }, detail: 'In one DB transaction it updates the summary row and its checkpoint, so a crash cannot apply the event twice.' },
+    { phase: 'Query', from: 'user', to: 'query', label: 'GET /orders/42', ms: 30, detail: 'The client reads through the query side, which never touches the event store.' },
+    { from: 'query', to: 'read', label: 'SELECT * FROM order_summary', ms: 2, detail: 'A single indexed lookup on a denormalised row: fast and cheap to scale with replicas.' },
+    { from: 'query', to: 'user', label: '200 status=shipped', tone: 'ok', ms: 30, state: { user: 'sees shipped' }, detail: 'Had the query arrived before the projector ran, it would show paid. That gap is the eventual consistency CQRS accepts.' },
   ]}
 />
 
@@ -269,6 +269,22 @@ Kafka is excellent for **moving** events between services, but awkward as the pr
 <Callout type="analogy">
 An **accountant's ledger**. Nobody erases a line; a mistake is fixed with a new correcting entry. The balance on the front page (read model) is just a summary you can recompute from the ledger anytime. CQRS is having one clerk who records entries and checks the rules, and other clerks who keep pre-sorted summaries ready for anyone who asks a question.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A GDPR request asks you to erase a customer, but your event store is append-only and events must never be rewritten. What is the common approach?"
+  options={['Encrypt personal data in events with a per-customer key and delete the key (crypto-shredding)', 'Rewrite every past event in place to remove the name', 'Delete the whole stream and accept broken aggregates', 'Keep the data, since event stores are exempt from GDPR']}
+  answer={0}
+  explain="Without the key the ciphertext is unreadable, so the data is effectively erased while the event log stays intact. Keeping personal data out of events where possible helps too."
+/>
+
+<Quiz
+  q="A bug in the order-summary projector has written wrong totals for three months. How do you repair the read model in an event-sourced system?"
+  options={['Write a SQL migration that guesses the right totals', 'Restore the read database from a three-month-old backup', 'Fix the projector, replay all events from position 0 into a new table, then switch queries over', 'Append compensating events for every affected order']}
+  answer={2}
+  explain="Read models are disposable views derived from the events. Rebuilding beside the old one keeps queries working until the new projection has caught up."
+/>
 
 ## Interview questions
 

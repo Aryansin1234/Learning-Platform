@@ -46,7 +46,13 @@ Typical section order: Definition → Why it matters → Types → How it works 
 | `<ProsCons pros={['…']} cons={['…']} />` | Two-column advantages / trade-offs. |
 | `<Compare items={[{ title, tagline, points: [] }]} />` | Side-by-side cards (2–3 items). |
 | `<KeyNumbers items={[{ value: '99.99%', label: '52 min downtime / year' }]} />` | Numbers worth memorising. |
+| `<Steps items={[{ title: 'Resolve DNS', detail: '…' }]} />` | Numbered, connected process (how a request or algorithm unfolds). |
+| `<Layers title="optional" items={[{ title, detail, tags: ['tool'] }]} />` | Stacked architecture layers, top of the stack first (OSI model, platform stack). |
+| `<Timeline items={[{ when: '2017', title, detail }]} />` | Evolution of a technology or a rollout sequence. |
+| `<Terms items={[{ term: 'TTL', def: '…' }]} />` | Glossary grid of the jargon used in the topic. |
 | `<LoadBalancerSim />` `<HashRing />` `<TokenBucket />` `<CapExplorer />` `<CacheEviction />` `<ShardingSim />` | Interactive simulators. |
+| `<QuorumCalc />` `<AvailabilityCalc />` `<EstimationCalc />` `<VectorClocks />` | Interactive calculators (quorums, nines, back-of-envelope, logical clocks). |
+| `<Quiz q="…" options={['…', '…']} answer={1} explain="…" />` | Multiple-choice self-check. `answer` is the 0-based index of the correct option. |
 | `<Walkthrough title nodes steps height />` | Animated step-by-step flow: a packet travels each hop with an explanation. See below. |
 
 ### Walkthrough
@@ -76,6 +82,8 @@ The best way to show a real flow (a request path, a write path, a failover). Exa
 - `tone` on a step: `ok`, `warn` or `bad`. `height` defaults to 300; use 340–420 for 3 rows of nodes.
 - Labels should be what actually goes over the wire (`POST /orders`, `SYN`, `INCR rl:user:42`, `202 Accepted`), keeping them under ~38 characters. `detail` is one or two plain sentences.
 - 5–10 steps. Requests and replies between the same pair of nodes get separate lanes automatically.
+- Optional step fields: `phase: 'Write path'` starts a named phase; `ms: 12` adds hop latency and shows a running clock; `state: { cache: 'user:42' }` pins a tag under a node from that step on (`null` clears it). Optional node field `note` shows on hover.
+- Readers can click a node to jump to its next step, press `f` for full screen, and Home/End to jump to the ends.
 
 Strings in component props support `` `inline code` `` but not other markdown.
 

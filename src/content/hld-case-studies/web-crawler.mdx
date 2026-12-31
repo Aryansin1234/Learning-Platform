@@ -372,15 +372,15 @@ sequenceDiagram
     { id: 'udb', label: 'URL database', sub: 'Bigtable', x: 88, y: 88, kind: 'db' },
   ]}
   steps={[
-    { from: 'fr', to: 'fe', label: 'pop example.com, next allowed now', detail: 'The heap top is example.com, whose next allowed time has passed. The fetcher takes the head of its back queue: https://example.com/a.' },
+    { phase: 'Schedule', from: 'fr', to: 'fe', label: 'pop example.com, next allowed now', state: { fe: 'fetching /a' }, detail: 'The heap top is example.com, whose next allowed time has passed. The fetcher takes the head of its back queue: https://example.com/a.' },
     { from: 'fe', to: 'rob', label: 'check robots, resolve host', detail: 'Rules are cached for under 24 hours and /a is allowed. The IP comes from the in-process DNS cache, so no network lookup is needed.' },
-    { from: 'fe', to: 'web', label: 'GET /a If-None-Match: "33a64df5"', detail: 'A conditional request with the stored ETag. Accept-Encoding gzip, a 10 s timeout and a 10 MB size cap protect the fetcher.' },
-    { from: 'web', to: 'fe', label: '200 OK text/html 98 KB', tone: 'ok', detail: 'The page changed since last time. Response time was 410 ms, so the next request to this host is scheduled about 4 s later.' },
-    { from: 'fe', to: 'obj', label: 'append WARC record', detail: 'Raw bytes plus headers are appended to a large compressed WARC file. Only a pointer (file and offset) travels further.' },
-    { from: 'fe', to: 'pa', label: 'fetched event via Kafka', detail: 'Parsing is decoupled. The fetcher returns to the frontier immediately and the parser picks up the event.' },
-    { from: 'pa', to: 'pa', label: 'SHA-256 + SimHash, extract 61 links', detail: 'The content hash is new and the SimHash is more than 3 bits from every known page, so this is not a duplicate. Links are resolved to absolute URLs.' },
-    { from: 'pa', to: 'dd', label: 'normalise 61 links, Bloom check', detail: '52 links were already seen. 9 are new: 7 belong to hosts this node owns, 2 are sent to the nodes that own those hosts.' },
-    { from: 'dd', to: 'udb', label: 'insert 9 new URLs, update /a', tone: 'ok', detail: 'The URL database records new URLs with an initial priority and updates /a with its new hash, ETag and next fetch time. New URLs then flow to the prioritiser.' },
+    { phase: 'Fetch', from: 'fe', to: 'web', label: 'GET /a If-None-Match: "33a64df5"', detail: 'A conditional request with the stored ETag. Accept-Encoding gzip, a 10 s timeout and a 10 MB size cap protect the fetcher.' },
+    { from: 'web', to: 'fe', label: '200 OK text/html 98 KB', tone: 'ok', state: { fr: 'example.com next in ~4 s' }, detail: 'The page changed since last time. Response time was 410 ms, so the next request to this host is scheduled about 4 s later.' },
+    { from: 'fe', to: 'obj', label: 'append WARC record', state: { obj: '/a stored in WARC' }, detail: 'Raw bytes plus headers are appended to a large compressed WARC file. Only a pointer (file and offset) travels further.' },
+    { phase: 'Parse', from: 'fe', to: 'pa', label: 'fetched event via Kafka', state: { fe: null }, detail: 'Parsing is decoupled. The fetcher returns to the frontier immediately and the parser picks up the event.' },
+    { from: 'pa', to: 'pa', label: 'SHA-256 + SimHash, extract 61 links', state: { pa: 'new page · 61 links' }, detail: 'The content hash is new and the SimHash is more than 3 bits from every known page, so this is not a duplicate. Links are resolved to absolute URLs.' },
+    { phase: 'Discover', from: 'pa', to: 'dd', label: 'normalise 61 links, Bloom check', state: { dd: '9 new, 52 seen' }, detail: '52 links were already seen. 9 are new: 7 belong to hosts this node owns, 2 are sent to the nodes that own those hosts.' },
+    { from: 'dd', to: 'udb', label: 'insert 9 new URLs, update /a', tone: 'ok', state: { udb: '+9 URLs · /a updated' }, detail: 'The URL database records new URLs with an initial priority and updates /a with its new hash, ETag and next fetch time. New URLs then flow to the prioritiser.' },
   ]}
 />
 
@@ -617,6 +617,22 @@ flowchart LR
 <Callout type="analogy">
 A **librarian collecting every pamphlet in a huge city**. The librarian keeps a to-do list of addresses, sorted by how important each place seems (front queues). But each shop only tolerates one visit every few minutes, so there is also a card per shop saying when it can next be visited (back queues and heap). At the door of each shop is a sign saying which rooms are private (robots.txt). The librarian keeps a phone book handy instead of calling directory enquiries every time (DNS cache), crosses out addresses already visited even if spelled differently (normalisation and Bloom filter), and throws away pamphlets identical to ones already filed, even if the date is different (SimHash). Important shops that change their pamphlets often get revisited more (recrawl scheduling), and a shop with an endless corridor of identical rooms is left after a fixed number of rooms (trap budget). With many librarians, each one gets their own streets (partitioning by host).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The crawler must fetch 1 billion pages per day. What average fetch rate does that require?"
+  options={['About 1,200 per second', 'About 11,600 per second', 'About 116,000 per second', 'About 1 million per second']}
+  answer={1}
+  explain="1 billion / 86,400 s is about 11,600 pages per second. With a few hundred ms per fetch that means thousands of concurrent connections, hence async I/O."
+/>
+
+<Quiz
+  q="Why does the fetcher send If-None-Match with the ETag stored from the last crawl?"
+  options={['An unchanged page answers 304 with no body, saving bandwidth on both sides and stretching the recrawl budget', 'It bypasses robots.txt', 'It makes the server skip rate limiting', 'It is required for HTTPS']}
+  answer={0}
+  explain="Conditional requests turn most recrawls of stable pages into tiny responses, and a 304 is also a signal to lower that page’s recrawl frequency."
+/>
 
 ## Interview questions
 

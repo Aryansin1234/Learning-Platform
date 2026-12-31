@@ -169,14 +169,14 @@ The walkthrough below follows that recommendation query through a native graph e
     { id: 'graph', label: 'Graph store', sub: 'nodes + rels', x: 78, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'planner', label: 'MATCH (me)-[:FOLLOWS*2]->(s)', detail: 'The API sends a parameterised Cypher query asking for accounts followed by the people the user follows.' },
-    { from: 'planner', to: 'planner', label: 'plan: seek, expand, expand, filter', detail: 'The planner picks the anchor (the user id has a unique index), then plans two Expand operators and an anti-join filter for accounts already followed.' },
-    { from: 'planner', to: 'idx', label: 'seek Person.id = 42', detail: 'The only index lookup in the whole query: find the record id of the starting node.' },
-    { from: 'idx', to: 'planner', label: 'node record 9137', tone: 'ok', detail: 'The index returns the internal node id. From now on the engine works with record pointers.' },
-    { from: 'planner', to: 'graph', label: 'expand FOLLOWS from 9137', detail: 'The engine reads node 9137, follows its first relationship pointer and walks the chain of FOLLOWS relationships. About 200 friends are found without touching any index.' },
-    { from: 'planner', to: 'graph', label: 'expand FOLLOWS from 200 friends', detail: 'Second hop: each friend is expanded the same way. The frontier grows to about 40,000 candidate accounts.' },
-    { from: 'graph', to: 'graph', label: 'prune visited and already followed', tone: 'warn', detail: 'Candidates the user already follows, and the user themself, are filtered out. Without depth limits and early filtering this step is where queries blow up.' },
-    { from: 'graph', to: 'app', label: 'top 10 by mutual count', tone: 'ok', detail: 'Results are grouped by candidate, counted, sorted and limited. Total work is proportional to the 40,000 visited edges, not to the billions of edges in the graph.' },
+    { phase: 'Planning', from: 'app', to: 'planner', label: 'MATCH (me)-[:FOLLOWS*2]->(s)', detail: 'The API sends a parameterised Cypher query asking for accounts followed by the people the user follows.' },
+    { from: 'planner', to: 'planner', label: 'plan: seek, expand, expand, filter', state: { planner: 'seek, expand ×2, filter' }, detail: 'The planner picks the anchor (the user id has a unique index), then plans two Expand operators and an anti-join filter for accounts already followed.' },
+    { phase: 'Anchor', from: 'planner', to: 'idx', label: 'seek Person.id = 42', detail: 'The only index lookup in the whole query: find the record id of the starting node.' },
+    { from: 'idx', to: 'planner', label: 'node record 9137', tone: 'ok', state: { planner: 'anchor: node 9137' }, detail: 'The index returns the internal node id. From now on the engine works with record pointers.' },
+    { phase: 'Traversal', from: 'planner', to: 'graph', label: 'expand FOLLOWS from 9137', state: { graph: 'frontier: 200' }, detail: 'The engine reads node 9137, follows its first relationship pointer and walks the chain of FOLLOWS relationships. About 200 friends are found without touching any index.' },
+    { from: 'planner', to: 'graph', label: 'expand FOLLOWS from 200 friends', state: { graph: 'frontier: ~40,000' }, detail: 'Second hop: each friend is expanded the same way. The frontier grows to about 40,000 candidate accounts.' },
+    { from: 'graph', to: 'graph', label: 'prune visited and already followed', tone: 'warn', state: { graph: 'candidates pruned' }, detail: 'Candidates the user already follows, and the user themself, are filtered out. Without depth limits and early filtering this step is where queries blow up.' },
+    { from: 'graph', to: 'app', label: 'top 10 by mutual count', tone: 'ok', state: { app: 'top 10 suggestions' }, detail: 'Results are grouped by candidate, counted, sorted and limited. Total work is proportional to the 40,000 visited edges, not to the billions of edges in the graph.' },
   ]}
 />
 
@@ -334,6 +334,22 @@ Related: [SQL vs NoSQL](#/data-storage/sql-vs-nosql), [Database Indexing](#/data
 <Callout type="analogy">
 A relational database is a **phone book**: to find who your friend's friends are, you look up each name in the index again, page after page. A graph database is a **paper map with roads drawn on it**: from any town you just follow the roads leading out of it. Following roads is fast no matter how big the country is, but if one town has ten thousand roads, you still have to look at all of them.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Users follow about 200 accounts on average. If you extend the friends-of-friends query to three hops without pruning, roughly how many paths can the engine visit for one user?"
+  options={['About 600', 'About 40,000', 'About 8 million', 'About 8 billion']}
+  answer={2}
+  explain="The frontier multiplies by the fan-out at each hop: 200 × 200 × 200 is 8 million. That is why deep traversals need depth limits, sampling or early filtering."
+/>
+
+<Quiz
+  q="You need the shortest connection between two people in a large unweighted social graph. Which approach usually explores the fewest nodes?"
+  options={['Bidirectional BFS from both people until the frontiers meet', 'Depth-first search from the first person', 'Running PageRank over the whole graph', 'Counting triangles around both people']}
+  answer={0}
+  explain="Two searches of depth d/2 visit about 2 × b^(d/2) nodes instead of b^d for a single BFS, which is a huge saving when the branching factor b is in the hundreds."
+/>
 
 ## Interview questions
 

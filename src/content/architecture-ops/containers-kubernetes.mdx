@@ -194,16 +194,16 @@ spec:
     { id: 'reg', label: 'Registry', sub: 'ghcr.io', x: 90, y: 88, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'api', label: 'PATCH apps/v1 deployments/web', detail: 'kubectl apply sends the new spec. The API server authenticates the caller, checks RBAC, runs admission webhooks and validates the object.' },
-    { from: 'api', to: 'etcd', label: 'txn put /registry/deployments/…', detail: 'The desired state is persisted. Nothing is running yet; only the record changed.' },
-    { from: 'cm', to: 'api', label: 'POST ReplicaSet, then POST pods', detail: 'The Deployment controller sees the change and creates a ReplicaSet; the ReplicaSet controller creates Pod objects with no node assigned.' },
-    { from: 'sch', to: 'api', label: 'POST pods/web-7d9f/binding', detail: 'The scheduler filters nodes with enough free requests and matching taints and affinity, scores them, and binds the pod to node-3. The API server stores spec.nodeName.' },
-    { from: 'api', to: 'kl', label: 'watch event: pod on node-3', detail: 'The kubelet on node-3 is watching for pods bound to it and picks this one up.' },
-    { from: 'kl', to: 'reg', label: 'pull ghcr.io/acme/web:1.4.2', detail: 'containerd pulls only the layers not already cached on the node.' },
-    { from: 'kl', to: 'kl', label: 'sandbox, CNI IP, start container', detail: 'Through CRI the runtime creates the pod sandbox, the CNI plugin assigns IP 10.244.3.17, and the container starts inside its cgroup limits.' },
+    { phase: 'Desired state', from: 'user', to: 'api', label: 'PATCH apps/v1 deployments/web', detail: 'kubectl apply sends the new spec. The API server authenticates the caller, checks RBAC, runs admission webhooks and validates the object.' },
+    { from: 'api', to: 'etcd', label: 'txn put /registry/deployments/…', state: { etcd: 'web spec stored' }, detail: 'The desired state is persisted. Nothing is running yet; only the record changed.' },
+    { from: 'cm', to: 'api', label: 'POST ReplicaSet, then POST pods', state: { api: 'pod Pending, no node' }, detail: 'The Deployment controller sees the change and creates a ReplicaSet; the ReplicaSet controller creates Pod objects with no node assigned.' },
+    { phase: 'Scheduling', from: 'sch', to: 'api', label: 'POST pods/web-7d9f/binding', state: { api: 'pod bound to node-3' }, detail: 'The scheduler filters nodes with enough free requests and matching taints and affinity, scores them, and binds the pod to node-3. The API server stores spec.nodeName.' },
+    { phase: 'Startup', from: 'api', to: 'kl', label: 'watch event: pod on node-3', detail: 'The kubelet on node-3 is watching for pods bound to it and picks this one up.' },
+    { from: 'kl', to: 'reg', label: 'pull ghcr.io/acme/web:1.4.2', state: { kl: 'pulling image' }, detail: 'containerd pulls only the layers not already cached on the node.' },
+    { from: 'kl', to: 'kl', label: 'sandbox, CNI IP, start container', state: { kl: 'running 10.244.3.17' }, detail: 'Through CRI the runtime creates the pod sandbox, the CNI plugin assigns IP 10.244.3.17, and the container starts inside its cgroup limits.' },
     { from: 'kl', to: 'kl', label: 'readinessProbe GET /ready → 200', tone: 'ok', detail: 'Until the readiness probe passes, the pod gets no Service traffic, even though it is running.' },
-    { from: 'kl', to: 'api', label: 'PATCH pod status: Ready=True', detail: 'The kubelet reports the pod condition back to the API server.' },
-    { from: 'cm', to: 'api', label: 'EndpointSlice += 10.244.3.17', tone: 'ok', detail: 'The EndpointSlice controller adds the ready pod IP. kube-proxy or Cilium on every node updates its rules, and the pod starts receiving requests.' },
+    { phase: 'Traffic', from: 'kl', to: 'api', label: 'PATCH pod status: Ready=True', state: { api: 'pod Ready=True' }, detail: 'The kubelet reports the pod condition back to the API server.' },
+    { from: 'cm', to: 'api', label: 'EndpointSlice += 10.244.3.17', tone: 'ok', state: { cm: 'EPS +10.244.3.17' }, detail: 'The EndpointSlice controller adds the ready pod IP. kube-proxy or Cilium on every node updates its rules, and the pod starts receiving requests.' },
   ]}
 />
 
@@ -312,6 +312,22 @@ Do not let HPA and VPA both act on CPU for the same Deployment; they will fight.
 <Callout type="analogy">
 A **container** is a standard shipping container: whatever is inside, cranes and ships handle it the same way. **Kubernetes** is the port authority. You hand it a manifest saying "keep three containers of this kind moving", and it decides which ship carries each one, replaces any that fall overboard and updates the harbour signs (Services) so deliveries still find them.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A pod stays Pending with `0/5 nodes are available: insufficient memory`, yet node dashboards show plenty of free memory. Why?"
+  options={['The kubelet is out of disk space', 'The scheduler sums container requests, not actual usage, and the nodes are fully requested', 'etcd has not stored the pod yet', 'The image is too large to pull']}
+  answer={1}
+  explain="Scheduling is based on requests reserved on each node. Pods that request far more than they use block placement even when real utilisation is low, so right-size requests."
+/>
+
+<Quiz
+  q="A container goes above its memory limit. What happens?"
+  options={['It is throttled, the same as a CPU limit', 'The pod is moved to another node automatically', 'Kubernetes raises the limit temporarily', 'The kernel OOM-kills the container and the kubelet restarts it according to restartPolicy']}
+  answer={3}
+  explain="CPU is compressible and gets throttled, memory is not. Exceeding the memory limit triggers the OOM killer inside the cgroup, shown as OOMKilled with restarts."
+/>
 
 ## Interview questions
 

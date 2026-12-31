@@ -217,15 +217,15 @@ print((weights @ V).round(3))   # [0.424 0.86 ]
     { id: 'head', label: 'LM head', sub: 'logits + sample', x: 10, y: 78, kind: 'worker' },
   ]}
   steps={[
-    { from: 'client', to: 'tok', label: 'The cat sat on the', detail: 'The application sends plain text. The model never sees characters, only token IDs.' },
-    { from: 'tok', to: 'emb', label: '[464, 3797, 3332, 319, 262]', detail: 'The tokenizer splits text into known subword pieces and maps each to an integer ID. The IDs shown are illustrative.' },
-    { from: 'emb', to: 'attn', label: '5 vectors of d_model floats', detail: 'Each ID is looked up in the embedding table, giving one vector per token. Position information is added or applied inside attention.' },
-    { from: 'attn', to: 'kv', label: 'store K, V for each position', tone: 'ok', detail: 'In every layer, keys and values for the prompt tokens are computed once in parallel (prefill) and stored, so later steps can reuse them.' },
-    { from: 'kv', to: 'attn', label: 'read all earlier K, V', detail: 'The newest position computes its query and attends over every cached key. The causal mask prevents attention to future positions.' },
+    { phase: 'Tokenize', from: 'client', to: 'tok', label: 'The cat sat on the', detail: 'The application sends plain text. The model never sees characters, only token IDs.' },
+    { from: 'tok', to: 'emb', label: '[464, 3797, 3332, 319, 262]', state: { tok: '5 tokens' }, detail: 'The tokenizer splits text into known subword pieces and maps each to an integer ID. The IDs shown are illustrative.' },
+    { phase: 'Prefill', from: 'emb', to: 'attn', label: '5 vectors of d_model floats', detail: 'Each ID is looked up in the embedding table, giving one vector per token. Position information is added or applied inside attention.' },
+    { from: 'attn', to: 'kv', label: 'store K, V for each position', tone: 'ok', state: { kv: '5 positions cached' }, detail: 'In every layer, keys and values for the prompt tokens are computed once in parallel (prefill) and stored, so later steps can reuse them.' },
+    { phase: 'Forward pass', from: 'kv', to: 'attn', label: 'read all earlier K, V', detail: 'The newest position computes its query and attends over every cached key. The causal mask prevents attention to future positions.' },
     { from: 'attn', to: 'mlp', label: 'context-mixed vector', detail: 'Attention output is added to the residual stream. The MLP then transforms each position independently. This repeats for every layer.' },
     { from: 'mlp', to: 'head', label: 'final hidden state', detail: 'After the last layer, only the last position matters for predicting the next token. It is normalised and projected to vocabulary size.' },
-    { from: 'head', to: 'head', label: 'softmax, sample: mat', tone: 'ok', detail: 'Logits become probabilities. The sampler picks a token according to temperature and top-p. Here it picks the token for mat.' },
-    { from: 'head', to: 'client', label: 'stream token, loop again', detail: 'The token is streamed back and appended. The next step only processes this single new token, thanks to the KV cache.' },
+    { phase: 'Sample', from: 'head', to: 'head', label: 'softmax, sample: mat', tone: 'ok', state: { head: 'next token: mat' }, detail: 'Logits become probabilities. The sampler picks a token according to temperature and top-p. Here it picks the token for mat.' },
+    { from: 'head', to: 'client', label: 'stream token, loop again', state: { client: 'streamed: mat' }, detail: 'The token is streamed back and appended. The next step only processes this single new token, thanks to the KV cache.' },
   ]}
 />
 
@@ -446,6 +446,22 @@ flowchart LR
 <Callout type="analogy">
 An LLM is like an **extremely well-read autocomplete** that has read a large share of the public internet. Ask it to continue a sentence and it draws on patterns from everything it has seen. **Attention** is it glancing back over the page to find which earlier words matter for the next one. **Post-training** is a period of coaching that turned the autocomplete into a polite assistant. And like a person speaking from memory without notes, it can confidently misremember, which is why you hand it the right documents (RAG) and a calculator (tools).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="With a KV cache in place, what does each decode step push through the network?"
+  options={['The whole prompt plus all generated tokens again', 'Only the newest token, which attends over cached keys and values', 'Only the final layer, since earlier layers are cached', 'A fixed window of the last 512 tokens']}
+  answer={1}
+  explain="Keys and values of earlier positions are reused, so each step computes one new position in every layer. That is why decode is cheap in FLOPs but limited by reading weights and cache from memory."
+/>
+
+<Quiz
+  q="Roughly how much GPU memory do the weights of a dense 70B-parameter model need in BF16, before any KV cache?"
+  options={['About 140 GB', 'About 35 GB', 'About 70 GB', 'About 280 GB']}
+  answer={0}
+  explain="BF16 uses 2 bytes per parameter, so 70B x 2 is about 140 GB. That needs at least two 80 GB GPUs, or quantization to 8 or 4 bits."
+/>
 
 ## Interview questions
 

@@ -74,15 +74,15 @@ Walk through one semi-synchronous commit in MySQL (lossless `AFTER_SYNC` mode, t
     { id: 'rb', label: 'Replica B', sub: 'async · other region', x: 82, y: 82, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'p', label: 'INSERT INTO orders ... COMMIT', detail: 'The app commits a transaction on the primary.' },
-    { from: 'p', to: 'p', label: 'InnoDB prepare, binlog write + fsync', detail: 'The primary prepares the transaction in InnoDB, writes it to the binary log and syncs it to disk. The change is durable locally but not yet visible.' },
-    { from: 'p', to: 'ra', label: 'binlog event GTID ...:1043', detail: 'The binlog dump thread streams the event to every replica. Replica A is the one the primary will wait for.' },
-    { from: 'ra', to: 'ra', label: 'write to relay log + fsync', detail: 'Replica A stores the event in its relay log. It has not applied it yet; it only needs to have received it.' },
-    { from: 'ra', to: 'p', label: 'semi-sync ACK', tone: 'ok', detail: 'The ACK means at least two machines now hold the transaction. If no ACK arrives within rpl_semi_sync_source_timeout (10 s by default), the primary falls back to async.' },
-    { from: 'p', to: 'p', label: 'commit in InnoDB', detail: 'Only now does the transaction commit in the storage engine and become visible to other sessions.' },
-    { from: 'p', to: 'client', label: 'OK', tone: 'ok', detail: 'The app gets its acknowledgement. If the primary dies now, Replica A can be promoted without losing this order.' },
-    { from: 'p', to: 'rb', label: 'binlog events (no wait)', tone: 'warn', detail: 'Replica B received the same stream, but the primary never waits for it. Across regions it may be a few hundred milliseconds or more behind.' },
-    { from: 'rb', to: 'rb', label: 'apply relay log, lag → 0', detail: 'Replica B applies events in order and catches up. Reads sent to it in the meantime can still see the old state.' },
+    { phase: 'Prepare', from: 'client', to: 'p', label: 'INSERT INTO orders ... COMMIT', ms: 1, detail: 'The app commits a transaction on the primary.' },
+    { from: 'p', to: 'p', label: 'InnoDB prepare, binlog write + fsync', ms: 1, state: { p: 'prepared, not visible' }, detail: 'The primary prepares the transaction in InnoDB, writes it to the binary log and syncs it to disk. The change is durable locally but not yet visible.' },
+    { phase: 'Semi-sync wait', from: 'p', to: 'ra', label: 'binlog event GTID ...:1043', ms: 0.5, detail: 'The binlog dump thread streams the event to every replica. Replica A is the one the primary will wait for.' },
+    { from: 'ra', to: 'ra', label: 'write to relay log + fsync', ms: 0.5, state: { ra: '1043 in relay log' }, detail: 'Replica A stores the event in its relay log. It has not applied it yet; it only needs to have received it.' },
+    { from: 'ra', to: 'p', label: 'semi-sync ACK', tone: 'ok', ms: 0.5, detail: 'The ACK means at least two machines now hold the transaction. If no ACK arrives within rpl_semi_sync_source_timeout (10 s by default), the primary falls back to async.' },
+    { phase: 'Commit', from: 'p', to: 'p', label: 'commit in InnoDB', ms: 0.2, state: { p: 'committed 1043' }, detail: 'Only now does the transaction commit in the storage engine and become visible to other sessions.' },
+    { from: 'p', to: 'client', label: 'OK', tone: 'ok', ms: 1, detail: 'The app gets its acknowledgement. If the primary dies now, Replica A can be promoted without losing this order.' },
+    { phase: 'Async catch-up', from: 'p', to: 'rb', label: 'binlog events (no wait)', tone: 'warn', ms: 80, state: { rb: 'lagging, before 1043' }, detail: 'Replica B received the same stream, but the primary never waits for it. Across regions it may be a few hundred milliseconds or more behind.' },
+    { from: 'rb', to: 'rb', label: 'apply relay log, lag → 0', ms: 200, state: { rb: 'applied 1043, lag 0' }, detail: 'Replica B applies events in order and catches up. Reads sent to it in the meantime can still see the old state.' },
   ]}
 />
 
@@ -238,6 +238,22 @@ Prevent split-brain with a **quorum** (majority of nodes or an external consensu
 <Callout type="analogy">
 A **teacher writes notes on the board** (primary) and students copy them into their notebooks (replicas). Anyone can read from a student's notebook, so the teacher is not swamped with questions. Fast writers are nearly up to date, slow ones lag a line or two (replication lag). If the teacher leaves, the student with the most complete notes takes over the board (failover). If two students both start writing on the board at once, that is split-brain.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A leaderless store keeps N = 3 replicas of each key. Which setting guarantees that every read overlaps the most recent acknowledged write?"
+  options={['W = 1, R = 1', 'W = 2, R = 1', 'W = 2, R = 2', 'W = 1, R = 2']}
+  answer={2}
+  explain="Reads and writes overlap only when W + R > N. With 2 + 2 = 4 > 3, at least one replica in every read set has the latest write."
+/>
+
+<Quiz
+  q="In the semi-sync setup above with default settings, Replica A goes down for 30 seconds. What happens to commits on the primary?"
+  options={['Every commit blocks until Replica A comes back', 'Commits wait up to the 10 s timeout, then the primary falls back to asynchronous replication', 'The async replica in the other region silently becomes the semi-sync replica with no delay', 'Commits fail with an error until a replica acknowledges']}
+  answer={1}
+  explain="After rpl_semi_sync_source_timeout without an ACK the primary keeps accepting writes asynchronously, trading the no-loss guarantee for availability until a replica catches up."
+/>
 
 ## Interview questions
 

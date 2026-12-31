@@ -130,16 +130,16 @@ When two regions can write the same record, you need a rule for concurrent updat
     { id: 'ops', label: 'Failover runbook', sub: 'on-call + automation', x: 30, y: 86, kind: 'worker' },
   ]}
   steps={[
-    { from: 'dns', to: 'appA', label: 'GET /health → timeout', tone: 'bad', detail: 'Route 53 health checkers in several locations probe the us-east-1 endpoint. The region has a networking failure and probes time out.' },
-    { from: 'dns', to: 'dns', label: 'mark primary unhealthy', tone: 'warn', detail: 'After the failure threshold is reached, the primary failover record is considered unhealthy and the secondary record becomes active.' },
-    { from: 'user', to: 'dns', label: 'resolve api.example.com', detail: 'Clients whose cached answer expired (TTL 60 s) ask again.' },
-    { from: 'dns', to: 'user', label: 'A → eu-west-1 ALB', detail: 'DNS now returns the eu-west-1 load balancer. Traffic moves over the next few minutes as caches expire.' },
-    { from: 'user', to: 'appB', label: 'POST /orders', detail: 'The standby region scales out its API pods to absorb full traffic. Reads already work from the local replica.' },
+    { phase: 'Detection', from: 'dns', to: 'appA', label: 'GET /health → timeout', tone: 'bad', state: { appA: 'unreachable' }, detail: 'Route 53 health checkers in several locations probe the us-east-1 endpoint. The region has a networking failure and probes time out.' },
+    { from: 'dns', to: 'dns', label: 'mark primary unhealthy', tone: 'warn', state: { dns: 'serving secondary' }, detail: 'After the failure threshold is reached, the primary failover record is considered unhealthy and the secondary record becomes active.' },
+    { phase: 'Traffic shift', from: 'user', to: 'dns', label: 'resolve api.example.com', detail: 'Clients whose cached answer expired (TTL 60 s) ask again.' },
+    { from: 'dns', to: 'user', label: 'A → eu-west-1 ALB', state: { user: 'cached eu-west-1' }, detail: 'DNS now returns the eu-west-1 load balancer. Traffic moves over the next few minutes as caches expire.' },
+    { from: 'user', to: 'appB', label: 'POST /orders', state: { appB: 'scaling out' }, detail: 'The standby region scales out its API pods to absorb full traffic. Reads already work from the local replica.' },
     { from: 'appB', to: 'dbB', label: 'INSERT → read-only error', tone: 'bad', detail: 'Writes fail: the eu-west-1 cluster is still a secondary and cannot accept writes.' },
-    { from: 'ops', to: 'dbB', label: 'failover-global-cluster', tone: 'warn', detail: 'The runbook promotes the secondary. For an unplanned outage this uses the allow-data-loss option because the old writer cannot be reached.' },
-    { from: 'dbB', to: 'dbB', label: 'promoted to writer', tone: 'ok', detail: 'eu-west-1 is now the primary. Any writes in us-east-1 that had not replicated yet, usually under a second worth, are lost. That gap is the RPO.' },
+    { phase: 'Promotion', from: 'ops', to: 'dbB', label: 'failover-global-cluster', tone: 'warn', detail: 'The runbook promotes the secondary. For an unplanned outage this uses the allow-data-loss option because the old writer cannot be reached.' },
+    { from: 'dbB', to: 'dbB', label: 'promoted to writer', tone: 'ok', state: { dbB: 'writer', dbA: 'cut off' }, detail: 'eu-west-1 is now the primary. Any writes in us-east-1 that had not replicated yet, usually under a second worth, are lost. That gap is the RPO.' },
     { from: 'appB', to: 'dbB', label: 'INSERT orders … OK', tone: 'ok', detail: 'Writes resume. RTO is the time from first failure to here: detection plus DNS shift plus promotion, often a few minutes.' },
-    { from: 'appB', to: 'user', label: '201 Created', tone: 'ok', detail: 'Users are served from Europe. Later, after us-east-1 recovers, the team rebuilds it as the new secondary and reconciles the lost writes.' },
+    { from: 'appB', to: 'user', label: '201 Created', tone: 'ok', state: { appB: 'serving all traffic' }, detail: 'Users are served from Europe. Later, after us-east-1 recovers, the team rebuilds it as the new secondary and reconciles the lost writes.' },
   ]}
 />
 
@@ -241,6 +241,22 @@ flowchart TB
 <Callout type="analogy">
 A company with **two offices in different cities**. Active-passive is a spare office with desks and copies of the files, but staff only move there if the main office floods. Active-active is two busy offices sharing work, which is faster for local customers but means they must agree on who edits which file. RPO is how many hours of paperwork were still only in the flooded office; RTO is how long until the spare office is answering phones.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Cross-region replication lag averages 800 ms. The primary region fails suddenly and you promote the secondary with data loss allowed. What is your effective RPO?"
+  options={['Zero, global databases replicate synchronously', 'Roughly the replication lag at the moment of failure, about a second of writes', 'The DNS TTL, 60 seconds', 'The same as the RTO']}
+  answer={1}
+  explain="Asynchronous replication means writes acknowledged in the old primary but not yet shipped are lost. RPO equals the lag, not the time it takes to recover."
+/>
+
+<Quiz
+  q="A client library caches DNS answers for 10 minutes and ignores the 60 s TTL. How does that affect failover?"
+  options={['No effect, Route 53 pushes changes to clients', 'Those clients fail over faster because they cache the new answer', 'They receive both regions and pick the healthy one', 'They keep sending traffic to the dead region for up to 10 minutes']}
+  answer={3}
+  explain="DNS failover only works as fast as clients re-resolve. JVM DNS caches, OS resolvers and connection pools that never reconnect all stretch the real RTO."
+/>
 
 ## Interview questions
 

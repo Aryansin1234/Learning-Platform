@@ -137,6 +137,22 @@ const kindOf = (chart) => {
   return (KINDS.find(([re]) => re.test(first)) || [null, 'Diagram'])[1];
 };
 
+const NARROW = '(max-width: 640px)';
+
+function useNarrow() {
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia(NARROW).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(NARROW);
+    const on = () => setNarrow(mq.matches);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, []);
+  return narrow;
+}
+
+// Wide left-to-right flowcharts become unreadable on a phone; stack them vertically instead.
+const forPhone = (chart) => chart.replace(/^(\s*(?:flowchart|graph)\s+)(LR|RL)\b/m, '$1TD');
+
 function downloadSvg(svg, name) {
   // Resolve CSS variables so the file looks right outside the app.
   const cs = getComputedStyle(document.documentElement);
@@ -154,6 +170,7 @@ export default function Mermaid({ chart, caption }) {
   const rid = useId().replace(/[^a-zA-Z0-9]/g, '');
   const [svg, setSvg] = useState('');
   const [error, setError] = useState(null);
+  const narrow = useNarrow();
 
   useEffect(() => {
     let cancelled = false;
@@ -171,7 +188,7 @@ export default function Mermaid({ chart, caption }) {
       });
       const id = `mmd-${rid}-${theme}-${Date.now()}`;
       try {
-        const { svg } = await mermaid.render(id, chart.trim());
+        const { svg } = await mermaid.render(id, narrow ? forPhone(chart.trim()) : chart.trim());
         if (!cancelled) {
           setSvg(svg);
           setError(null);
@@ -184,7 +201,7 @@ export default function Mermaid({ chart, caption }) {
     return () => {
       cancelled = true;
     };
-  }, [chart, theme, rid]);
+  }, [chart, theme, rid, narrow]);
 
   const [expanded, setExpanded] = useState(false);
 
@@ -224,7 +241,8 @@ function InlineZoom({ svg, kind, caption, onExpand }) {
       const vb = el.viewBox?.baseVal;
       if (!vb?.width) return;
       const cw = c.clientWidth - 8;
-      const w = Math.min(cw, vb.width * 1.25, (MAX_H * vb.width) / vb.height);
+      const maxH = window.matchMedia(NARROW).matches ? 1400 : MAX_H;
+      const w = Math.min(cw, vb.width * 1.25, (maxH * vb.width) / vb.height);
       el.style.maxWidth = 'none';
       el.style.width = `${Math.max(Math.min(cw, 260), w)}px`;
       el.style.height = 'auto';

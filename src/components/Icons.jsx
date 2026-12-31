@@ -39,6 +39,12 @@ export const ResetIcon = (p) => (
 export const BookmarkIcon = ({ filled, ...p }) => (
   <svg {...base} {...p}><path d="M6 4h12v16l-6-4-6 4z" fill={filled ? 'currentColor' : 'none'} /></svg>
 );
+export const ExpandIcon = (p) => (
+  <svg {...base} {...p}><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" /></svg>
+);
+export const CollapseIcon = (p) => (
+  <svg {...base} {...p}><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" /></svg>
+);
 export const PrintIcon = (p) => (
   <svg {...base} {...p}><path d="M7 9V4h10v5M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2" /><path d="M7 14h10v6H7z" /></svg>
 );

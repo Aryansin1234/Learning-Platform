@@ -348,14 +348,14 @@ flowchart LR
     { id: 'canary', label: 'canary v2.8', sub: '1 fresh pod', x: 84, y: 70, kind: 'service' },
   ]}
   steps={[
-    { from: 'git', to: 'ctl', label: 'Rollout spec updated', detail: 'Argo CD syncs the new image tag. The controller starts an experiment with one canary pod on 2.8.0 and one fresh baseline pod on 2.7.' },
-    { from: 'ctl', to: 'mesh', label: 'weights 90 / 5 / 5', detail: 'Stable keeps 90%. Baseline and canary each get 5%, so both see the same traffic mix at the same time.' },
-    { from: 'mesh', to: 'canary', label: '5% of live requests', detail: 'Real requests reach the canary. Internal testers were already routed there by header in the previous step.' },
+    { phase: 'Setup', from: 'git', to: 'ctl', label: 'Rollout spec updated', state: { canary: '2.8.0 starting', base: '2.7 starting' }, detail: 'Argo CD syncs the new image tag. The controller starts an experiment with one canary pod on 2.8.0 and one fresh baseline pod on 2.7.' },
+    { from: 'ctl', to: 'mesh', label: 'weights 90 / 5 / 5', state: { mesh: '90 / 5 / 5' }, detail: 'Stable keeps 90%. Baseline and canary each get 5%, so both see the same traffic mix at the same time.' },
+    { phase: 'Bake', from: 'mesh', to: 'canary', label: '5% of live requests', detail: 'Real requests reach the canary. Internal testers were already routed there by header in the previous step.' },
     { from: 'mesh', to: 'base', label: '5% of live requests', detail: 'The baseline is just as cold as the canary, which removes warm-up bias from the comparison.' },
-    { from: 'ctl', to: 'judge', label: 'run analysis after 20m bake', detail: 'Twenty one-minute samples per metric per variant are pulled from Prometheus.' },
-    { from: 'judge', to: 'judge', label: 'errors pass, p99 pass, CPU/req fail', tone: 'bad', detail: 'CPU per request is 38% higher on the canary with p well below 0.01. Score is 67, under the pass threshold of 90.' },
-    { from: 'judge', to: 'ctl', label: 'verdict: fail', tone: 'bad', detail: 'No user-facing regression yet, but at 100% the extra CPU would saturate the fleet at peak.' },
-    { from: 'ctl', to: 'mesh', label: 'abort: stable 100%', tone: 'warn', detail: 'Weights snap back in seconds. Canary and baseline pods are deleted, the Rollout is marked Degraded, and the team is paged with a link to the analysis run.' },
+    { phase: 'Analysis', from: 'ctl', to: 'judge', label: 'run analysis after 20m bake', detail: 'Twenty one-minute samples per metric per variant are pulled from Prometheus.' },
+    { from: 'judge', to: 'judge', label: 'errors pass, p99 pass, CPU/req fail', tone: 'bad', state: { judge: 'score 67 < 90' }, detail: 'CPU per request is 38% higher on the canary with p well below 0.01. Score is 67, under the pass threshold of 90.' },
+    { from: 'judge', to: 'ctl', label: 'verdict: fail', tone: 'bad', state: { ctl: 'aborting' }, detail: 'No user-facing regression yet, but at 100% the extra CPU would saturate the fleet at peak.' },
+    { phase: 'Abort', from: 'ctl', to: 'mesh', label: 'abort: stable 100%', tone: 'warn', state: { mesh: 'stable 100%', canary: 'deleted', base: 'deleted', ctl: 'Degraded' }, detail: 'Weights snap back in seconds. Canary and baseline pods are deleted, the Rollout is marked Degraded, and the team is paged with a link to the analysis run.' },
   ]}
 />
 
@@ -449,6 +449,22 @@ flowchart LR
 <Callout type="analogy">
 Progressive delivery is like a **pharmacy trial for a new medicine**, compressed into minutes. You do not give it to the whole population at once. You give it to a small group (canary) and a matched control group gets the existing medicine (baseline), at the same time, under the same conditions. An independent statistician (the analysis engine) compares outcomes and stops the trial the moment side effects appear. Only after each phase passes, and after waiting long enough for delayed effects (bake time), does the next, larger group receive it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A canary step at 5% for 20 minutes passed analysis. Why ramp through 25% and 50% instead of jumping to 100%?"
+  options={['Mesh weights only allow steps of 25%', 'Problems tied to load or shared resources, such as connection pools or cache churn, may only appear at a larger traffic share', 'The statistics require exactly three steps', 'It saves CPU on the stable pods']}
+  answer={1}
+  explain="At 5% the canary rarely stresses databases, pools or caches the way full load does. Each step raises exposure gradually while analysis keeps watching."
+/>
+
+<Quiz
+  q="The analysis compares CPU per request between canary and baseline. Why per request rather than total CPU?"
+  options={['Total CPU is not exported by Kubernetes', 'Per-request values are cheaper to store', 'Prometheus cannot sum CPU across pods', 'It normalises for traffic, so a variant that happened to get more requests does not look worse']}
+  answer={3}
+  explain="Request counts per pod are never exactly equal. Normalising isolates the efficiency regression from noise in how traffic was split."
+/>
 
 ## Interview questions
 

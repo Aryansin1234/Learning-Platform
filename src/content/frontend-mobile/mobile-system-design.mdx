@@ -1,0 +1,344 @@
+export const meta = {
+  title: 'Mobile System Design',
+  summary: 'Designing native and cross-platform mobile apps as systems: MVVM and clean architecture, offline-first sync and conflict resolution, local databases, push notifications, battery and network constraints, app size, releases with feature flags, and backend-for-frontend APIs.',
+  level: 'Advanced',
+  tags: ['MVVM', 'clean architecture', 'offline-first', 'sync', 'SQLite', 'Room', 'Core Data', 'SwiftData', 'APNs', 'FCM', 'WorkManager', 'feature flags', 'BFF'],
+  order: 6,
+};
+
+<Callout type="tldr">
+A mobile app is a **distributed system node that you cannot hot-fix**: it runs on battery, on flaky networks, gets killed by the OS, and old versions live for years. Good mobile design uses a layered architecture (**MVVM** plus a repository and **local database as the source of truth**), syncs with the server in the background with explicit **conflict rules**, uses **push** (APNs, FCM) to wake up instead of polling, respects battery and data limits, and ships behind **feature flags**, staged rollouts and a **backend-for-frontend** that can adapt to every app version still installed.
+</Callout>
+
+## Definition
+
+**Mobile system design** is the design of a mobile application and its interaction with backend services, covering:
+
+- **Client architecture**: layers, modules, state, navigation, dependency injection.
+- **Data**: local persistence, caching, offline behaviour and synchronization.
+- **Communication**: APIs, real-time channels, push notifications.
+- **Platform constraints**: lifecycle, background execution limits, battery, memory, network, app size.
+- **Delivery**: app store releases, version fragmentation, feature flags, monitoring.
+
+Interview prompts look like “design WhatsApp’s mobile client”, “design an offline-first notes app” or “design the Uber driver app”.
+
+## Why it matters
+
+- **You cannot roll back instantly.** A bad web deploy is reverted in minutes; a bad mobile release lives on devices until users update, and app review takes hours to days.
+- **Version fragmentation.** At any time 5–20 app versions are in use, so APIs must stay backward compatible for months or years.
+- **Hostile runtime.** The OS kills background apps, throttles work in Doze and Low Power Mode, and networks switch between Wi-Fi, 5G and nothing.
+- **Users notice.** Slow cold starts, battery drain and crashes drive uninstalls and lower store rankings; Google Play demotes apps with poor Android vitals.
+
+## How it works
+
+### Client architecture
+
+<Layers title="Clean architecture with MVVM" items={[
+  { title: 'UI layer (View)', detail: 'Declarative screens observe state and send user intents. No business logic.', tags: ['SwiftUI', 'Jetpack Compose', 'React Native', 'Flutter'] },
+  { title: 'Presentation (ViewModel)', detail: 'Holds screen state as an observable stream, survives configuration changes, maps domain data to UI models.', tags: ['StateFlow', '@Observable', 'Combine'] },
+  { title: 'Domain (use cases)', detail: 'Pure business rules: SendMessage, SyncInbox. Platform-independent and unit-testable.', tags: ['Kotlin', 'Swift', 'KMP shared'] },
+  { title: 'Data (repositories)', detail: 'Single API for each entity. Decides between local DB and network; owns sync and caching.', tags: ['Repository pattern'] },
+  { title: 'Sources', detail: 'Local database, key-value store, network client, push handler, file storage.', tags: ['Room', 'Core Data', 'Retrofit', 'URLSession'] },
+]} />
+
+**MVVM** is the default on both platforms: Android’s official architecture guide recommends ViewModel plus unidirectional data flow, and SwiftUI’s `@Observable` models fill the same role on iOS. **MVI** (a single immutable state plus intents, like Redux) and **The Composable Architecture** (TCA) on iOS are popular for complex screens. Large apps add **modularization**: feature modules with clear APIs, which speeds builds and enables ownership, plus dependency injection (Hilt, Koin, Swift factories).
+
+```mermaid
+%% Unidirectional data flow with the local database as the single source of truth
+flowchart LR
+  V["View (Compose / SwiftUI)"] -- "intent: send message" --> VM["ViewModel"]
+  VM --> UC["Use case"] --> R["Repository"]
+  R --> DB[("Local DB")]
+  R --> N["Network client"]
+  N --> API["BFF API"]
+  DB -- "observe Flow / AsyncSequence" --> VM
+  VM -- "UI state" --> V
+```
+
+The key idea: **the UI reads only from the local database**. Network responses are written to the database, and the database change triggers a UI update. This gives offline support, instant reloads and one code path for both.
+
+### Local persistence
+
+| Store | Platform | Use for | Notes |
+| --- | --- | --- | --- |
+| SQLite | Everywhere | Structured data, queries | Embedded in every iOS and Android device |
+| Room | Android, KMP | SQLite with compile-time checked queries | Exposes `Flow` for reactive reads; KMP support since 2.7 |
+| Core Data / SwiftData | iOS | Object graph persisted to SQLite | SwiftData (2023) is the Swift-native successor; CloudKit sync built in |
+| SQLDelight | KMP | Typesafe SQL shared across Android and iOS | Generates Kotlin from SQL |
+| Realm / Atlas Device SDK | Cross-platform | Object database | MongoDB deprecated Device Sync in 2024; local Realm remains |
+| DataStore / UserDefaults | Android / iOS | Small key-value settings | Not for large or relational data |
+| Keychain / Keystore | iOS / Android | Tokens, secrets | Hardware-backed encryption |
+
+### Offline-first sync
+
+Offline-first means every read and write hits the local database first, and a **sync engine** reconciles with the server in the background.
+
+<Steps items={[
+  { title: 'Write locally', detail: 'Insert the change with a client-generated UUID and a pending status. The UI updates immediately.' },
+  { title: 'Queue the mutation', detail: 'Append to an outbox table so the change survives app kills and reboots.' },
+  { title: 'Schedule background sync', detail: 'WorkManager (Android) or BGTaskScheduler and URLSession background tasks (iOS) run when the network is available.' },
+  { title: 'Push changes', detail: 'Send batched mutations with idempotency keys and the base version each change was made against.' },
+  { title: 'Pull changes', detail: 'Ask for everything since the last sync token: `GET /sync?since=token`. Apply deltas in a transaction.' },
+  { title: 'Resolve conflicts', detail: 'If the server version moved, apply the conflict policy and update local state and the UI.' },
+]} />
+
+```http
+POST /v2/sync
+Content-Type: application/json
+
+{ "since": "c_88213",
+  "mutations": [
+    { "id": "6f2e…", "op": "update", "entity": "note", "entityId": "n_42",
+      "baseVersion": 17, "fields": { "title": "Groceries" } } ] }
+
+200 OK
+{ "applied": ["6f2e…"], "conflicts": [],
+  "changes": [ { "entity": "note", "entityId": "n_51", "version": 3, "op": "upsert", "data": { … } } ],
+  "next": "c_88240" }
+```
+
+**Conflict resolution strategies:**
+
+| Strategy | How | Good for | Risk |
+| --- | --- | --- | --- |
+| Last write wins (LWW) | Highest timestamp or version wins | Settings, simple fields | Silently loses edits; clock skew |
+| Field-level merge | Merge non-overlapping field changes | Records edited in different fields | Same-field conflicts still need a rule |
+| Server authoritative | Server rejects stale writes; client refetches and retries or asks the user | Money, inventory, bookings | More round trips, user prompts |
+| CRDTs | Data types that merge deterministically | Collaborative text, lists, counters | Metadata overhead, complexity |
+| Operational transform | Server transforms concurrent ops | Real-time co-editing | Needs a central server |
+
+Use **server-assigned versions** or hybrid logical clocks rather than device wall clocks, which can be wrong by minutes.
+
+<Walkthrough
+  title="Offline message send, background sync and push"
+  height={340}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'in a tunnel', x: 9, y: 50, kind: 'user' },
+    { id: 'app', label: 'Chat screen', sub: 'Compose + ViewModel', x: 32, y: 18, kind: 'client' },
+    { id: 'db', label: 'Local DB', sub: 'Room + outbox', x: 32, y: 82, kind: 'db' },
+    { id: 'sync', label: 'Sync worker', sub: 'WorkManager', x: 58, y: 50, kind: 'worker' },
+    { id: 'api', label: 'Chat BFF', sub: 'HTTPS + WebSocket', x: 86, y: 18, kind: 'service' },
+    { id: 'push', label: 'FCM / APNs', sub: 'push gateway', x: 86, y: 82, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Offline', from: 'user', to: 'app', label: 'tap Send', detail: 'The user sends a message with no connectivity. The app must not show a spinner or an error.' },
+    { from: 'app', to: 'db', label: 'INSERT msg (uuid, status=pending)', tone: 'ok', state: { db: 'outbox: 1' }, detail: 'The message is written locally with a client UUID and appended to the outbox in one transaction.' },
+    { from: 'db', to: 'app', label: 'Flow emits new list', state: { app: 'pending (clock icon)' }, detail: 'The UI observes the database, so the message appears instantly with a clock icon.' },
+    { phase: 'Sync', from: 'sync', to: 'sync', label: 'wait: NetworkType.CONNECTED', tone: 'warn', state: { sync: 'waiting for network' }, detail: 'The worker is enqueued with a network constraint. The OS runs it when connectivity returns, even if the app was killed.' },
+    { from: 'sync', to: 'api', label: 'POST /messages (batch, idem keys)', state: { sync: 'sending batch' }, detail: 'Outbox items go out in order. Idempotency keys make retries after a timeout safe.' },
+    { from: 'api', to: 'sync', label: '201 serverId, seq=10442', tone: 'ok', detail: 'The server assigns ordering. The client UUID lets the app match the reply to the local row.' },
+    { from: 'sync', to: 'db', label: 'UPDATE status=sent, seq=10442', state: { db: 'outbox: 0', app: 'sent (single tick)', sync: null }, detail: 'The row is reconciled and removed from the outbox. The UI shows a single tick.' },
+    { phase: 'Fan-out', from: 'api', to: 'push', label: 'notify recipient devices', detail: 'For offline recipients the server sends a push via FCM or APNs; online ones get it over WebSocket.' },
+    { from: 'push', to: 'sync', label: 'data push: sync hint', state: { sync: 'pulling delta' }, detail: 'Pushes are a hint to sync, not the data itself. The app pulls the authoritative delta from the API.' },
+  ]}
+/>
+
+### Push notifications
+
+```mermaid
+%% Push flow: devices register tokens; servers send through the platform gateway
+sequenceDiagram
+  autonumber
+  participant App
+  participant OS as OS push service
+  participant BE as Your backend
+  participant GW as APNs / FCM
+  App->>OS: register for push
+  OS-->>App: device token
+  App->>BE: POST /devices (token, userId, appVersion)
+  BE->>GW: send (token, payload ≤ 4 KB, priority)
+  GW->>OS: deliver when device reachable
+  OS->>App: show alert or wake app (data push)
+```
+
+| | APNs (Apple) | FCM (Google) |
+| --- | --- | --- |
+| Transport | HTTP/2 with token-based (JWT) or certificate auth | HTTP v1 API with OAuth 2.0 (legacy API shut down in 2024) |
+| Max payload | 4 KB (5 KB for VoIP) | 4 KB |
+| Silent / data pushes | `content-available`, heavily throttled by iOS | Data messages; high priority may be deprioritized if unused |
+| Delivery | Best effort, coalesced; one stored per app when offline | Best effort, stored up to 28 days by default |
+
+Design rules: pushes are **best effort and may be dropped or delayed**, so treat them as hints and always sync on app open. Keep tokens fresh (they rotate), remove tokens on `410 Unregistered`, respect user notification settings and channels, and use **notification service extensions** on iOS to decrypt end-to-end encrypted payloads or attach images.
+
+### Battery and network constraints
+
+- **Batch network work** and let the radio sleep; each wake of a cellular radio keeps it in a high-power state for several seconds.
+- **Use OS schedulers** (WorkManager, BGTaskScheduler) instead of timers; they respect Doze, App Standby and Low Power Mode.
+- **Prefer push over polling**; replace periodic polling with push hints and sync on foreground.
+- **Adapt to network quality**: lower image resolution and prefetch less on metered or slow connections (`NWPathMonitor`, `ConnectivityManager`).
+- **Compress payloads** (gzip or Brotli, protobuf for chatty APIs), use HTTP/2 or HTTP/3, and cache with ETags.
+- **Location**: use the coarsest accuracy and slowest interval acceptable; significant-change and geofencing APIs instead of continuous GPS.
+
+### App size and startup
+
+- Android **App Bundles** (required on Google Play since 2021) let Play deliver only the code and resources for each device; dynamic feature modules download on demand.
+- iOS uses **app thinning** (slicing and on-demand resources). Apple prompts users before cellular downloads over 200 MB.
+- Shrink with R8 or ProGuard, strip unused assets, use vector drawables and WebP or HEIF, and audit SDKs, which are often the biggest contributors.
+- Cold start targets: aim for under 1–2 seconds; Android vitals flags cold starts of 5 seconds or more. Defer SDK initialization, use Baseline Profiles on Android and avoid heavy work in `Application.onCreate` or `application(_:didFinishLaunchingWithOptions:)`.
+
+### Releases, feature flags and the BFF
+
+<Timeline items={[
+  { when: 'Day 0', title: 'Code freeze and build', detail: 'Release branch cut, CI builds signed artifacts, automated UI tests run on device farms.' },
+  { when: 'Day 1', title: 'Internal and beta', detail: 'TestFlight and Play internal testing tracks for employees and beta users.' },
+  { when: 'Day 2', title: 'Store review', detail: 'Apple review typically completes within 24–48 hours; Play review is usually hours to a few days.' },
+  { when: 'Days 3–9', title: 'Staged rollout', detail: 'Play staged rollout by percentage; App Store phased release over 7 days (1, 2, 5, 10, 20, 50, 100%). Pause on crash spikes.' },
+  { when: 'Ongoing', title: 'Flags and forced upgrade', detail: 'Features turned on remotely; a minimum supported version forces updates for broken or insecure builds.' },
+]} />
+
+- **Feature flags and remote config** (Firebase Remote Config, LaunchDarkly, Statsig) decouple shipping code from releasing features and act as kill switches.
+- **Backend-for-frontend (BFF)**: a server layer owned by the mobile team that aggregates microservices into screen-shaped responses, reduces round trips on high-latency networks, and keeps old app versions working by adapting responses per `appVersion`.
+- **Server-driven UI** (Airbnb Ghost Platform, Lyft, DoorDash) goes further: the server sends a layout of known components, so screens change without a release.
+- **API versioning**: additive changes only, never remove fields old clients read, and version the endpoint or schema when you must break.
+
+<KeyNumbers items={[
+  { value: '4 KB', label: 'Max push payload on APNs and FCM' },
+  { value: '1.09%', label: 'Android vitals bad-behaviour threshold for user-perceived crash rate' },
+  { value: '0.47%', label: 'Android vitals threshold for user-perceived ANR rate' },
+  { value: '5 s', label: 'Main-thread block that triggers an ANR for input' },
+  { value: '7 days', label: 'App Store phased release duration' },
+  { value: '200 MB', label: 'iOS cellular download size before users are prompted' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Single source of truth', def: 'The UI reads only from the local database; network results are written into it.' },
+  { term: 'Outbox', def: 'A persisted queue of local writes waiting to be sent to the server.' },
+  { term: 'Sync token', def: 'Opaque cursor marking the last server change the client has applied.' },
+  { term: 'CRDT', def: 'Conflict-free replicated data type that merges concurrent edits deterministically.' },
+  { term: 'Doze / App Standby', def: 'Android modes that defer background work and network access to save battery.' },
+  { term: 'Silent push', def: 'A push that wakes the app to fetch data without showing an alert. Throttled by the OS.' },
+  { term: 'ANR', def: 'Application Not Responding: Android dialog when the main thread is blocked too long.' },
+  { term: 'Phased rollout', def: 'Releasing a new version to a growing percentage of users over days.' },
+  { term: 'BFF', def: 'Backend-for-frontend: an API layer tailored to one client type and its versions.' },
+]} />
+
+## Advantages & trade-offs
+
+<Compare items={[
+  { title: 'Native (Swift, Kotlin)', tagline: 'Two codebases, full platform access', points: ['Best performance and newest OS features on day one', 'SwiftUI and Jetpack Compose are modern and declarative', 'Double the feature work and two teams', 'Airbnb (moved back to native from React Native in 2018), most banking apps'] },
+  { title: 'Cross-platform (RN, Flutter, KMP)', tagline: 'Share UI or logic across platforms', points: ['React Native New Architecture and Flutter share UI code', 'Kotlin Multiplatform shares logic, keeps native UI', 'Some native modules still needed; platform polish takes care', 'Shopify, Discord (RN); Google Pay, BMW (Flutter); Netflix, McDonald’s (KMP)'] },
+]} />
+
+<ProsCons
+  pros={[
+    'Offline-first with a local source of truth makes apps fast and reliable on bad networks',
+    'Layered architecture keeps business logic testable and shareable across platforms',
+    'Push plus background sync saves battery compared with polling',
+    'Flags, staged rollouts and a BFF reduce the blast radius of bad releases',
+  ]}
+  cons={[
+    'Sync and conflict resolution are hard to get right and to test',
+    'Background execution limits make timing unpredictable, especially on iOS',
+    'Supporting many app versions slows API evolution',
+    'More layers and modules add boilerplate for small apps',
+  ]}
+/>
+
+## Best practices
+
+- **Make the local database the single source of truth** and observe it from the UI.
+- **Generate ids on the client** (UUIDv7 for sortable ids) and use idempotency keys for every mutation.
+- **Use OS-provided background schedulers** with constraints; never rely on long-running background services.
+- **Treat push as a hint**, and sync on app foreground regardless.
+- **Design APIs for old clients**: additive changes, BFF adaptation, and a forced-upgrade path.
+- **Ship everything behind flags** and use staged rollouts with automatic halt on crash or ANR spikes.
+- **Monitor in production**: crash reporting (Crashlytics, Sentry), Android vitals, Xcode Organizer metrics, MetricKit, startup and frame-time tracing.
+- **Secure the client**: tokens in Keychain or Keystore, certificate pinning only with a rotation plan, no secrets in the binary, and App Attest or Play Integrity for sensitive APIs.
+
+## Real-world examples
+
+<Callout type="example">
+- **WhatsApp**: local SQLite message store, client-generated message ids, end-to-end encryption, push hints to wake the app, and delivery receipts as state transitions (sent, delivered, read).
+- **Uber driver and rider apps**: RIBs architecture for modular features, a BFF-style edge layer, and aggressive handling of poor connectivity on the road.
+- **Airbnb**: server-driven UI via the Ghost Platform so the backend can reshape screens without app releases.
+- **Notion and Linear mobile**: local-first sync engines with an on-device SQLite cache for instant navigation.
+- **Netflix**: downloads for offline viewing with license management, and Kotlin Multiplatform shared logic in its studio apps.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Kotlin Multiplatform** is stable (2023) and Google supports it officially; **Compose Multiplatform for iOS** reached stable in May 2025, so teams can share UI as well as logic.
+- **React Native’s New Architecture** (Fabric, TurboModules, bridgeless) became the default in 0.76 (2024); Expo is the recommended way to start.
+- **SwiftData** and Swift 6 strict concurrency change iOS persistence and threading patterns; Room now supports KMP.
+- **On-device AI**: Apple Foundation Models framework (iOS 26) and Gemini Nano on Android bring local inference with new battery and size trade-offs.
+- **Store policy changes**: the EU Digital Markets Act enables alternative app marketplaces and web distribution in the EU, and Google Play requires targeting recent API levels each year.
+</Callout>
+
+## Comparison with related concepts
+
+| | Mobile system design | Frontend (web) system design | Backend system design |
+| --- | --- | --- | --- |
+| Deployment | App stores, slow adoption, many versions live | Instant deploy, one version | Instant deploy |
+| Offline | Expected | Optional (service workers) | Not applicable |
+| Key constraints | Battery, memory, background limits, app size | Bundle size, browsers, Core Web Vitals | QPS, storage, consistency |
+| Persistence | SQLite, Room, Core Data | IndexedDB, Cache Storage | Databases |
+| Real-time | Push (APNs, FCM) plus sockets in foreground | WebSocket, SSE | Pub-sub, queues |
+
+## Analogy
+
+<Callout type="analogy">
+A mobile app is like a **field researcher in a remote area**. They keep a notebook (local database) and write everything there first. When they reach a town with a phone line (network), they send their notes to headquarters (sync) and receive updates. Headquarters can send a telegram (push) saying “call us”, but telegrams sometimes get lost, so the researcher also calls in whenever they reach town. And because the researcher cannot be recalled instantly, headquarters must keep understanding the old forms they were given (backward-compatible APIs).
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the app give each pending message a client-generated UUID before it is ever sent?"
+  options={['So the server reply can be matched to the local row and retried sends are deduplicated instead of shown twice', 'Because the server is not able to generate ids', 'To encrypt the message on the device', 'To define the global order of messages in the chat']}
+  answer={0}
+  explain="The client id doubles as an idempotency handle and a join key for reconciliation. Global ordering still comes from the server sequence number."
+/>
+
+<Quiz
+  q="While still in the tunnel, the user swipes the app away and the OS kills it. What happens to the pending message?"
+  options={['It is lost, because the ViewModel was destroyed', 'It is sent only when the user opens the app again', 'It is sent immediately over a cached WebSocket', 'The outbox row survives in the local DB and the enqueued worker runs when connectivity returns, even with the app killed']}
+  answer={3}
+  explain="Persisting to the database and scheduling a constrained background job decouples delivery from the UI process lifetime."
+/>
+
+## Interview questions
+
+<QA q="How would you architect a mobile app so it works well offline?">
+Make the **local database the single source of truth**: the UI observes it, the repository writes network results into it. Writes go to the local DB plus an **outbox** in one transaction, with client-generated ids. A background **sync worker** (WorkManager, BGTaskScheduler) pushes the outbox with idempotency keys and pulls deltas using a sync token, applying them transactionally. Define conflict rules per entity (server authoritative, LWW with server versions, field merges or CRDTs), show pending and failed states, and sync on foreground and on push hints.
+</QA>
+
+<QA q="How do you resolve conflicts when two devices edit the same record offline?">
+Track a server version per record and send the base version with each change. If the server’s version moved, it is a conflict. Options: **last write wins** using server order (simple, loses data), **field-level merge** when different fields changed, **server authoritative** rejection with a user prompt for critical data, or **CRDTs** for collaborative content where every edit should be preserved. Avoid device timestamps; clocks drift. Choose per entity, not globally.
+</QA>
+
+<QA q="Design push notifications for a chat app.">
+
+- On launch, register with APNs or FCM and send the token plus user id, device id and app version to the backend; refresh on token rotation.
+- On a new message, the backend checks presence: online devices get it over WebSocket; others get a push through APNs or FCM.
+- Use alert pushes for visible notifications; with E2E encryption, send ciphertext and decrypt in an iOS notification service extension.
+- Treat pushes as hints: on open, sync the conversation delta.
+- Collapse or group notifications per conversation, respect mute settings, and remove tokens on unregistered errors.
+
+</QA>
+
+<QA q="How do you minimise battery and data usage?">
+Batch network calls and avoid frequent radio wakeups; prefer push over polling; schedule background work with OS APIs and constraints (unmetered, charging); cache with ETags and compress payloads; request images sized for the device and lower quality on metered or slow networks; use coarse, infrequent location updates; and measure with Android Studio Energy Profiler, Battery Historian and Xcode energy metrics.
+</QA>
+
+<QA q="Why use a backend-for-frontend for mobile?">
+Mobile networks have high latency, so many small calls to microservices are slow; a BFF aggregates them into one screen-shaped response. It also shields the app from backend changes, adapts responses for old app versions still in the wild, trims payloads to what the device needs, and lets the mobile team ship server-side changes without an app release. The cost is another service to own, so keep business logic in domain services and the BFF thin.
+</QA>
+
+<QA q="How do you release mobile apps safely given you cannot roll back?">
+Put new features behind **remote flags** so they can be turned off instantly; use **staged rollouts** (Play percentage rollout, App Store 7-day phased release) and halt on crash, ANR or business-metric regressions; test via TestFlight and internal tracks; keep APIs backward compatible; maintain a **minimum supported version** to force upgrades for critical bugs; and monitor crash-free sessions per version from minute one.
+</QA>
+
+<QA q="MVVM vs MVI vs clean architecture: how do they relate?">
+**MVVM** and **MVI** are presentation patterns: MVVM exposes observable state from a ViewModel; MVI models the screen as a single immutable state reduced from intents, which makes state transitions explicit. **Clean architecture** is about the overall layering: UI, presentation, domain (use cases) and data (repositories), with dependencies pointing inward. They combine: a typical app uses clean layers with MVVM or MVI in the presentation layer.
+</QA>
+
+<QA q="What would you consider when choosing between native and cross-platform?">
+Team skills and size, the need for platform-specific features and polish, performance needs (graphics, heavy animation), time to market on both platforms, and long-term maintenance. Native gives the best fidelity at double the UI work. React Native and Flutter share UI and suit product apps with a strong web or Dart team. Kotlin Multiplatform shares business logic while keeping native UI, a lower-risk middle ground that many large apps adopt incrementally.
+</QA>
+
+<Callout type="key">
+Mobile system design = **design for disconnection, constraint and slow updates**. Keep a local source of truth with an outbox and background sync, define conflict rules, use push as a hint, respect battery and size limits, and ship behind flags, staged rollouts and a BFF that keeps every installed version working.
+</Callout>

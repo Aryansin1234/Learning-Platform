@@ -383,14 +383,14 @@ What the numbers say:
     { id: 'cost', label: 'Spend monitor', sub: 'per version rate', x: 54, y: 90, kind: 'db' },
   ]}
   steps={[
-    { from: 'api', to: 'qb', label: '50k eval runs submitted', tone: 'warn', detail: 'An internal team submits a large eval sweep at 10:00. Admission control places all of it in the batch class, which only uses capacity the other classes leave idle.' },
+    { phase: 'Surge', from: 'api', to: 'qb', label: '50k eval runs submitted', tone: 'warn', state: { qb: '50k queued' }, detail: 'An internal team submits a large eval sweep at 10:00. Admission control places all of it in the batch class, which only uses capacity the other classes leave idle.' },
     { from: 'api', to: 'qi', label: 'interactive peak, 6 starts per s', detail: 'Customer traffic rises at the same time. Interactive runs keep their reserved share of the token pool and start within a second.' },
-    { from: 'sched', to: 'da', label: 'fill provisioned first', tone: 'ok', detail: 'The scheduler dispatches steps to the provisioned deployment until its headroom is used, keeping each run on the same deployment for prompt cache affinity.' },
-    { from: 'da', to: 'sched', label: '429 and p95 latency 2x', tone: 'bad', detail: 'The provider slows down. Remaining-token headers fall and some calls are throttled. AIMD cuts the concurrency limit for A by 30 percent.' },
-    { from: 'sched', to: 'db', label: 'overflow to region B', tone: 'warn', detail: 'Headroom-weighted routing moves new steps to deployment B. Runs pinned to A for cache affinity are moved only when they would otherwise wait.' },
-    { from: 'sched', to: 'qb', label: 'preempt batch at step boundary', tone: 'warn', detail: 'Capacity is still short, so batch runs are parked after their current step with checkpoints saved. Nothing is lost, they resume when capacity returns.' },
-    { from: 'wk', to: 'wk', label: 'no scale-up on throttled backlog', tone: 'ok', detail: 'Queue depth is high, but the autoscaler metric is capped by token capacity, so it does not add workers that would only produce more 429s.' },
-    { from: 'cost', to: 'api', label: 'spend rate normal, no action', tone: 'ok', detail: 'Cost per minute per agent version is within baseline. Interactive p95 stayed within SLO, and the eval sweep finishes later in the afternoon.' },
+    { phase: 'Dispatch', from: 'sched', to: 'da', label: 'fill provisioned first', tone: 'ok', state: { da: 'headroom used' }, detail: 'The scheduler dispatches steps to the provisioned deployment until its headroom is used, keeping each run on the same deployment for prompt cache affinity.' },
+    { phase: 'Slowdown', from: 'da', to: 'sched', label: '429 and p95 latency 2x', tone: 'bad', state: { da: 'limit -30% (AIMD)' }, detail: 'The provider slows down. Remaining-token headers fall and some calls are throttled. AIMD cuts the concurrency limit for A by 30 percent.' },
+    { from: 'sched', to: 'db', label: 'overflow to region B', tone: 'warn', state: { db: 'taking overflow' }, detail: 'Headroom-weighted routing moves new steps to deployment B. Runs pinned to A for cache affinity are moved only when they would otherwise wait.' },
+    { from: 'sched', to: 'qb', label: 'preempt batch at step boundary', tone: 'warn', state: { qb: 'batch parked' }, detail: 'Capacity is still short, so batch runs are parked after their current step with checkpoints saved. Nothing is lost, they resume when capacity returns.' },
+    { phase: 'Stabilise', from: 'wk', to: 'wk', label: 'no scale-up on throttled backlog', tone: 'ok', state: { wk: 'scale-up capped' }, detail: 'Queue depth is high, but the autoscaler metric is capped by token capacity, so it does not add workers that would only produce more 429s.' },
+    { from: 'cost', to: 'api', label: 'spend rate normal, no action', tone: 'ok', state: { cost: 'within baseline' }, detail: 'Cost per minute per agent version is within baseline. Interactive p95 stayed within SLO, and the eval sweep finishes later in the afternoon.' },
   ]}
 />
 
@@ -482,6 +482,22 @@ What the numbers say:
 <Callout type="analogy">
 Think of an **airport with a fixed number of runway slots** per hour, the provider's TPM. Adding more gates and ground crew (workers) does not land more planes. Air traffic control (admission control) holds planes at their origin rather than letting them circle and burn fuel (retries). Scheduled passenger flights (interactive) get priority over cargo (batch), cargo flies at night (batch API), and each airline gets a fair share of slots. Long-haul flights (many-step runs) need far more fuel than short hops, and not in proportion to distance.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="When capacity runs short, why are batch agent runs preempted only at step boundaries?"
+  options={['Providers do not allow cancelling in-flight calls', 'At a step boundary the run is checkpointed, so parking it loses no work and leaves no half-finished side effect', 'It is cheaper on GPU memory', 'Batch queues cannot be paused at any other time']}
+  answer={1}
+  explain="Killing a run mid-step wastes the tokens already spent and may leave a tool call in an unknown state. Step boundaries are natural, consistent pause points."
+/>
+
+<Quiz
+  q="After 429s and doubled latency, the scheduler cuts deployment A concurrency by 30 percent, then raises it slowly. Why this AIMD pattern?"
+  options={['It penalises the provider for breaking its SLO', 'It lowers the price per token', 'Multiplicative decrease sheds load fast to find the new capacity, and additive increase probes back up without causing another overload', 'It moves all interactive traffic into the batch queue']}
+  answer={2}
+  explain="Like TCP congestion control, AIMD converges on available capacity. Cutting slowly or ramping fast keeps the system oscillating in and out of throttling."
+/>
 
 ## Interview questions
 

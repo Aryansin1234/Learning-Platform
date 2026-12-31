@@ -237,14 +237,14 @@ Points worth noticing: `concurrency` cancels superseded runs on the same branch,
     { id: 'prod', label: 'Production', sub: 'canary then full', x: 72, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'dev', to: 'ci', label: 'push to main, sha 9f2c1e', detail: 'Branch protection already required a green PR run and a review. The merge triggers the main-branch pipeline.' },
-    { from: 'ci', to: 'ci', label: 'lint, 4 test shards, scan in parallel', detail: 'Dependency and layer caches keyed by lockfile hash make this take minutes. Any failure stops the pipeline here.' },
-    { from: 'ci', to: 'cloud', label: 'exchange OIDC token for role', detail: 'The job presents a signed token naming the repo and branch. IAM issues credentials valid for about an hour. No stored keys.' },
-    { from: 'ci', to: 'reg', label: 'push orders@sha256:ab12...', tone: 'ok', detail: 'One image is built, pushed by digest, signed and given an SBOM and provenance. This digest is the only thing that will ever be deployed for this commit.' },
-    { from: 'reg', to: 'stg', label: 'deploy digest to staging', detail: 'Staging gets environment-specific config at deploy time. Smoke and E2E tests run against it.' },
-    { from: 'stg', to: 'stg', label: 'E2E checkout test fails', tone: 'bad', detail: 'A flaky test? The pipeline retries once and records the result. It fails again, so this is a real failure and promotion is blocked.' },
-    { from: 'dev', to: 'ci', label: 'fix merged, new digest cd34...', detail: 'The fix produces a brand new artifact. The failed one is never promoted, and nothing is patched in place.' },
-    { from: 'reg', to: 'prod', label: 'approved: canary 5% then 100%', tone: 'ok', detail: 'After staging passes and an approver signs off, the same digest goes to production through a canary with automated metric analysis.' },
+    { phase: 'Build', from: 'dev', to: 'ci', label: 'push to main, sha 9f2c1e', detail: 'Branch protection already required a green PR run and a review. The merge triggers the main-branch pipeline.' },
+    { from: 'ci', to: 'ci', label: 'lint, 4 test shards, scan in parallel', state: { ci: 'tests green' }, detail: 'Dependency and layer caches keyed by lockfile hash make this take minutes. Any failure stops the pipeline here.' },
+    { from: 'ci', to: 'cloud', label: 'exchange OIDC token for role', state: { ci: 'role creds, ~1 h' }, detail: 'The job presents a signed token naming the repo and branch. IAM issues credentials valid for about an hour. No stored keys.' },
+    { from: 'ci', to: 'reg', label: 'push orders@sha256:ab12...', tone: 'ok', state: { reg: 'ab12... signed' }, detail: 'One image is built, pushed by digest, signed and given an SBOM and provenance. This digest is the only thing that will ever be deployed for this commit.' },
+    { phase: 'Staging', from: 'reg', to: 'stg', label: 'deploy digest to staging', state: { stg: 'ab12...' }, detail: 'Staging gets environment-specific config at deploy time. Smoke and E2E tests run against it.' },
+    { from: 'stg', to: 'stg', label: 'E2E checkout test fails', tone: 'bad', state: { stg: 'ab12... blocked' }, detail: 'A flaky test? The pipeline retries once and records the result. It fails again, so this is a real failure and promotion is blocked.' },
+    { from: 'dev', to: 'ci', label: 'fix merged, new digest cd34...', state: { reg: 'cd34... signed' }, detail: 'The fix produces a brand new artifact. The failed one is never promoted, and nothing is patched in place.' },
+    { phase: 'Production', from: 'reg', to: 'prod', label: 'approved: canary 5% then 100%', tone: 'ok', state: { stg: 'cd34... passed', prod: 'cd34... at 100%' }, detail: 'After staging passes and an approver signs off, the same digest goes to production through a canary with automated metric analysis.' },
   ]}
 />
 
@@ -388,6 +388,22 @@ A flaky test passes and fails on the same code. It is the main reason engineers 
 <Callout type="analogy">
 A CI/CD pipeline is a **car factory line with quality stations**. Each car is assembled once, stamped with a VIN (the digest) and inspected at every station. Cars that pass are shipped to the regional dealer, then the national one, without ever being rebuilt. If a car fails inspection, you do not hammer the dent out on the lot; you build a new one. A flaky inspection station that rejects good cars at random soon gets ignored, and then a bad car slips through.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A CI job caches dependencies with a key based only on the branch name. What problem appears?"
+  options={['The cache is never used', 'A stale cache can be restored after the lockfile changes, so builds differ from a clean build', 'The cache is encrypted and unreadable', 'Tests run in a random order']}
+  answer={1}
+  explain="Cache keys should include a hash of the lockfile, so a dependency change produces a new key. Branch-only keys silently reuse outdated dependencies."
+/>
+
+<Quiz
+  q="Tests run in 4 shards. The slowest shard takes 14 minutes and the other three take 4 each. What is the best fix?"
+  options={['Add 4 more shards with the same split', 'Retry the slow shard automatically', 'Rebalance shards by historical test timing, so each takes about 6.5 minutes', 'Delete the slowest tests']}
+  answer={2}
+  explain="Total work is 26 minutes, so a balanced split finishes in about 6.5. Wall time is set by the slowest shard, and splitting by file count rather than duration causes this skew."
+/>
 
 ## Interview questions
 

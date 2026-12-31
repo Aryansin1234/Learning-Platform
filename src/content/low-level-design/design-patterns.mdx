@@ -265,15 +265,15 @@ Follow one `place(order)` call to see how a single event fans out to every subsc
     { id: 'inv', label: 'InventoryUpdater', sub: 'listener', x: 82, y: 85, kind: 'worker' },
   ]}
   steps={[
-    { from: 'api', to: 'svc', label: 'place(order #812)', detail: 'The controller calls the subject. It does not know any listeners exist.' },
-    { from: 'svc', to: 'svc', label: 'repo.save(order)', detail: 'The subject does its own job first: persist the order.' },
-    { from: 'svc', to: 'email', label: 'onOrderPlaced(order)', detail: 'The subject loops over its CopyOnWriteArrayList of OrderListener and calls each one.' },
-    { from: 'email', to: 'email', label: 'sendConfirmation(order)', tone: 'ok', detail: 'The email listener sends the receipt.' },
+    { phase: 'Persist', from: 'api', to: 'svc', label: 'place(order #812)', detail: 'The controller calls the subject. It does not know any listeners exist.' },
+    { from: 'svc', to: 'svc', label: 'repo.save(order)', state: { svc: 'order #812 saved' }, detail: 'The subject does its own job first: persist the order.' },
+    { phase: 'Notify', from: 'svc', to: 'email', label: 'onOrderPlaced(order)', detail: 'The subject loops over its CopyOnWriteArrayList of OrderListener and calls each one.' },
+    { from: 'email', to: 'email', label: 'sendConfirmation(order)', tone: 'ok', state: { email: 'receipt sent' }, detail: 'The email listener sends the receipt.' },
     { from: 'svc', to: 'analytics', label: 'onOrderPlaced(order)', detail: 'Same call, same interface, different behaviour.' },
-    { from: 'analytics', to: 'analytics', label: 'track(order_placed, 812)', tone: 'ok', detail: 'Analytics records the event.' },
+    { from: 'analytics', to: 'analytics', label: 'track(order_placed, 812)', tone: 'ok', state: { analytics: 'event tracked' }, detail: 'Analytics records the event.' },
     { from: 'svc', to: 'inv', label: 'onOrderPlaced(order)', detail: 'Inventory listener reserves stock. Adding a fourth listener needs only a new subscribe call.' },
-    { from: 'inv', to: 'svc', label: 'throws StockException', tone: 'bad', detail: 'A failing listener must not break the others or the order. Wrap each call in try/catch, or dispatch asynchronously.' },
-    { from: 'svc', to: 'api', label: '201 Created', tone: 'ok', detail: 'The order is placed. For durable, cross-service listeners, publish to Kafka instead of calling in-process.' },
+    { from: 'inv', to: 'svc', label: 'throws StockException', tone: 'bad', state: { inv: 'failed, isolated' }, detail: 'A failing listener must not break the others or the order. Wrap each call in try/catch, or dispatch asynchronously.' },
+    { phase: 'Respond', from: 'svc', to: 'api', label: '201 Created', tone: 'ok', state: { api: 'order #812 placed' }, detail: 'The order is placed. For durable, cross-service listeners, publish to Kafka instead of calling in-process.' },
   ]}
 />
 
@@ -435,6 +435,22 @@ This is exactly how servlet filters, Spring Security's filter chain and Express 
 <Callout type="analogy">
 A **coffee shop**. **Builder**: you order step by step: large, oat milk, extra shot, then "build". **Decorator**: each add-on wraps the coffee and adds to the price. **Strategy**: the cashier applies a regular, student or happy-hour pricing rule. **Observer**: your buzzer goes off when the order is ready. **State**: the order moves from placed to brewing to ready, and what you can do (cancel, pick up) depends on where it is. **Chain of Responsibility**: a complaint goes to the barista, then the manager, then head office, until someone resolves it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In an in-process Observer loop without try/catch, the second of three listeners throws. What happens?"
+  options={['The exception propagates out of the loop, so the third listener never runs and the caller may fail', 'Only the failing listener is skipped', 'The JVM retries the listener once', 'The failing listener is unsubscribed automatically']}
+  answer={0}
+  explain="A plain loop stops at the first exception. Isolate each call with try/catch or dispatch asynchronously so one listener cannot break the subject."
+/>
+
+<Quiz
+  q="A third-party SDK exposes `makePayment(double amount)`, but your code depends on `PaymentGateway.charge(Money m)`. Which pattern connects them?"
+  options={['Decorator', 'Facade', 'Adapter', 'Proxy']}
+  answer={2}
+  explain="An Adapter converts one interface into the one clients expect. A Facade simplifies a subsystem, and Decorator or Proxy keep the same interface."
+/>
 
 ## Interview questions
 

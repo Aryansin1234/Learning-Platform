@@ -225,14 +225,14 @@ sequenceDiagram
     { id: 'ver', label: 'Verifier', sub: 'checks citations', x: 34, y: 88, kind: 'worker' },
   ]}
   steps={[
-    { from: 'user', to: 'sup', label: 'compare vendors X and Y', detail: 'The supervisor decides the task splits cleanly into two independent research jobs, so parallel workers are worth the overhead.' },
-    { from: 'sup', to: 'ledger', label: 'reserve 120k tokens, 40 tool calls', detail: 'The whole run gets a budget, and each worker gets a slice. The ledger is checked before every model and tool call.' },
-    { from: 'sup', to: 'wa', label: 'brief: vendor X, JSON schema', detail: 'The brief is self-contained: goal, constraints, sources to prefer, and the exact output shape. Worker A does not see the user conversation.' },
-    { from: 'sup', to: 'wb', label: 'brief: vendor Y, JSON schema', detail: 'Sent at the same time. Wall-clock time is roughly the slower worker, not the sum.' },
-    { from: 'wa', to: 'web', label: '14 searches, 9 pages read', detail: 'About 70k tokens of raw pages stay inside Worker A. Only structured findings with URLs will go back.' },
-    { from: 'wb', to: 'sup', label: 'status: partial, pricing blocked', tone: 'warn', detail: 'Worker B hit its tool-call limit after the pricing page refused access. It reports partial results honestly instead of guessing.' },
-    { from: 'wa', to: 'sup', label: 'findings + 6 citations', tone: 'ok', detail: 'Compact output keeps the supervisor context small, so its synthesis step reasons over 2k tokens instead of 140k.' },
-    { from: 'sup', to: 'ver', label: 'verify claims vs citations', detail: 'A separate checker with a narrow prompt flags one claim that no cited source supports. It is removed before the answer is written.' },
+    { phase: 'Plan', from: 'user', to: 'sup', label: 'compare vendors X and Y', detail: 'The supervisor decides the task splits cleanly into two independent research jobs, so parallel workers are worth the overhead.' },
+    { from: 'sup', to: 'ledger', label: 'reserve 120k tokens, 40 tool calls', state: { ledger: '120k tok, 40 calls' }, detail: 'The whole run gets a budget, and each worker gets a slice. The ledger is checked before every model and tool call.' },
+    { phase: 'Fan-out', from: 'sup', to: 'wa', label: 'brief: vendor X, JSON schema', state: { wa: 'researching X' }, detail: 'The brief is self-contained: goal, constraints, sources to prefer, and the exact output shape. Worker A does not see the user conversation.' },
+    { from: 'sup', to: 'wb', label: 'brief: vendor Y, JSON schema', state: { wb: 'researching Y' }, detail: 'Sent at the same time. Wall-clock time is roughly the slower worker, not the sum.' },
+    { from: 'wa', to: 'web', label: '14 searches, 9 pages read', state: { wa: '~70k tokens inside' }, detail: 'About 70k tokens of raw pages stay inside Worker A. Only structured findings with URLs will go back.' },
+    { phase: 'Merge', from: 'wb', to: 'sup', label: 'status: partial, pricing blocked', tone: 'warn', state: { wb: 'partial: no pricing' }, detail: 'Worker B hit its tool-call limit after the pricing page refused access. It reports partial results honestly instead of guessing.' },
+    { from: 'wa', to: 'sup', label: 'findings + 6 citations', tone: 'ok', state: { wa: 'done, 6 citations', sup: '2k tokens to merge' }, detail: 'Compact output keeps the supervisor context small, so its synthesis step reasons over 2k tokens instead of 140k.' },
+    { phase: 'Verify', from: 'sup', to: 'ver', label: 'verify claims vs citations', state: { ver: '1 claim removed' }, detail: 'A separate checker with a narrow prompt flags one claim that no cited source supports. It is removed before the answer is written.' },
     { from: 'sup', to: 'user', label: 'table with gaps marked', tone: 'ok', detail: 'The answer states what is unknown. Total cost and per-worker cost are logged for evals and cost attribution.' },
   ]}
 />
@@ -422,6 +422,22 @@ class BudgetExceeded extends Error {}
 <Callout type="analogy">
 A multi-agent system is a **consulting team**. A partner (supervisor) scopes the job and sends analysts (workers) off with written briefs. Each analyst reads a stack of reports in their own office and comes back with a one-page memo, so the partner never drowns in paper. It works well for big, separable research. It works badly when the job is writing one tight paragraph, because now four people are arguing over commas and billing hours. And if an analyst makes something up, the partner's polished slide deck makes the error look official.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A research worker hits its tool-call limit before finding vendor pricing. Which behaviour keeps the final answer trustworthy?"
+  options={['Estimate the price from similar vendors', 'Return a partial status that lists what is missing, so the supervisor marks the gap', 'Silently start again with a fresh budget', 'Reuse the other vendor’s pricing as a placeholder']}
+  answer={1}
+  explain="Honest partial results let the supervisor show unknowns instead of synthesising guesses. Silent retries also break the run-level budget."
+/>
+
+<Quiz
+  q="A task is a chain of steps where each step needs the previous step’s result. Should you fan it out to parallel sub-agents?"
+  options={['Yes, more agents always finish sooner', 'Yes, as long as each worker gets a bigger budget', 'Only if a verifier checks every step', 'No, the dependencies remove any parallelism while you still pay briefing, summary and token overhead']}
+  answer={3}
+  explain="Multi-agent designs pay off for independent, parallelisable work. Sequential dependencies are better handled by one agent or a simple workflow."
+/>
 
 ## Interview questions
 

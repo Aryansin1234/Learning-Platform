@@ -171,16 +171,16 @@ flowchart LR
     { id: 'trk', label: 'Feedback + tracking', sub: 'webhooks', x: 91, y: 16, kind: 'service' },
   ]}
   steps={[
-    { from: 'order', to: 'ns', label: 'OutForDelivery evt_9 user_42', detail: 'The order service publishes a domain event. It does not know or care which channels the user prefers.' },
-    { from: 'ns', to: 'dedupe', label: 'SET dd:evt_9:sms NX EX 86400', detail: 'A set-if-absent on the event id and channel. If the event is redelivered, the key already exists and we stop here. The same call checks the per-user SMS rate limit.' },
+    { phase: 'Decide', from: 'order', to: 'ns', label: 'OutForDelivery evt_9 user_42', detail: 'The order service publishes a domain event. It does not know or care which channels the user prefers.' },
+    { from: 'ns', to: 'dedupe', label: 'SET dd:evt_9:sms NX EX 86400', state: { dedupe: 'dd:evt_9:sms set' }, detail: 'A set-if-absent on the event id and channel. If the event is redelivered, the key already exists and we stop here. The same call checks the per-user SMS rate limit.' },
     { from: 'ns', to: 'prefs', label: 'GET prefs:user_42', detail: 'Preferences are cached in Redis. The user allows SMS for order updates and it is 14:10 in their time zone, outside quiet hours.' },
-    { from: 'prefs', to: 'ns', label: 'sms=on, tz=Asia/Kolkata', tone: 'ok', detail: 'If SMS were off, the service would fall back to push or in-app, or drop the message, based on category rules.' },
+    { from: 'prefs', to: 'ns', label: 'sms=on, tz=Asia/Kolkata', tone: 'ok', state: { ns: 'SMS allowed' }, detail: 'If SMS were off, the service would fall back to push or in-app, or drop the message, based on category rules.' },
     { from: 'ns', to: 'ns', label: 'render sms.out_for_delivery v3', detail: 'The template is filled with order data in the user’s language and checked against the SMS length limit.' },
-    { from: 'ns', to: 'q', label: 'produce sms.high key=user_42', detail: 'The message goes to the high-priority SMS queue. Keying by user keeps one user’s messages in order.' },
+    { phase: 'Queue', from: 'ns', to: 'q', label: 'produce sms.high key=user_42', state: { ns: null, q: 'user_42 SMS queued' }, detail: 'The message goes to the high-priority SMS queue. Keying by user keeps one user’s messages in order.' },
     { from: 'q', to: 'wk', label: 'poll batch', detail: 'A worker pulls a batch. It commits its offset only after the provider has accepted each message.' },
-    { from: 'wk', to: 'twilio', label: 'POST /Messages.json To=+9198...', detail: 'The worker calls the provider with a status callback URL and records SENT with the provider message id.' },
-    { from: 'twilio', to: 'wk', label: '201 sid=SM8f status=queued', tone: 'ok', detail: 'Accepted by the provider is not the same as delivered to the phone. That comes later.' },
-    { from: 'twilio', to: 'trk', label: 'StatusCallback delivered', tone: 'ok', detail: 'When the carrier confirms delivery, the provider calls our webhook. The tracking store moves the notification to DELIVERED.' },
+    { phase: 'Send', from: 'wk', to: 'twilio', label: 'POST /Messages.json To=+9198...', detail: 'The worker calls the provider with a status callback URL and records SENT with the provider message id.' },
+    { from: 'twilio', to: 'wk', label: '201 sid=SM8f status=queued', tone: 'ok', state: { q: null, wk: 'SENT sid=SM8f' }, detail: 'Accepted by the provider is not the same as delivered to the phone. That comes later.' },
+    { from: 'twilio', to: 'trk', label: 'StatusCallback delivered', tone: 'ok', state: { trk: 'DELIVERED' }, detail: 'When the carrier confirms delivery, the provider calls our webhook. The tracking store moves the notification to DELIVERED.' },
   ]}
 />
 
@@ -234,15 +234,15 @@ flowchart LR
     { id: 'p2', label: 'Vonage', sub: 'secondary', x: 74, y: 78, kind: 'external' },
   ]}
   steps={[
-    { from: 'q', to: 'wk', label: 'poll ntf_7 (OTP, ttl=300s)', detail: 'A one-time password must reach the user within a few minutes or it is useless.' },
+    { phase: 'Attempt', from: 'q', to: 'wk', label: 'poll ntf_7 (OTP, ttl=300s)', detail: 'A one-time password must reach the user within a few minutes or it is useless.' },
     { from: 'wk', to: 'p1', label: 'POST /Messages.json', detail: 'The worker calls the primary provider with a 3 second timeout.' },
-    { from: 'p1', to: 'wk', label: '503 Service Unavailable', tone: 'bad', detail: 'A retriable error. The worker records the failure in the provider health window.' },
-    { from: 'wk', to: 'retry', label: 'produce ntf_7 attempt=2', tone: 'warn', detail: 'Instead of blocking, the message goes to a short delay topic. The main queue keeps moving.' },
-    { from: 'retry', to: 'wk', label: 'redeliver after 2 s', detail: 'The retry consumer hands the message back to a worker after the delay, with jitter.' },
-    { from: 'wk', to: 'cb', label: 'Twilio errors 45% in 30 s', tone: 'bad', detail: 'The error rate crosses the threshold, so the circuit for the primary provider opens. Workers stop calling it.' },
+    { from: 'p1', to: 'wk', label: '503 Service Unavailable', tone: 'bad', state: { cb: 'Twilio errors rising' }, detail: 'A retriable error. The worker records the failure in the provider health window.' },
+    { phase: 'Retry', from: 'wk', to: 'retry', label: 'produce ntf_7 attempt=2', tone: 'warn', state: { retry: 'ntf_7 attempt 2' }, detail: 'Instead of blocking, the message goes to a short delay topic. The main queue keeps moving.' },
+    { from: 'retry', to: 'wk', label: 'redeliver after 2 s', state: { retry: null }, detail: 'The retry consumer hands the message back to a worker after the delay, with jitter.' },
+    { phase: 'Failover', from: 'wk', to: 'cb', label: 'Twilio errors 45% in 30 s', tone: 'bad', state: { cb: 'Twilio: OPEN' }, detail: 'The error rate crosses the threshold, so the circuit for the primary provider opens. Workers stop calling it.' },
     { from: 'wk', to: 'p2', label: 'POST /sms/json (same ntf_7)', detail: 'The worker routes to the secondary provider with the same notification id, so tracking links both attempts to one notification.' },
-    { from: 'p2', to: 'wk', label: '200 message-id=0A00...', tone: 'ok', detail: 'The OTP is on its way through the backup route.' },
-    { from: 'cb', to: 'wk', label: 'half-open: probe Twilio', detail: 'After a cool-down, a small share of traffic tests the primary again. If it succeeds, the circuit closes and traffic returns gradually.' },
+    { from: 'p2', to: 'wk', label: '200 message-id=0A00...', tone: 'ok', state: { wk: 'ntf_7 sent via Vonage' }, detail: 'The OTP is on its way through the backup route.' },
+    { phase: 'Recover', from: 'cb', to: 'wk', label: 'half-open: probe Twilio', state: { cb: 'Twilio: HALF-OPEN' }, detail: 'After a cool-down, a small share of traffic tests the primary again. If it succeeds, the circuit closes and traffic returns gradually.' },
   ]}
 />
 
@@ -346,6 +346,22 @@ Points to mention:
 <Callout type="analogy">
 A **post office sorting centre**. Letters arrive from many senders (events). Clerks check the "no junk mail" list and the "do not deliver after 11 pm" notes (preferences, quiet hours), put the letter in the right envelope and language (template), and drop it into the right bin: express, normal or bulk, by carrier (priority queues per channel). Couriers (workers) take bins to delivery companies (providers). If one courier company is on strike, letters go through another. Returned letters (bounces) update the address book, and signed receipts (delivery reports) are filed.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Twilio answers the worker with 201 and status=queued. What does that tell you about the SMS?"
+  options={['It has reached the phone', 'Only that the provider accepted it; delivery is confirmed later by the status callback', 'That the user has read it', 'That the carrier rejected it and Twilio will retry']}
+  answer={1}
+  explain="Provider acceptance and handset delivery are separate events. Tracking must wait for the delivery webhook before marking DELIVERED."
+/>
+
+<Quiz
+  q="An OTP with ttl=300s sits in retry topics for six minutes during a provider outage. What should the worker do when it finally gets it?"
+  options={['Send it on the primary provider', 'Send it on both providers to be safe', 'Move it to the dead-letter queue for an operator', 'Drop it as expired, because a late OTP is useless and the user will request a new one']}
+  answer={3}
+  explain="Every message carries an expiry. Sending stale time-sensitive messages wastes money and confuses users, so expired messages are discarded and counted."
+/>
 
 ## Interview questions
 

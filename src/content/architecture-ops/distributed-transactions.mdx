@@ -57,16 +57,16 @@ After a participant votes `YES` it has given up the right to decide alone. If th
     { id: 'pb', label: 'Payments DB', sub: 'participant B', x: 82, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'coord', to: 'pa', label: 'PREPARE T42', detail: 'Phase 1 starts. The coordinator asks the orders database whether it can commit its part of transaction T42.' },
-    { from: 'pa', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', detail: 'Orders DB writes a prepare record to its own log and keeps the row locks. From now on it cannot decide alone.' },
+    { phase: 'Prepare', from: 'coord', to: 'pa', label: 'PREPARE T42', detail: 'Phase 1 starts. The coordinator asks the orders database whether it can commit its part of transaction T42.' },
+    { from: 'pa', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', state: { pa: 'prepared, locked' }, detail: 'Orders DB writes a prepare record to its own log and keeps the row locks. From now on it cannot decide alone.' },
     { from: 'coord', to: 'pb', label: 'PREPARE T42', detail: 'The same question goes to the payments database.' },
-    { from: 'pb', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', detail: 'Payments DB also prepares and votes yes. All votes are in.' },
-    { from: 'coord', to: 'log', label: 'force-write COMMIT T42', detail: 'The commit point. The decision is on durable disk before anyone is told, so it survives a crash.' },
-    { from: 'coord', to: 'pa', label: 'COMMIT T42', tone: 'ok', detail: 'Phase 2. Orders DB commits, releases its locks and acknowledges.' },
-    { from: 'coord', to: 'coord', label: 'crash before telling B', tone: 'bad', detail: 'The coordinator process dies before sending the commit to payments.' },
-    { from: 'pb', to: 'pb', label: 'in doubt: rows stay locked', tone: 'bad', detail: 'Payments DB voted yes, so it must wait. Other transactions that touch these rows block. This is the 2PC blocking problem.' },
-    { from: 'coord', to: 'log', label: 'recover: read COMMIT T42', tone: 'warn', detail: 'The coordinator restarts and replays its log. It finds T42 was decided as commit but not fully acknowledged.' },
-    { from: 'coord', to: 'pb', label: 'COMMIT T42', tone: 'ok', detail: 'It resends the decision. Payments DB commits and releases its locks. Both sides agree again, but only after the outage.' },
+    { from: 'pb', to: 'coord', label: 'VOTE YES (locks held)', tone: 'ok', state: { pb: 'prepared, locked' }, detail: 'Payments DB also prepares and votes yes. All votes are in.' },
+    { phase: 'Commit', from: 'coord', to: 'log', label: 'force-write COMMIT T42', state: { log: 'COMMIT T42' }, detail: 'The commit point. The decision is on durable disk before anyone is told, so it survives a crash.' },
+    { from: 'coord', to: 'pa', label: 'COMMIT T42', tone: 'ok', state: { pa: 'committed' }, detail: 'Phase 2. Orders DB commits, releases its locks and acknowledges.' },
+    { from: 'coord', to: 'coord', label: 'crash before telling B', tone: 'bad', state: { coord: 'down' }, detail: 'The coordinator process dies before sending the commit to payments.' },
+    { from: 'pb', to: 'pb', label: 'in doubt: rows stay locked', tone: 'bad', state: { pb: 'in doubt, locked' }, detail: 'Payments DB voted yes, so it must wait. Other transactions that touch these rows block. This is the 2PC blocking problem.' },
+    { phase: 'Recovery', from: 'coord', to: 'log', label: 'recover: read COMMIT T42', tone: 'warn', state: { coord: 'recovering T42' }, detail: 'The coordinator restarts and replays its log. It finds T42 was decided as commit but not fully acknowledged.' },
+    { from: 'coord', to: 'pb', label: 'COMMIT T42', tone: 'ok', state: { pb: 'committed', coord: 'T42 complete' }, detail: 'It resends the decision. Payments DB commits and releases its locks. Both sides agree again, but only after the outage.' },
   ]}
 />
 
@@ -235,6 +235,22 @@ Options: **Temporal** (and its predecessor Cadence from Uber), **AWS Step Functi
 <Callout type="analogy">
 **2PC** is a wedding: the officiant asks each person "do you?", and only when both say yes does the officiant declare them married. If the officiant faints after both said yes, everyone stands there waiting. A **saga** is booking a trip yourself: you book the flight, then the hotel; if the hotel is full, you cancel the flight (compensation) and maybe pay a fee, and for a while you held a flight with no hotel.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A 2PC participant has voted YES and then loses contact with the coordinator. What may it safely do?"
+  options={['Abort after a timeout to release its locks', 'Commit after a timeout, since everyone probably voted yes', 'Nothing on its own: it must wait for the decision from the coordinator or another participant that knows it', 'Ask the client application to decide']}
+  answer={2}
+  explain="After voting YES the participant promised to obey the global decision. Deciding alone could contradict what others did, so it stays in doubt with locks held until it learns the outcome."
+/>
+
+<Quiz
+  q="Which anomaly can a saga expose that 2PC prevents?"
+  options={['Lost updates inside one service’s local transaction', 'Other requests can see intermediate state, such as a charged card for an order that is later cancelled', 'Deadlocks between participants', 'Phantom reads inside a single database']}
+  answer={1}
+  explain="Each saga step commits locally, so there is no isolation across steps. Designs use semantic locks such as a PENDING status, or order steps so the riskiest ones run first."
+/>
 
 ## Interview questions
 

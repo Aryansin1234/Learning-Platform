@@ -308,13 +308,13 @@ print(kv_gb(tokens, bytes_per=0.5))   # ~168 GB in 4-bit (plus scales)
     { id: 'users', label: 'Traffic', sub: '5% canary', x: 90, y: 50, kind: 'user' },
   ]}
   steps={[
-    { from: 'hub', to: 'job', label: 'load BF16 layers one by one', detail: 'The quantizer streams layers through GPU memory, so a single GPU can quantize a model that would not fit whole.' },
-    { from: 'calib', to: 'job', label: 'activations from in-domain text', detail: 'Calibration prompts are sampled from real traffic with PII scrubbed. Generic web text can under-represent your domain, such as code or another language.' },
-    { from: 'job', to: 'hub', label: 'write W4A16 g128 checkpoint', detail: 'Output: packed INT4 weights, FP16 scales and zero points, plus a quantization config that engines read to pick kernels. lm_head and embeddings often stay in BF16.' },
-    { from: 'hub', to: 'eval', label: 'baseline vs quantized', tone: 'warn', detail: 'Run the same evals on both. Look at per-task deltas, flip rate and KL divergence of next-token distributions, not just one average.' },
-    { from: 'eval', to: 'vllm', label: 'gate passes: deploy canary', tone: 'ok', detail: 'The quantized model now fits on one GPU instead of two, freeing the second for another replica.' },
+    { phase: 'Quantize', from: 'hub', to: 'job', label: 'load BF16 layers one by one', state: { job: 'streaming layers' }, detail: 'The quantizer streams layers through GPU memory, so a single GPU can quantize a model that would not fit whole.' },
+    { from: 'calib', to: 'job', label: 'activations from in-domain text', state: { job: 'calibrated, 512 prompts' }, detail: 'Calibration prompts are sampled from real traffic with PII scrubbed. Generic web text can under-represent your domain, such as code or another language.' },
+    { from: 'job', to: 'hub', label: 'write W4A16 g128 checkpoint', state: { hub: 'BF16 + W4A16 g128', job: null }, detail: 'Output: packed INT4 weights, FP16 scales and zero points, plus a quantization config that engines read to pick kernels. lm_head and embeddings often stay in BF16.' },
+    { phase: 'Evaluate', from: 'hub', to: 'eval', label: 'baseline vs quantized', tone: 'warn', state: { eval: 'per-task deltas + KL' }, detail: 'Run the same evals on both. Look at per-task deltas, flip rate and KL divergence of next-token distributions, not just one average.' },
+    { phase: 'Rollout', from: 'eval', to: 'vllm', label: 'gate passes: deploy canary', tone: 'ok', state: { eval: 'gate passed', vllm: 'INT4 on 1 GPU' }, detail: 'The quantized model now fits on one GPU instead of two, freeing the second for another replica.' },
     { from: 'users', to: 'vllm', label: 'real prompts', detail: 'Online metrics: thumbs down rate, tool-call parse failures, answer length drift and latency.' },
-    { from: 'vllm', to: 'users', label: 'faster TPOT, same quality', tone: 'ok', detail: 'If online metrics hold for a few days, promote. If a segment regresses, route that segment back to the BF16 or FP8 model.' },
+    { from: 'vllm', to: 'users', label: 'faster TPOT, same quality', tone: 'ok', state: { vllm: 'ready to promote' }, detail: 'If online metrics hold for a few days, promote. If a segment regresses, route that segment back to the BF16 or FP8 model.' },
   ]}
 />
 
@@ -526,6 +526,22 @@ flowchart TB
 <Callout type="analogy">
 Quantization is like **recording prices in a ledger with fewer digits**. Rounding to the nearest cent is invisible (FP8, INT8). Rounding to the nearest ten dollars works for most items but wipes out the small ones (INT4 per-tensor). The fix is to group items by price range and write a separate unit at the top of each page (per-group scales). AWQ is noticing which items the accountant actually looks at and writing those more carefully. SmoothQuant is converting a few wildly expensive items into a different currency so the whole page fits the same format.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Roughly how much memory do the weights of a 70B model take after INT4 quantization with group size 128 and FP16 scales?"
+  options={['About 18 GB', 'About 37 GB', 'About 70 GB', 'About 140 GB']}
+  answer={1}
+  explain="4 bits is half a byte per weight, about 35 GB, plus one FP16 scale (and zero point) per 128 weights, roughly 1 to 2 GB more. That fits on one 80 GB GPU with room for KV cache."
+/>
+
+<Quiz
+  q="After AWQ INT4 quantization the benchmark average drops only 0.5 points, but Japanese prompts regress badly. What is the most likely cause?"
+  options={['INT4 cannot represent non-Latin tokens', 'The tokenizer was quantized along with the weights', 'The calibration set had no Japanese text, so weights important for it were not protected', 'The KV cache overflowed on long prompts']}
+  answer={2}
+  explain="Activation-aware methods choose which channels to protect from calibration activations. If a language or domain is missing there, its salient weights get no special treatment; calibrate on real, representative traffic and evaluate per segment."
+/>
 
 ## Interview questions
 

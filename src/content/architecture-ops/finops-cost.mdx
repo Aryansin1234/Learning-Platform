@@ -145,16 +145,16 @@ Example: 120,000 USD monthly cloud bill, 40 million orders, gives **0.3 cents pe
     { id: 'vpce', label: 'S3 gateway endpoint', sub: 'no extra charge', x: 38, y: 86, kind: 'edge' },
   ]}
   steps={[
-    { from: 'anom', to: 'fin', label: 'EC2-Other +18k USD vs forecast', tone: 'bad', detail: 'The anomaly monitor flags a jump in the EC2-Other category, where NAT gateway charges show up on AWS bills.' },
+    { phase: 'Detection', from: 'anom', to: 'fin', label: 'EC2-Other +18k USD vs forecast', tone: 'bad', state: { anom: '+18k USD anomaly' }, detail: 'The anomaly monitor flags a jump in the EC2-Other category, where NAT gateway charges show up on AWS bills.' },
     { from: 'fin', to: 'cur', label: 'GROUP BY tag team, usage_type', detail: 'The analyst queries the detailed billing export and splits the increase by the team tag and usage type.' },
-    { from: 'cur', to: 'fin', label: 'team=data: NatGateway-Bytes', tone: 'warn', detail: 'Almost all of the increase is NAT data processing in accounts tagged to the data platform team, about 400 TB extra.' },
-    { from: 'fin', to: 'team', label: 'showback + ticket FIN-311', detail: 'The team gets the numbers in its showback dashboard and a ticket. Ownership is clear because the resources are tagged.' },
-    { from: 'spark', to: 'nat', label: 'GET s3://lake/events/…', tone: 'bad', detail: 'VPC Flow Logs show a new Spark job reading the data lake from private subnets. With no endpoint, the traffic goes out through the NAT gateway.' },
-    { from: 'nat', to: 's3', label: '0.045 USD per GB processed', tone: 'bad', detail: 'Same-region S3 traffic is free in itself, but the NAT gateway charges for every gigabyte it processes.' },
-    { from: 'team', to: 'vpce', label: 'add gateway endpoint + routes', detail: 'The team adds an S3 gateway VPC endpoint in Terraform and associates it with the private route tables.' },
-    { from: 'spark', to: 'vpce', label: 'GET s3://lake/events/… (no NAT)', tone: 'ok', detail: 'S3 traffic now follows the endpoint route instead of the NAT gateway. No code change in the jobs.' },
+    { from: 'cur', to: 'fin', label: 'team=data: NatGateway-Bytes', tone: 'warn', state: { fin: 'cause: NAT bytes' }, detail: 'Almost all of the increase is NAT data processing in accounts tagged to the data platform team, about 400 TB extra.' },
+    { from: 'fin', to: 'team', label: 'showback + ticket FIN-311', state: { team: 'ticket FIN-311' }, detail: 'The team gets the numbers in its showback dashboard and a ticket. Ownership is clear because the resources are tagged.' },
+    { phase: 'Root cause', from: 'spark', to: 'nat', label: 'GET s3://lake/events/…', tone: 'bad', detail: 'VPC Flow Logs show a new Spark job reading the data lake from private subnets. With no endpoint, the traffic goes out through the NAT gateway.' },
+    { from: 'nat', to: 's3', label: '0.045 USD per GB processed', tone: 'bad', state: { nat: '~400 TB extra' }, detail: 'Same-region S3 traffic is free in itself, but the NAT gateway charges for every gigabyte it processes.' },
+    { phase: 'Fix', from: 'team', to: 'vpce', label: 'add gateway endpoint + routes', state: { vpce: 'routes attached' }, detail: 'The team adds an S3 gateway VPC endpoint in Terraform and associates it with the private route tables.' },
+    { from: 'spark', to: 'vpce', label: 'GET s3://lake/events/… (no NAT)', tone: 'ok', state: { nat: 'idle for S3' }, detail: 'S3 traffic now follows the endpoint route instead of the NAT gateway. No code change in the jobs.' },
     { from: 'vpce', to: 's3', label: 'private path, no per-GB fee', tone: 'ok', detail: 'Gateway endpoints for S3 and DynamoDB have no hourly or data charge. They only work for the same region.' },
-    { from: 'cur', to: 'fin', label: 'NAT bytes down 95% next day', tone: 'ok', detail: 'The next billing data confirms the drop. The saving is recorded, and a policy check now flags private subnets without S3 endpoints.' },
+    { from: 'cur', to: 'fin', label: 'NAT bytes down 95% next day', tone: 'ok', state: { fin: 'NAT bytes −95%' }, detail: 'The next billing data confirms the drop. The saving is recorded, and a policy check now flags private subnets without S3 endpoints.' },
   ]}
 />
 
@@ -230,6 +230,22 @@ Each cloud has its own billing export format, which makes multi-cloud reporting 
 <Callout type="analogy">
 A **household electricity bill**. Inform is installing a smart meter that shows which room uses what. Optimize is switching to LED bulbs (rightsizing), turning off lights in empty rooms (scheduling), and signing a fixed-rate contract for your base usage (commitments) while running the washing machine when power is cheap (spot). Operate is a monthly check and an alert when the bill jumps. The NAT gateway is the old fridge in the garage that nobody noticed was costing more than the TV.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A service runs a steady 40 instances around the clock, and peaks add 30 more for about 6 hours a day. Which purchasing mix fits best?"
+  options={['Everything on-demand', 'A savings plan sized for all 70 instances', 'Commit to roughly the 40 baseline, and cover the peak with on-demand or spot', 'Everything on spot']}
+  answer={2}
+  explain="Commitments pay off only for capacity used nearly all the time. The peak runs a quarter of the day, so committing to it would waste most of the discount."
+/>
+
+<Quiz
+  q="A dev environment runs 24/7 but is used only on weekdays from 9 to 6. Which change saves the most compute?"
+  options={['Buy 3-year reservations for it', 'Move it to a larger instance type', 'Turn on detailed billing reports', 'Schedule it off outside working hours, cutting about 70% of its hours']}
+  answer={3}
+  explain="It is needed about 45 of 168 hours a week, so turning it off the rest of the time removes roughly 73% of compute hours. Reserving idle capacity only makes waste cheaper."
+/>
 
 ## Interview questions
 

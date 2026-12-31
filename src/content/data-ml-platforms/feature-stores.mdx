@@ -1,0 +1,345 @@
+export const meta = {
+  title: 'Feature Stores & Training-Serving Skew',
+  summary: 'How ML features are computed once and served twice: offline stores for training, online stores for millisecond inference, point-in-time correct joins, streaming features and catching skew.',
+  level: 'Advanced',
+  tags: ['feature store', 'Feast', 'Tecton', 'online store', 'offline store', 'point-in-time join', 'training-serving skew', 'streaming features', 'MLOps'],
+  order: 5,
+};
+
+<Callout type="tldr">
+A **feature store** defines each ML feature once and makes it available in two places: an **offline store** (warehouse or lakehouse tables with full history) for building training sets, and an **online store** (Redis, DynamoDB, Cassandra) for low-latency lookups at inference. Its two hardest jobs are **point-in-time correct joins**, so training never sees the future, and preventing **training-serving skew**, where the model sees different feature values in production than it learned from.
+</Callout>
+
+## Definition
+
+A **feature** is an input signal to a model, such as `user_txn_count_1h`, `merchant_chargeback_rate_30d` or `item_ctr_7d`. A **feature store** is the data system that manages features across their lifecycle:
+
+- **Definition and registry**: features are declared as code with entities (user, merchant), sources, transformations, owners and TTLs.
+- **Computation**: batch (Spark, SQL), streaming (Flink, Spark Streaming) or on-demand (computed at request time).
+- **Offline store**: historical, time-stamped values for training and batch scoring.
+- **Online store**: the latest value per entity key, served in single-digit milliseconds.
+- **Serving APIs**: `get_historical_features` for training sets and `get_online_features` for inference.
+
+```mermaid
+%% One definition, two stores, two consumers
+flowchart LR
+  subgraph Sources
+    DB[("App DB via CDC")]
+    EV[("Kafka events")]
+    WH[("Warehouse tables")]
+  end
+  REG["Feature registry: definitions as code"]
+  WH --> BATCH["Batch transforms (Spark / SQL)"]
+  EV --> STREAM["Streaming transforms (Flink)"]
+  DB --> BATCH
+  BATCH --> OFF[("Offline store: Iceberg / Snowflake")]
+  STREAM --> OFF
+  BATCH -->|"materialize latest"| ON[("Online store: Redis / DynamoDB")]
+  STREAM -->|"push"| ON
+  OFF -->|"point-in-time join"| TRAIN["Training sets"]
+  ON -->|"under 10 ms lookup"| SERVE["Model server"]
+  REG -.-> BATCH
+  REG -.-> STREAM
+```
+
+## Why it matters
+
+- **Most ML bugs are data bugs.** A model with great offline metrics that disappoints in production is very often seeing different features online than offline.
+- **Leakage inflates offline metrics.** Joining labels with features computed *after* the event (for example, a chargeback count that includes the chargeback you are predicting) makes a useless model look brilliant.
+- **Reuse.** Without a store, every team re-implements "user spend last 30 days" slightly differently. With one, features are shared, documented and owned.
+- **Latency budgets.** Fraud scoring or ranking must fetch dozens to hundreds of features in a few milliseconds inside a 50–100 ms request budget.
+
+<KeyNumbers items={[
+  { value: 'p99 under 10 ms', label: 'Typical online feature lookup target' },
+  { value: '50–500', label: 'Features per request in ranking and fraud models' },
+  { value: 'seconds', label: 'Freshness of streaming features (vs hours for batch)' },
+  { value: '1 definition', label: 'Same transformation code for training and serving' },
+  { value: 'TTL', label: 'Max age before an online value is treated as missing' },
+  { value: '10k+', label: 'Features in large platforms like Uber Michelangelo’s Palette' },
+]} />
+
+## How it works
+
+### Offline vs online store
+
+| | Offline store | Online store |
+| --- | --- | --- |
+| Holds | Full history of values with event timestamps | Latest value per entity key |
+| Access pattern | Large scans and joins | Point lookups by key, batched |
+| Latency | Seconds to minutes | 1–10 ms |
+| Storage | Iceberg / Delta on S3, Snowflake, BigQuery | Redis, DynamoDB, Cassandra / ScyllaDB, Bigtable, Postgres |
+| Used for | Training sets, batch scoring, backfills | Real-time inference |
+| Cost driver | Storage volume | Memory, provisioned throughput |
+
+### Defining features as code
+
+```python
+# Feast feature definitions
+from datetime import timedelta
+from feast import Entity, FeatureView, Field, FileSource, PushSource
+from feast.types import Float32, Int64
+
+user = Entity(name="user", join_keys=["user_id"])
+
+txn_stats_source = FileSource(
+    path="s3://lake/features/user_txn_stats/",
+    timestamp_field="event_ts",
+)
+
+user_txn_stats = FeatureView(
+    name="user_txn_stats",
+    entities=[user],
+    ttl=timedelta(days=2),          # older values count as missing online
+    schema=[
+        Field(name="txn_count_24h", dtype=Int64),
+        Field(name="avg_amount_30d", dtype=Float32),
+        Field(name="chargeback_rate_90d", dtype=Float32),
+    ],
+    source=txn_stats_source,
+    online=True,
+    owner="risk-ml@company.com",
+)
+```
+
+```python
+# Training: point-in-time correct join against labelled events
+training_df = store.get_historical_features(
+    entity_df=labels_df,            # user_id, event_timestamp, is_fraud
+    features=["user_txn_stats:txn_count_24h",
+              "user_txn_stats:avg_amount_30d",
+              "user_txn_stats:chargeback_rate_90d"],
+).to_df()
+
+# Serving: latest values for one request
+features = store.get_online_features(
+    features=["user_txn_stats:txn_count_24h", "user_txn_stats:avg_amount_30d"],
+    entity_rows=[{"user_id": 42}],
+).to_dict()
+```
+
+### Point-in-time correct joins
+
+For each labelled row (entity, timestamp), the training set must use the feature value **as it was known at that timestamp**: the latest value with `feature_ts <= label_ts`, and not older than the TTL. A plain join on `user_id` picks up the *current* value, leaking the future.
+
+```sql
+-- As-of join, Snowflake syntax (DuckDB: ON user_id match AND l.event_ts >= f.event_ts)
+SELECT l.user_id,
+       l.event_ts,
+       l.is_fraud,
+       f.txn_count_24h,
+       f.avg_amount_30d
+FROM labels l
+ASOF JOIN user_txn_stats f
+  MATCH_CONDITION (l.event_ts >= f.event_ts)
+  ON l.user_id = f.user_id;
+```
+
+```mermaid
+%% For a label at 10:05, use the feature row from 10:00, never the one from 10:30
+flowchart LR
+  F1["feature @ 09:00: count=3"] --> F2["feature @ 10:00: count=5"] --> F3["feature @ 10:30: count=9"]
+  L["label: txn @ 10:05, fraud=1"] -.->|"uses"| F2
+  L -. leak .-x F3
+```
+
+Subtleties: also respect **feature availability delay** (a batch feature for day D is only usable from when the job finished, not from midnight), and **label timestamps** must be the decision time, not when the label was confirmed.
+
+### Streaming and on-demand features
+
+<Steps items={[
+  { title: 'Batch features', detail: 'Computed daily or hourly in Spark or SQL (30-day averages, lifetime counts). Cheap, but hours stale.' },
+  { title: 'Streaming features', detail: 'Computed in Flink or Spark Streaming over sliding windows (transactions in the last 5 minutes) and pushed to both stores within seconds.' },
+  { title: 'On-demand features', detail: 'Computed at request time from request data (distance between billing and shipping address, amount divided by the user’s average).' },
+  { title: 'Log at serving', detail: 'The exact feature vector used for each prediction is logged with a request ID, so future training can use what the model actually saw.' },
+  { title: 'Backfill', detail: 'New streaming features are backfilled from historical events with the same logic so training data exists from day one.' },
+]} />
+
+### Serving at low latency
+
+<Walkthrough
+  title="Scoring a card payment with online features"
+  height={340}
+  nodes={[
+    { id: 'pay', label: 'Payments API', sub: 'authorize txn', x: 10, y: 50, kind: 'client' },
+    { id: 'model', label: 'Model server', sub: 'fraud v14', x: 36, y: 50, kind: 'service' },
+    { id: 'fs', label: 'Feature server', sub: 'Feast / Tecton', x: 62, y: 18, kind: 'service' },
+    { id: 'redis', label: 'Online store', sub: 'Redis cluster', x: 89, y: 18, kind: 'cache' },
+    { id: 'flink', label: 'Streaming job', sub: 'Flink, 5-min windows', x: 62, y: 84, kind: 'worker' },
+    { id: 'log', label: 'Feature log', sub: 'Kafka → lake', x: 89, y: 84, kind: 'queue' },
+  ]}
+  steps={[
+    { phase: 'Background', from: 'flink', to: 'redis', label: 'HSET user:42 txn_count_5m=6', ms: 0, state: { redis: 'txn_count_5m = 6' }, detail: 'In the background, the streaming job keeps fast-moving features fresh within seconds.' },
+    { phase: 'Request', from: 'pay', to: 'model', label: 'POST /score txn=981 user=42', ms: 2, detail: 'The payment must be approved or declined within about 100 ms, so features get a small slice of that.' },
+    { phase: 'Feature fetch', from: 'model', to: 'fs', label: 'get_online_features(user=42)', ms: 1, detail: 'The model server asks for 60 features across user, card and merchant entities in one call.' },
+    { from: 'fs', to: 'redis', label: 'pipelined HMGET × 3 entities', ms: 1, detail: 'Keys are grouped per entity and fetched in one round trip. Missing or expired values get defaults.' },
+    { from: 'redis', to: 'fs', label: '60 values · 3 ms', tone: 'ok', ms: 3, state: { fs: '60 values, TTL ok' }, detail: 'Values come back with their timestamps so the server can enforce TTLs.' },
+    { from: 'fs', to: 'model', label: 'vector + on-demand features', ms: 1, state: { model: 'feature vector ready' }, detail: 'Request-time features such as amount divided by 30-day average are computed with the shared code.' },
+    { phase: 'Inference', from: 'model', to: 'model', label: 'GBDT inference · 2 ms', ms: 2, state: { model: 'score 0.93' }, detail: 'The model scores the vector. Total feature plus inference time stays well inside the budget.' },
+    { from: 'model', to: 'log', label: 'log request_id + features + score', ms: 1, state: { log: 'vector logged' }, detail: 'Logging the exact vector enables skew checks and makes future training sets match serving.' },
+    { from: 'model', to: 'pay', label: 'score=0.93 → step-up auth', tone: 'warn', ms: 2, detail: 'High risk: the payment service asks for 3-D Secure instead of approving straight away.' },
+  ]}
+/>
+
+Latency techniques: co-locate the feature server with the model, batch and pipeline lookups, store a whole entity’s features in one hash or row, keep hot entities in a local in-process cache with short TTLs, and set per-feature **defaults** so a slow store degrades gracefully rather than failing the request.
+
+### Detecting training-serving skew
+
+<Layers title="Sources of skew and how to catch them" items={[
+  { title: 'Logic skew', detail: 'Training SQL and serving Java compute the feature differently. Fix: one definition executed by both paths.', tags: ['shared transforms'] },
+  { title: 'Data skew', detail: 'Online values are staler or missing more often than offline. Fix: monitor freshness and null rate per feature online.', tags: ['TTL', 'freshness'] },
+  { title: 'Time skew', detail: 'Training used values not yet available at decision time. Fix: point-in-time joins with availability delays.', tags: ['leakage'] },
+  { title: 'Distribution drift', detail: 'The world changed since training. Fix: PSI or KL monitors and regular retraining.', tags: ['PSI', 'drift'] },
+]} />
+
+The strongest check: **join the logged serving vectors with recomputed offline values for the same entity and timestamp**, and alert when the mismatch rate or mean difference per feature exceeds a threshold. Tools like Evidently, Arize, WhyLabs and built-in feature store monitors compute **PSI** (population stability index; above 0.2 usually means significant shift) and per-feature drift.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Entity', def: 'The key a feature describes, such as user_id, merchant_id or (user, item).' },
+  { term: 'Feature view', def: 'A group of features with the same entity, source and freshness.' },
+  { term: 'Materialization', def: 'Copying the latest feature values from the offline source into the online store.' },
+  { term: 'Point-in-time join', def: 'As-of join that uses only feature values known at each label’s timestamp.' },
+  { term: 'Label leakage', def: 'Training features containing information from after the prediction time.' },
+  { term: 'TTL', def: 'Maximum age of a feature value before it is treated as missing.' },
+  { term: 'On-demand feature', def: 'Computed at request time from request data and stored features.' },
+  { term: 'Training-serving skew', def: 'Difference between features seen in training and in production.' },
+  { term: 'PSI', def: 'Population stability index, a common score for distribution drift between two samples.' },
+  { term: 'Feature logging', def: 'Recording the exact features used at inference to build future training sets.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'One definition used by training and serving removes most logic skew',
+    'Point-in-time joins prevent label leakage by construction',
+    'Features are discoverable and reused across teams and models',
+    'Streaming features give second-level freshness for fraud and ranking',
+    'Central monitoring of freshness, nulls and drift per feature',
+  ]}
+  cons={[
+    'Another platform to run: two stores, materialization jobs, a registry, a serving tier',
+    'Online stores holding hundreds of millions of entities are costly in memory',
+    'Streaming features add Flink-level operational complexity',
+    'Overkill for batch-only models or a handful of features',
+    'Vendor lock-in risk if definitions use proprietary transformation DSLs',
+  ]}
+/>
+
+## Best practices
+
+- **Log features at serving time** and train on logged features where possible; this is the most reliable cure for skew.
+- **Use point-in-time joins for every training set**, including availability delays for batch features.
+- **Set TTLs and defaults per feature** and monitor how often defaults are served online.
+- **Keep transformations in one place**: SQL or Python that runs for both backfill and streaming, not reimplemented per path.
+- **Group features by entity and freshness** so each lookup is one key read.
+- **Size the online store for p99**, not average: hot entities, batched reads, replicas in each serving region.
+- **Version features**; never change the meaning of an existing name, create `v2`.
+- **Monitor per feature**: freshness, null rate, distribution, online vs offline mismatch.
+- **Start simple**: a warehouse table plus a Redis materialization job may be enough before adopting a full platform.
+
+## Real-world examples
+
+<Callout type="example">
+- **Uber Michelangelo** (2017) introduced the shared feature store idea; its Palette store holds thousands of curated features used across ETA, pricing and fraud.
+- **Airbnb Zipline**, and later **Chronon** (open-sourced in 2024 with Stripe), compute batch and streaming features from one definition with point-in-time backfills.
+- **DoorDash** serves billions of feature lookups a day from a Redis-based online store for delivery time and ranking models.
+- **Spotify, Twitter and LinkedIn** built in-house stores (LinkedIn’s Feathr was open-sourced) for recommendation features.
+- **Databricks** agreed to acquire Tecton in 2025 to bring real-time feature serving into its platform.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2017', title: 'Michelangelo', detail: 'Uber describes a platform with a shared feature store for training and serving.' },
+  { when: '2019', title: 'Feast and Tecton', detail: 'Gojek and Google release Feast; Michelangelo’s creators found Tecton.' },
+  { when: '2020–2022', title: 'Cloud feature stores', detail: 'SageMaker Feature Store, Vertex AI Feature Store and Databricks Feature Store launch; Hopsworks adds real-time serving.' },
+  { when: '2024', title: 'Chronon open-sourced', detail: 'Airbnb and Stripe release Chronon for unified batch and streaming feature computation.' },
+  { when: '2025', title: 'Consolidation into platforms', detail: 'Databricks agrees to acquire Tecton; feature serving moves into lakehouse platforms and Postgres-based online stores.' },
+]} />
+
+<Callout type="trend">
+- **Features for LLM agents**: the same online stores now serve real-time user context (recent orders, open tickets) to LLM prompts and agents, not just numeric vectors to classic models.
+- **Embeddings as features**: user and item embeddings are stored and served alongside scalar features, overlapping with [vector databases](#/data-storage/vector-databases).
+- **Lakehouse-native stores**: Unity Catalog feature tables, Snowflake Feature Store and BigQuery-backed Vertex AI keep the offline store in the warehouse, removing a copy.
+- **Sequence features**: generative recommenders consume raw user event sequences directly, reducing the number of hand-crafted aggregate features.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Feast', tagline: 'Open-source, bring your own infra', points: ['Registry + SDK over your warehouse and online store', 'Many backends: Redis, DynamoDB, Postgres, Snowflake, BigQuery', 'Light on transformation; compute happens elsewhere', 'Free, but you operate it'] },
+  { title: 'Tecton / Databricks', tagline: 'Managed, transformation-first', points: ['Batch, streaming and on-demand transforms from one definition', 'Managed materialization and low-latency serving', 'Monitoring built in', 'Commercial, platform-tied'] },
+  { title: 'DIY: warehouse + Redis', tagline: 'Simplest thing that works', points: ['Scheduled job writes latest values to Redis', 'Fine for a few batch features and models', 'No point-in-time tooling or registry', 'Skew risk grows with every new feature'] },
+]} />
+
+| | Feature store | Vector database | Data warehouse |
+| --- | --- | --- | --- |
+| Main lookup | Key → feature values | Embedding → nearest neighbours | SQL over tables |
+| Time awareness | Point-in-time history + latest | Usually latest only | Full history, no as-of serving |
+| Latency | ms online, minutes offline | ms | Seconds |
+| Typical consumer | Model at inference and training jobs | Retrieval, RAG, candidate generation | Analysts, BI, batch ML |
+
+## Analogy
+
+<Callout type="analogy">
+A **pharmacy**. The offline store is the full prescription history archive, used to study what worked. The online store is the counter shelf with today’s doses ready to hand out in seconds. A point-in-time join is reviewing a past case using only what the doctor knew on that day, not test results that came back a week later. Skew is the counter shelf being stocked from a different recipe than the one the studies used.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="The streaming job lagged, and txn_count_5m for a user was last written 40 minutes ago. The feature TTL is 10 minutes. What should the feature server do at scoring time?"
+  options={['Return the stale value, since some data beats none', 'Treat it as missing, return the feature default, and surface the staleness in freshness metrics', 'Block the payment until the streaming job catches up', 'Query the offline warehouse synchronously for a fresh value']}
+  answer={1}
+  explain="A 40-minute-old 5-minute count is misleading, and the payment cannot wait. Defaults the model was trained to handle, plus freshness alerts, degrade gracefully within the latency budget."
+/>
+
+<Quiz
+  q="Why store all of an entity’s online features in one Redis hash rather than one key per feature?"
+  options={['Redis cannot store numeric values in plain keys', 'It is required for point-in-time correct training joins', 'It encrypts the features at rest', 'One HMGET per entity replaces dozens of lookups, cutting round trips and tail latency']}
+  answer={3}
+  explain="Tail latency grows with the number of requests per call. Grouping by entity and pipelining across entities keeps a 60-feature fetch to a single round trip of a few milliseconds."
+/>
+
+## Interview questions
+
+<QA q="What is training-serving skew, and how do you prevent it?">
+
+It is any difference between the features a model saw in training and the ones it receives in production. Causes: different code paths computing the feature, stale or missing online values, leakage in training, or real distribution change.
+
+Prevent it with **one feature definition** executed for both paths, **point-in-time joins**, **TTLs and monitored defaults** online, and above all **logging served feature vectors** and training on them. Detect it by joining logged vectors with offline recomputation and alerting on per-feature mismatch and drift.
+
+</QA>
+
+<QA q="Explain a point-in-time correct join and what goes wrong without it.">
+For each training example with entity and timestamp T, you join the latest feature value with timestamp at or before T (and within TTL, after availability delay). Without it, a normal join uses today’s value, which may include information from after T (future transactions, even the label itself). Offline AUC looks great, production performance collapses. It is implemented as an as-of join or a window function picking the max feature timestamp below T per row.
+</QA>
+
+<QA q="How would you design an online feature store for p99 under 10 ms at 100k requests per second?">
+
+- **Key design**: one hash or row per entity with all its features, so each entity is one read.
+- **Store**: Redis Cluster or DynamoDB / ScyllaDB with enough shards for peak QPS and headroom; replicas per region near the model servers.
+- **Client**: batch keys per request, pipeline across entities, aggressive timeouts with default values.
+- **Hot keys**: small in-process cache with seconds-long TTL for very popular entities (top merchants).
+- **Writes**: materialization and streaming writes rate-limited so they don’t hurt read latency.
+- **Monitoring**: p99 per feature view, timeout rate, default-served rate, freshness.
+
+</QA>
+
+<QA q="When do you need streaming features instead of batch?">
+When the signal changes faster than your batch cadence and the decision is time-critical: fraud (spend in the last 5 minutes), ride-hailing supply and demand, session-based recommendations, abuse detection. If a feature’s value an hour ago is as useful as now, batch is cheaper and simpler. Measure the offline lift of fresher features before building streaming infrastructure.
+</QA>
+
+<QA q="Do you always need a feature store?">
+No. With a few batch models and features computed nightly, a warehouse table plus a job that loads the latest values into Redis or Postgres is enough. A feature store pays off when many models share features, real-time inference needs low latency, streaming features appear, or skew and leakage incidents start costing money.
+</QA>
+
+<QA q="How do you backfill a new streaming feature so you can train on it?">
+Run the **same transformation logic** in batch mode over historical events (Flink and Spark can run streaming code on bounded input; Chronon and Tecton do this natively), writing timestamped values to the offline store. Validate by comparing backfilled values with live streaming output for an overlapping period. Only then build training sets with point-in-time joins.
+</QA>
+
+<Callout type="key">
+A feature store is about **consistency across time and environments**: the same definition, served offline for training with point-in-time correctness and online for millisecond inference. In interviews, explain leakage and as-of joins, name skew sources, and propose logging served features as the strongest fix.
+</Callout>

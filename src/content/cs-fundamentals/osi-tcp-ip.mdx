@@ -1,0 +1,339 @@
+export const meta = {
+  title: 'OSI & TCP/IP Models',
+  summary: 'The layered map of networking: what each layer adds to a packet, and where load balancers, proxies and firewalls actually work.',
+  level: 'Core',
+  tags: ['OSI', 'TCP/IP', 'encapsulation', 'MTU', 'Ethernet', 'IP', 'NAT', 'tcpdump'],
+  order: 1,
+};
+
+<Callout type="tldr">
+Networking is built in **layers**. Each layer wraps the data from the layer above in its own header (encapsulation), does one job, and trusts the layers below for the rest. The 7-layer **OSI model** is the vocabulary everyone uses ("an L4 load balancer", "an L7 firewall"); the 4-layer **TCP/IP model** is what actually runs on the internet.
+</Callout>
+
+## Definition
+
+The **OSI model** (Open Systems Interconnection, ISO 7498, 1984) is a reference model that splits network communication into seven layers, from physical signals up to applications. The **TCP/IP model** (also called the internet protocol suite) is the practical four-layer model defined by the IETF that the internet actually runs on.
+
+Both describe the same idea:
+
+- Every layer offers a **service** to the layer above (for example, "deliver this byte stream reliably").
+- Every layer talks to its **peer layer** on the other machine through a header that only that layer reads.
+- Layers can be swapped independently: the same TCP runs over Ethernet, Wi-Fi or 5G, and the same IP carries TCP, UDP or QUIC.
+
+<Layers title="OSI model, top of the stack first" items={[
+  { title: 'L7 · Application', detail: 'The protocol your code speaks: HTTP, gRPC, DNS, SMTP, Kafka, PostgreSQL wire protocol.', tags: ['HTTP', 'DNS', 'gRPC'] },
+  { title: 'L6 · Presentation', detail: 'Encoding, compression and encryption. In practice TLS and serialisation formats like JSON or Protobuf.', tags: ['TLS', 'JSON', 'Protobuf'] },
+  { title: 'L5 · Session', detail: 'Opening, keeping and closing a dialogue. Mostly folded into TLS sessions and HTTP/2 streams today.', tags: ['TLS session', 'RPC'] },
+  { title: 'L4 · Transport', detail: 'Process-to-process delivery using ports. Reliability, ordering and congestion control (TCP) or none (UDP).', tags: ['TCP', 'UDP', 'QUIC'] },
+  { title: 'L3 · Network', detail: 'Host-to-host delivery across networks using IP addresses and routing tables.', tags: ['IPv4', 'IPv6', 'ICMP'] },
+  { title: 'L2 · Data link', detail: 'Delivery to the next hop on the same link using MAC addresses. Switches and VLANs live here.', tags: ['Ethernet', 'Wi-Fi', 'ARP'] },
+  { title: 'L1 · Physical', detail: 'Bits as voltages, light pulses or radio waves on copper, fibre or air.', tags: ['fibre', 'copper', 'radio'] },
+]} />
+
+## Why it matters
+
+- **Shared vocabulary.** "L4 vs L7 load balancer", "L3 DDoS", "L7 WAF" all assume you know the model. Engineers, vendors and interviewers speak in layers.
+- **Debugging.** A timeout can be a DNS problem (L7), a TLS mismatch (L6), a full SYN queue (L4), a missing route (L3) or a bad cable (L1). Working up or down the stack is the fastest way to find it.
+- **Design decisions.** What a component can do depends on the highest layer it reads. An L4 proxy cannot route by URL because it never parses HTTP. A firewall that only reads L3/L4 headers cannot block a SQL injection.
+- **Performance.** Every layer adds bytes and work. Header overhead, MTU limits and fragmentation directly affect throughput and latency.
+
+## How it works
+
+### OSI vs TCP/IP mapping
+
+```mermaid
+%% The 4-layer TCP/IP model collapses OSI layers 5–7 and 1–2
+flowchart LR
+  subgraph OSI ["OSI (7 layers)"]
+    direction TB
+    O7[Application] --- O6[Presentation] --- O5[Session] --- O4[Transport] --- O3[Network] --- O2[Data link] --- O1[Physical]
+  end
+  subgraph TCPIP ["TCP/IP (4 layers)"]
+    direction TB
+    T4["Application (HTTP, TLS, DNS)"] --- T3["Transport (TCP, UDP)"] --- T2["Internet (IP, ICMP)"] --- T1["Link (Ethernet, Wi-Fi)"]
+  end
+  O7 -.-> T4
+  O6 -.-> T4
+  O5 -.-> T4
+  O4 -.-> T3
+  O3 -.-> T2
+  O2 -.-> T1
+  O1 -.-> T1
+```
+
+### Encapsulation
+
+When your app sends data, each layer going down adds its header. The receiver strips them in reverse order.
+
+<Steps items={[
+  { title: 'Application data', detail: 'Your code writes `GET /cart HTTP/1.1` plus headers. TLS encrypts it into records.' },
+  { title: 'Transport segment', detail: 'TCP adds a 20–60 byte header: source and destination ports, sequence and ack numbers, flags, window size.' },
+  { title: 'Network packet', detail: 'IP adds a 20 byte (IPv4) or 40 byte (IPv6) header: source and destination IP, TTL or hop limit, protocol number.' },
+  { title: 'Link frame', detail: 'Ethernet adds a 14 byte header (source and destination MAC, EtherType) and a 4 byte checksum trailer (FCS).' },
+  { title: 'Physical bits', detail: 'The NIC turns the frame into signals, with a preamble and inter-frame gap, and sends it on the wire.' },
+]} />
+
+```mermaid
+%% Each layer wraps the one above: the payload gets smaller as headers grow
+flowchart LR
+  A["HTTP request + TLS"] --> B["TCP hdr · data"]
+  B --> C["IP hdr · TCP hdr · data"]
+  C --> D["Eth hdr · IP hdr · TCP hdr · data · FCS"]
+  D --> E(["bits on the wire"])
+```
+
+### What each header carries
+
+| Layer | Unit (PDU) | Key header fields | Address used | Typical size |
+| --- | --- | --- | --- | --- |
+| L7 Application | Message | Method, path, Host, cookies, status code | URL / hostname | Varies |
+| L4 Transport (TCP) | Segment | Src/dst port, seq, ack, flags (SYN, ACK, FIN, RST), window | Port | 20–60 bytes |
+| L4 Transport (UDP) | Datagram | Src/dst port, length, checksum | Port | 8 bytes |
+| L3 Network (IPv4) | Packet | Src/dst IP, TTL, protocol, DSCP, fragment flags | IP address | 20–60 bytes |
+| L3 Network (IPv6) | Packet | Src/dst IP, hop limit, next header, flow label | IP address | 40 bytes + extensions |
+| L2 Data link | Frame | Src/dst MAC, EtherType, optional VLAN tag | MAC address | 14 (+4 VLAN) + 4 FCS |
+
+The **5-tuple** (src IP, dst IP, src port, dst port, protocol) uniquely identifies a connection. Firewalls, NAT tables, conntrack and L4 load balancers all key on it.
+
+<KeyNumbers items={[
+  { value: '1500 B', label: 'Standard Ethernet MTU (payload per frame)' },
+  { value: '1460 B', label: 'TCP MSS over IPv4 with a 1500 MTU' },
+  { value: '9000 B', label: 'Typical jumbo frame MTU inside data centres' },
+  { value: '40 B', label: 'Minimum IPv4 + TCP header overhead per packet' },
+  { value: '64', label: 'Default IP TTL on Linux (hops before the packet dies)' },
+  { value: '~2.7%', label: 'Header overhead on a full 1500 B TCP/IPv4 packet' },
+]} />
+
+### Where infrastructure sits
+
+| Component | Highest layer it reads | What it can decide on |
+| --- | --- | --- |
+| Switch | L2 | MAC address, VLAN |
+| Router | L3 | Destination IP, routing table |
+| Stateless firewall / security group / NACL | L3–L4 | IPs, ports, protocol |
+| NAT gateway | L3–L4 | Rewrites IP and port, tracks the 5-tuple |
+| L4 load balancer (AWS NLB, Maglev, Katran, IPVS) | L4 | 5-tuple hash, connection counts |
+| L7 load balancer / reverse proxy (ALB, Nginx, Envoy) | L7 | Host, path, headers, cookies, gRPC method |
+| WAF (Cloudflare, AWS WAF, ModSecurity) | L7 | Request body, SQLi/XSS patterns, bot signals |
+| Service mesh sidecar or ambient proxy | L4 and L7 | mTLS identity, retries, routing rules |
+
+A useful rule: **a device can only act on what it can see**. To route by URL a proxy must terminate TLS (or at least read SNI at L6/L7 for host-based routing).
+
+### A packet's journey from browser to server
+
+```mermaid
+%% Name resolution, connection setup, then the request: three trips through the stack
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant R as Home router (NAT)
+  participant D as DNS resolver
+  participant L as L7 load balancer
+  participant S as App server
+  B->>D: UDP 53 query A shop.example.com
+  D-->>B: A 203.0.113.10 TTL 60
+  B->>R: SYN to 203.0.113.10 port 443
+  R->>L: SYN with source rewritten to public IP
+  L-->>B: SYN-ACK then ACK completes
+  B->>L: TLS ClientHello with SNI shop.example.com
+  Note over L: TLS terminated, HTTP parsed, route chosen
+  L->>S: GET /cart plus X-Forwarded-For
+  S-->>L: 200 OK
+  L-->>B: 200 OK inside TLS records
+```
+
+<Walkthrough
+  title="One HTTPS request, layer by layer"
+  height={340}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: '192.168.1.20', x: 9, y: 50, kind: 'client' },
+    { id: 'dns', label: 'DNS resolver', sub: '1.1.1.1', x: 35, y: 14, kind: 'external' },
+    { id: 'nat', label: 'Home router', sub: 'NAT · L3/L4', x: 35, y: 86, kind: 'edge' },
+    { id: 'lb', label: 'Load balancer', sub: 'L7 · TLS ends here', x: 62, y: 50, kind: 'lb' },
+    { id: 'app', label: 'App server', sub: '10.0.2.15:8080', x: 89, y: 50, kind: 'service' },
+  ]}
+  steps={[
+    { phase: 'DNS', from: 'browser', to: 'dns', label: 'UDP 53: A? shop.example.com', ms: 10, detail: 'Before any TCP, the browser needs an IP. DNS is an L7 protocol carried over UDP (or DoH over HTTPS).' },
+    { from: 'dns', to: 'browser', label: 'A 203.0.113.10', ms: 10, state: { browser: 'DNS cached (TTL)' }, detail: 'The answer is cached for its TTL. Now the browser knows the L3 destination.' },
+    { phase: 'TCP handshake', from: 'browser', to: 'nat', label: 'SYN dst 203.0.113.10:443', ms: 1, detail: 'The kernel builds a TCP SYN inside an IP packet inside an Ethernet frame addressed to the router’s MAC (found via ARP).' },
+    { from: 'nat', to: 'lb', label: 'SYN src 198.51.100.7:51234', ms: 14, state: { nat: ':51234 → .20' }, detail: 'NAT rewrites the private source IP and port to its public ones and remembers the mapping. Every router hop decrements TTL.' },
+    { from: 'lb', to: 'nat', label: 'SYN-ACK', ms: 15, state: { lb: 'TCP open' }, detail: 'The load balancer completes the TCP handshake itself. The app server is not involved yet.' },
+    { phase: 'TLS', from: 'nat', to: 'lb', label: 'TLS ClientHello (SNI)', ms: 15, detail: 'The client starts TLS 1.3. The SNI field tells the LB which certificate to present.' },
+    { from: 'lb', to: 'lb', label: 'decrypt, parse Host + path', ms: 1, state: { lb: 'TLS ended · /cart' }, detail: 'Only after TLS termination can the LB read L7 data and pick a backend pool by path.' },
+    { phase: 'Request', from: 'lb', to: 'app', label: 'GET /cart + X-Forwarded-For', ms: 1, state: { app: 'client IP in XFF' }, detail: 'A brand new TCP connection (often pooled) carries the request. Original client IP survives only in a header.' },
+    { from: 'app', to: 'lb', label: '200 OK', tone: 'ok', ms: 4, detail: 'The response travels back up and down the same stacks, and NAT translates the destination back to 192.168.1.20.' },
+  ]}
+/>
+
+## Key concepts
+
+<Terms items={[
+  { term: 'PDU', def: 'Protocol data unit: the name of the chunk at each layer. Frame (L2), packet (L3), segment or datagram (L4).' },
+  { term: 'MTU', def: 'Maximum transmission unit: the largest L3 packet a link carries, usually 1500 bytes on Ethernet.' },
+  { term: 'MSS', def: 'Maximum segment size: largest TCP payload, MTU minus IP and TCP headers. Negotiated in the SYN.' },
+  { term: 'PMTUD', def: 'Path MTU discovery: finds the smallest MTU along a path using ICMP “packet too big” messages.' },
+  { term: 'ARP / NDP', def: 'Maps an IP address to a MAC address on the local link. NDP is the IPv6 equivalent.' },
+  { term: 'TTL / hop limit', def: 'Counter decremented by each router. At zero the packet is dropped and ICMP Time Exceeded is sent; traceroute relies on this.' },
+  { term: 'NAT', def: 'Network address translation: rewrites addresses and ports so many private hosts share one public IP.' },
+  { term: '5-tuple', def: 'Source IP, destination IP, source port, destination port, protocol. Identifies one flow.' },
+  { term: 'Encapsulation', def: 'Wrapping a higher-layer PDU as the payload of a lower layer, with a new header.' },
+  { term: 'Overlay / tunnel', def: 'Carrying one network inside another, such as VXLAN, Geneve or WireGuard. Adds another set of headers.' },
+]} />
+
+Some practical points:
+
+- **Fragmentation** happens when a packet is larger than a link's MTU. IPv4 routers may fragment; IPv6 routers never do, so the sender must use PMTUD. Blocking ICMP breaks PMTUD and causes "black hole" connections that hang after the handshake.
+- **Tunnels shrink the MTU.** VXLAN adds 50 bytes, WireGuard about 60–80. Kubernetes CNIs (Calico, Cilium, Flannel) lower pod MTU to compensate.
+- **Layers leak.** TLS SNI exposes the hostname to L4 devices; HTTP/3 moves transport into user space over UDP; TCP offload pushes L4 work into the NIC.
+
+Tools to see the layers on a real machine:
+
+```bash
+ip addr                     # L2 MAC and L3 IP per interface, plus MTU
+ip route get 203.0.113.10   # which interface and gateway L3 will use
+ip neigh                    # ARP / NDP table (IP -> MAC)
+ss -tanp                    # L4 sockets with state and owning process
+traceroute -T -p 443 example.com   # L3 path using TCP probes
+sudo tcpdump -i eth0 -nn 'tcp port 443' -c 20   # raw headers on the wire
+```
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Separation of concerns: each layer evolves independently (IPv4 to IPv6, TCP to QUIC)',
+    'Interoperability: any vendor’s switch, router or OS works together via standard headers',
+    'Easier debugging: isolate a fault to one layer and use layer-specific tools',
+    'Clear placement of infrastructure (L4 vs L7 load balancing, L3 vs L7 firewalls)',
+  ]}
+  cons={[
+    'Header overhead on every packet, worse with tunnels and small payloads',
+    'OSI layers 5 and 6 do not map cleanly to real protocols, which confuses beginners',
+    'Strict layering costs performance, so real stacks cross layers (TSO, kernel bypass)',
+    'Middleboxes that peek at higher layers ossify protocols and block innovation',
+  ]}
+/>
+
+## Best practices
+
+- **Name the layer** when you describe a problem or component: "L4 NLB", "L7 rule on path", "L3 route missing".
+- **Do not block all ICMP.** Allow at least ICMP "fragmentation needed" (v4) and "packet too big" (v6) so path MTU discovery works.
+- **Set MTU consistently** across overlay networks, VPNs and cloud VPCs (AWS supports 9001 inside a VPC but 1500 across the internet). Use MSS clamping on tunnel edges.
+- **Preserve client identity** across L7 proxies with `X-Forwarded-For` or the standard `Forwarded` header, and across L4 proxies with the **PROXY protocol**.
+- **Defend in depth**: L3/L4 controls (security groups, NACLs) plus L7 controls (WAF, auth) because each sees different things.
+- **Capture before guessing.** A 30-second `tcpdump` usually settles which layer is at fault.
+
+## Real-world examples
+
+<Callout type="example">
+- **AWS** splits load balancing by layer: NLB (L4, millions of flows, static IPs) and ALB (L7, path and host routing). Security groups act at L3/L4 per instance.
+- **Google Maglev** and **Meta Katran** are L4 load balancers that hash the 5-tuple and forward packets without terminating TCP, which is why they scale to line rate.
+- **Cloudflare** absorbs L3/L4 floods with anycast and XDP filters, and blocks L7 attacks with its WAF and bot management.
+- **Kubernetes** networking stacks layers: pod IPs at L3, Services at L4 (kube-proxy or eBPF), Gateway API routes at L7, and often an overlay (VXLAN/Geneve) underneath.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '1974', title: 'TCP paper', detail: 'Cerf and Kahn publish the design that becomes TCP/IP.' },
+  { when: '1983', title: 'ARPANET switches to TCP/IP', detail: 'Flag day on 1 January; TCP/IP becomes the internet’s protocol suite.' },
+  { when: '1984', title: 'OSI model published', detail: 'ISO 7498 defines the seven layers. The OSI protocols lose, the vocabulary wins.' },
+  { when: '1998', title: 'IPv6 specified', detail: 'RFC 2460, later replaced by RFC 8200 in 2017.' },
+  { when: '2018', title: 'TLS 1.3', detail: 'RFC 8446 cuts the handshake to one round trip and removes legacy ciphers.' },
+  { when: '2021–22', title: 'QUIC and HTTP/3', detail: 'RFC 9000 and RFC 9114 move transport into user space over UDP.' },
+  { when: '2025–26', title: 'ECH and IPv6 majority', detail: 'Encrypted Client Hello hides SNI from middleboxes; IPv6 nears half of Google’s user traffic.' },
+]} />
+
+<Callout type="trend">
+- **Encrypted Client Hello (ECH)** is rolling out in browsers and at Cloudflare, so L4 devices can no longer read the hostname from SNI. Network policies that relied on SNI inspection need rethinking.
+- **eBPF and XDP** let L3/L4 logic (load balancing, DDoS filtering, NAT) run in the kernel before the normal stack, blurring where a "device" ends.
+- **IPv6-only data centres and Kubernetes clusters** are becoming common to escape IPv4 address exhaustion and NAT complexity.
+- **800G Ethernet and Ultra Ethernet** target AI training clusters, where L2/L3 fabric design is now a first-class systems concern.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'OSI model', tagline: 'Reference vocabulary, 7 layers', points: ['Designed by ISO as a standard before implementations', 'Separates session and presentation', 'Used for naming: L4, L7, L2 switch', 'Its own protocol suite is essentially dead'] },
+  { title: 'TCP/IP model', tagline: 'What the internet runs, 4 layers', points: ['Grew out of working ARPANET code', 'Application layer absorbs OSI 5–7', 'Link layer absorbs OSI 1–2', 'Defined by IETF RFCs, evolves with real deployments'] },
+]} />
+
+| Question | OSI answer | TCP/IP answer |
+| --- | --- | --- |
+| Where does TLS live? | L6 (presentation), arguably L5 | Application layer |
+| Where does HTTP live? | L7 | Application layer |
+| Where does QUIC live? | L4 functionality, built on UDP | Transport functionality inside the application |
+| Number of layers | 7 | 4 (some books say 5, splitting physical out) |
+
+## Analogy
+
+<Callout type="analogy">
+Sending a parcel abroad. You write a letter (application data), put it in an envelope in a language the reader understands (presentation), add a tracking number so pieces arrive in order (transport), write the country and street address (network), and hand it to a van that only knows the next depot (data link), which drives on roads (physical). Each worker reads only their own label, and the receiving side unwraps in reverse.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="How does `traceroute` discover the routers between you and a server?"
+  options={['It sends packets with IP TTL 1, 2, 3 and so on, and reads the ICMP Time Exceeded reply from each hop', 'It asks each router for its routing table over SNMP', 'It reads the route from BGP announcements', 'It opens a TCP connection to every router on the path']}
+  answer={0}
+  explain="Each router decrements TTL and, when it reaches zero, drops the packet and replies with ICMP Time Exceeded, revealing its address."
+/>
+
+<Quiz
+  q="A laptop on 192.168.1.20 sends a packet to 203.0.113.10 on the internet. What destination MAC address is in the Ethernet frame that leaves the laptop?"
+  options={['The MAC address of the remote server', 'The MAC address of the default gateway, resolved with ARP', 'The broadcast address ff:ff:ff:ff:ff:ff', 'None, because routed IP packets skip layer 2']}
+  answer={1}
+  explain="MAC addresses only matter on the local link. For an off-subnet IP the frame goes to the gateway, which rewrites the L2 header at every hop while the IP addresses stay the same."
+/>
+
+## Interview questions
+
+<QA q="Walk me through what happens at each layer when you type a URL and press Enter.">
+1. **L7**: the browser parses the URL and checks its caches, then resolves the hostname via DNS (UDP 53 or DNS over HTTPS).
+2. **L4**: the OS opens a TCP connection to port 443 with a three-way handshake (or QUIC over UDP for HTTP/3).
+3. **L6**: TLS 1.3 handshake, certificate validation, key agreement.
+4. **L7**: the browser sends `GET /` with headers; the server or LB replies.
+5. **L3**: each packet carries source and destination IP; routers forward by longest-prefix match, decrementing TTL; NAT rewrites addresses at the edge.
+6. **L2/L1**: on each hop, ARP finds the next hop's MAC and the frame becomes signals.
+
+The response reverses the path. Then the browser parses HTML and repeats for every sub-resource, reusing connections.
+</QA>
+
+<QA q="What is encapsulation and why does it matter for performance?">
+Encapsulation means each layer adds its own header around the data from the layer above. It lets layers evolve independently, but every byte of header is overhead: about 40 bytes of IPv4+TCP per packet, plus 18 for Ethernet, plus 50 or more for an overlay like VXLAN. For small messages (a 100 byte RPC) headers can be a third of the bytes sent. It also lowers the usable MTU, and if you exceed it you get fragmentation or dropped packets.
+</QA>
+
+<QA q="Why can an L4 load balancer not route by URL path?">
+The URL path is inside the HTTP request, which is L7 data and usually encrypted by TLS. An L4 load balancer only reads IP and TCP/UDP headers, so it sees the 5-tuple, not the request. To route by path you need an L7 proxy that terminates TLS and parses HTTP. An L4 device can do host-based routing only by peeking at the TLS SNI, which ECH is now hiding.
+</QA>
+
+<QA q="What is MTU, and what goes wrong when it is misconfigured?">
+MTU is the largest packet a link carries, usually 1500 bytes. If a packet is larger than a link on the path, IPv4 may fragment it (costly, and fragments are often dropped by firewalls) and IPv6 drops it and sends ICMP "packet too big". If ICMP is blocked, the sender never learns, so small packets work (the handshake succeeds) but large ones vanish: the classic "connection hangs after login" bug over VPNs and overlays. Fix with consistent MTU, MSS clamping, and allowing the needed ICMP types.
+</QA>
+
+<QA q="Where do NAT, security groups and a WAF sit in the layer model?">
+
+- **NAT** works at L3/L4: it rewrites IPs and ports and keeps a connection table keyed by the 5-tuple.
+- **Security groups / NACLs** are L3/L4 filters: allow or deny by IP range, protocol and port. Security groups are stateful, NACLs stateless.
+- **WAF** is L7: it inspects HTTP method, path, headers and body for SQL injection, XSS and bots.
+
+You need both levels: L3/L4 rules shrink the attack surface cheaply, L7 rules catch attacks that look like valid traffic on port 443.
+
+</QA>
+
+<QA q="How does the server see the real client IP behind a proxy?">
+At L7, the proxy adds `X-Forwarded-For` (or the standard `Forwarded` header) and the app reads it, trusting only values added by known proxies. At L4, the proxy can't add HTTP headers, so it prepends a **PROXY protocol** header (v1 text or v2 binary) that the backend must be configured to parse. Some L4 load balancers instead preserve the source IP by not doing NAT (Direct Server Return or AWS NLB client IP preservation).
+</QA>
+
+<QA q="Is TCP/IP four layers or five, and does it matter?">
+RFC 1122 defines four: link, internet, transport, application. Many textbooks split link into data link and physical to give five. It does not matter much in practice; what matters is knowing that real stacks fold OSI layers 5 and 6 into the application (TLS, serialisation) and that engineers still use OSI numbers (L4, L7) as names.
+</QA>
+
+<QA q="How would you debug a service that is reachable by ping but not by HTTPS?">
+Ping working proves L1–L3 (ICMP reaches the host). Next: `nc -vz host 443` or `curl -v` to test L4: a timeout suggests a firewall or security group dropping port 443; "connection refused" means nothing is listening. If TCP connects, check L6 with `openssl s_client -connect host:443 -servername host` for certificate or SNI problems. Then L7 with `curl -v` for status codes and headers. `tcpdump` on both ends shows exactly where packets stop.
+</QA>
+
+<Callout type="key">
+Think in layers: **each layer adds a header, does one job and only sees its own data**. In interviews, map components to layers (switch L2, router L3, NLB L4, ALB/WAF L7), explain encapsulation and MTU, and walk a request through DNS, TCP, TLS and HTTP.
+</Callout>

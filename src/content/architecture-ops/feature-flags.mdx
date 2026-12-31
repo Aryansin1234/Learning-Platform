@@ -173,14 +173,14 @@ sequenceDiagram
     { id: 'obs', label: 'Metrics', sub: 'errors by variation', x: 94, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'relay', to: 'svc', label: 'stream: full rule set on connect', detail: 'At startup the SDK receives every flag for the production environment and stores them in memory. From now on evaluations are local.' },
-    { from: 'pm', to: 'fs', label: 'new-payment-flow: rollout 10%', detail: 'The release flag goes from internal users only to 10% of all users. The change is written to the audit log with who and why.' },
-    { from: 'fs', to: 'relay', label: 'SSE patch: version 42', detail: 'Only the changed flag is pushed, tagged with a version so out-of-order updates are ignored.' },
-    { from: 'relay', to: 'svc', label: 'patch applied in memory', tone: 'ok', detail: 'Propagation is typically sub-second. No restart, no deploy.' },
+    { phase: 'Startup', from: 'relay', to: 'svc', label: 'stream: full rule set on connect', state: { svc: 'rules v41 in memory' }, detail: 'At startup the SDK receives every flag for the production environment and stores them in memory. From now on evaluations are local.' },
+    { phase: 'Rollout', from: 'pm', to: 'fs', label: 'new-payment-flow: rollout 10%', state: { fs: 'rollout 10%' }, detail: 'The release flag goes from internal users only to 10% of all users. The change is written to the audit log with who and why.' },
+    { from: 'fs', to: 'relay', label: 'SSE patch: version 42', state: { relay: 'v42' }, detail: 'Only the changed flag is pushed, tagged with a version so out-of-order updates are ignored.' },
+    { from: 'relay', to: 'svc', label: 'patch applied in memory', tone: 'ok', state: { svc: 'v42 · 10% on' }, detail: 'Propagation is typically sub-second. No restart, no deploy.' },
     { from: 'user', to: 'svc', label: 'POST /checkout', detail: 'The SDK hashes flag key, salt and user key. Bucket 07341 is under 10000, so this user gets the new flow, on every server, every time.' },
-    { from: 'svc', to: 'obs', label: 'payment errors 4.1% on variation on', tone: 'bad', detail: 'Metrics are split by variation. The new path fails far more often than the old one at 0.3%.' },
-    { from: 'pm', to: 'fs', label: 'kill switch: flag off', tone: 'warn', detail: 'On-call turns the flag off. This is faster and safer than a rollback deploy because the binary does not change.' },
-    { from: 'relay', to: 'svc', label: 'patch: version 43, off', tone: 'ok', detail: 'Within a second every instance serves the old payment path. The team fixes the bug and later resumes the rollout at 1%.' },
+    { from: 'svc', to: 'obs', label: 'payment errors 4.1% on variation on', tone: 'bad', state: { obs: 'on 4.1% · off 0.3%' }, detail: 'Metrics are split by variation. The new path fails far more often than the old one at 0.3%.' },
+    { phase: 'Kill switch', from: 'pm', to: 'fs', label: 'kill switch: flag off', tone: 'warn', state: { fs: 'flag off' }, detail: 'On-call turns the flag off. This is faster and safer than a rollback deploy because the binary does not change.' },
+    { from: 'relay', to: 'svc', label: 'patch: version 43, off', tone: 'ok', state: { relay: 'v43', svc: 'v43 · off' }, detail: 'Within a second every instance serves the old payment path. The team fixes the bug and later resumes the rollout at 1%.' },
   ]}
 />
 
@@ -334,6 +334,22 @@ And the matching flagd definition, with internal users always on and a 10% rollo
 <Callout type="analogy">
 Feature flags are like the **light switches and dimmers in a building** that is already wired. The electrician (deploy) runs all the cables once. Afterwards, anyone with access can turn a room's lights on, dim them to 10%, or light only the rooms for certain tenants, without calling the electrician again. A **kill switch** is the breaker in the hallway. And a building full of forgotten switches labelled "test 2019" is flag debt: nobody dares touch them, and someone eventually flips the wrong one.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A rollout using hashed user buckets goes from 10% to 20%. What happens to users who were already in the 10%?"
+  options={['They are re-randomised, so about half of them drop out', 'They stay in, because their bucket is still below the new threshold', 'They move to the control group', 'It depends on which server handles their request']}
+  answer={1}
+  explain="The bucket is a deterministic hash of flag key, salt and user key. Raising the threshold only adds users, so nobody flips back and forth during a ramp."
+/>
+
+<Quiz
+  q="Two release flags interact, and the combination A on, B off was never tested. What is the most effective mitigation?"
+  options={['Keep release flags short-lived and remove them after rollout, limiting live combinations', 'Test every combination of every flag in CI', 'Move flags into environment variables', 'Evaluate all flags only on the client']}
+  answer={0}
+  explain="Combinations grow exponentially, so exhaustive testing is impossible. Deleting release flags quickly, and testing the default plus the new state, keeps the risk manageable."
+/>
 
 ## Interview questions
 

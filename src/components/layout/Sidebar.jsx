@@ -1,10 +1,48 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import { domains, topicHref } from '../../lib/catalog.js';
 import { useProgress, useStored } from '../../lib/store.js';
 import { DomainIcon, domainColor } from '../glyphs.jsx';
+import { PATHS } from '../../content/paths.js';
 
 const NONE = {};
+const DRAWER = '(max-width: 900px)';
+
+function useDrawer() {
+  const [on, setOn] = useState(() => typeof window !== 'undefined' && window.matchMedia(DRAWER).matches);
+  useEffect(() => {
+    const mq = window.matchMedia(DRAWER);
+    const f = () => setOn(mq.matches);
+    mq.addEventListener('change', f);
+    return () => mq.removeEventListener('change', f);
+  }, []);
+  return on;
+}
+
+function QuickNav() {
+  return (
+    <nav className="side-quick" aria-label="Main">
+      <div className="sq-row">
+        <NavLink to="/" end className="sq-link">
+          Overview
+        </NavLink>
+        <NavLink to="/drill" className="sq-link">
+          Drill
+        </NavLink>
+      </div>
+      <details className="sq-group">
+        <summary className="side-head-label">Learning paths · {PATHS.length}</summary>
+        <div className="sq-paths">
+          {PATHS.map((p) => (
+            <NavLink key={p.id} to={`/path/${p.id}`} className="sq-path">
+              {p.title}
+            </NavLink>
+          ))}
+        </div>
+      </details>
+    </nav>
+  );
+}
 
 const CollapseIcon = ({ collapsed }) => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -21,8 +59,9 @@ export default function Sidebar({ collapsed, onToggle }) {
   const isOpen = (id) => (id in openState ? openState[id] : id === activeDomain);
   const toggle = (id) => setOpenState((s) => ({ ...s, [id]: !isOpen(id) }));
   const [flyout, setFlyout] = useState(null);
+  const drawer = useDrawer();
 
-  if (collapsed) {
+  if (collapsed && !drawer) {
     return (
       <aside className="sidebar is-rail" aria-label="Topics" onMouseLeave={() => setFlyout(null)}>
         <button className="rail-toggle" onClick={onToggle} title="Expand sidebar  ( [ )" aria-label="Expand sidebar">
@@ -48,11 +87,14 @@ export default function Sidebar({ collapsed, onToggle }) {
 
   return (
     <aside className="sidebar" aria-label="Topics">
+      {drawer && <QuickNav />}
       <div className="side-head">
         <span className="side-head-label">Library</span>
-        <button className="rail-toggle" onClick={onToggle} title="Collapse sidebar  ( [ )" aria-label="Collapse sidebar">
-          <CollapseIcon />
-        </button>
+        {!drawer && (
+          <button className="rail-toggle" onClick={onToggle} title="Collapse sidebar  ( [ )" aria-label="Collapse sidebar">
+            <CollapseIcon />
+          </button>
+        )}
       </div>
       {domains.map((d) => {
         const done = d.topics.filter((t) => isDone(t.key)).length;

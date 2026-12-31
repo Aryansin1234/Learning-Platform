@@ -1,0 +1,466 @@
+export const meta = {
+  title: 'LLD: Vending Machine',
+  summary: 'Inventory, coin handling and change-making, the State pattern for Idle, HasMoney, Dispensing and OutOfService, and safe ordering of dispense and payment.',
+  level: 'Intermediate',
+  tags: ['LLD', 'vending machine', 'State pattern', 'Strategy', 'change-making', 'dynamic programming', 'concurrency', 'machine coding'],
+  order: 12,
+};
+
+<Callout type="tldr">
+Model the machine as a **context** with a current **state** (Idle, HasMoney, Dispensing, OutOfService); every user action is delegated to the state, which returns the next state. Keep money in **integer cents**, hold inserted coins in **escrow** until the item has actually dropped, and compute change with a pluggable `ChangeStrategy`: greedy is wrong once coin counts are limited, so use a small bounded DP. Guard the whole machine with one lock or a single event thread.
+</Callout>
+
+## Definition
+
+Design the software for a vending machine that sells products from numbered slots, accepts coins (and optionally cards), returns change, and can be restocked and serviced. It is a classic machine-coding round because it is small enough for 45 minutes but tests **the State pattern, money handling, an algorithmic sub-problem (change-making), failure handling and concurrency**.
+
+## Step 1: Requirements
+
+### Functional
+
+- The machine has **slots** (A1, A2, B4…), each holding one product with a price and quantity.
+- A customer inserts coins (5, 10, 25 and 100 cent coins), sees the balance, and selects a slot.
+- If the balance covers the price and change can be made, the product is dispensed with change.
+- The customer can **cancel** at any time before dispensing and gets the inserted coins back.
+- Show messages: price, balance, "sold out", "exact change only", "insert 20¢ more".
+- An operator can **restock** products and coins, change prices and collect cash.
+- When every slot is empty or a fault occurs, the machine goes **out of service** and rejects money.
+
+### Non-functional
+
+- **Never lose money**: the customer gets either the product plus correct change, or a full refund.
+- Correct arithmetic: no floating point for money.
+- Easy to add payment methods (card, NFC wallet) and change rules.
+- Thread-safe: coin acceptor, keypad, sensors and the remote management link are separate event sources.
+- **Out of scope (say so)**: coin validation hardware, bill anti-fraud, temperature control and the MDB protocol details peripherals speak.
+
+## Step 2: Entities
+
+| Entity | Responsibility |
+| --- | --- |
+| `VendingMachine` | Context and facade: holds current state, escrow, inventory, coin box; exposes `insertCoin`, `selectProduct`, `cancel`, `restock` |
+| `VendingState` | State interface; each method returns the next state |
+| `IdleState`, `HasMoneyState`, `OutOfServiceState` | Concrete states (dispensing is a short critical section inside `purchase`) |
+| `Coin` | Enum with value in cents |
+| `Product` | Record: name and price in cents |
+| `Slot` | Code, product, quantity, jammed flag |
+| `Inventory` | Map of slot code to `Slot` |
+| `CoinBox` | Coins available for change, by denomination |
+| `ChangeStrategy` | Computes change from available coins: `GreedyChangeStrategy`, `BoundedChangeStrategy` |
+| `Dispenser`, `CoinReturn`, `Display` | Hardware ports; interfaces so tests can fake them |
+
+<Terms items={[
+  { term: 'Escrow', def: 'Coins inserted for the current transaction, held separately until the sale completes or is cancelled.' },
+  { term: 'Coin box', def: 'Coins the machine owns and can use to give change. Escrow coins join it only after a successful sale.' },
+  { term: 'Exact change only', def: 'Mode where the machine cannot guarantee change and asks for exact money.' },
+  { term: 'Drop sensor', def: 'An infrared beam that confirms a product actually fell into the tray.' },
+  { term: 'Canonical coin system', def: 'A set of denominations where greedy change is always optimal with unlimited coins, such as 1, 5, 10, 25.' },
+]} />
+
+## Step 3: Class diagram
+
+```mermaid
+%% Context + State, with Strategy for change-making and ports for hardware
+classDiagram
+  direction TB
+  class VendingMachine {
+    -VendingState state
+    -Inventory inventory
+    -CoinBox coinBox
+    -EnumMap escrow
+    -ChangeStrategy changeStrategy
+    +insertCoin(Coin)
+    +selectProduct(String code)
+    +cancel()
+    +restock(String code, Product, int qty)
+    purchase(Slot) VendingState
+    refundAll() VendingState
+  }
+  class VendingState {
+    <<interface>>
+    +insertCoin(VendingMachine, Coin) VendingState
+    +selectProduct(VendingMachine, String) VendingState
+    +cancel(VendingMachine) VendingState
+  }
+  class IdleState
+  class HasMoneyState
+  class OutOfServiceState
+  class Inventory
+  class Slot {
+    -Product product
+    -int quantity
+    -boolean jammed
+    +available() boolean
+    +take()
+  }
+  class CoinBox {
+    -EnumMap counts
+    +deposit(Map)
+    +withdraw(Map)
+    +poolWith(Map) Map
+  }
+  class ChangeStrategy {
+    <<interface>>
+    +makeChange(int, Map) Optional
+  }
+  class GreedyChangeStrategy
+  class BoundedChangeStrategy
+  VendingMachine --> VendingState
+  VendingState <|.. IdleState
+  VendingState <|.. HasMoneyState
+  VendingState <|.. OutOfServiceState
+  VendingMachine *-- Inventory
+  Inventory *-- Slot
+  VendingMachine *-- CoinBox
+  VendingMachine o-- ChangeStrategy
+  ChangeStrategy <|.. GreedyChangeStrategy
+  ChangeStrategy <|.. BoundedChangeStrategy
+```
+
+## Step 4: States
+
+```mermaid
+%% Machine states; Dispensing is short and never accepts input
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> HasMoney: insertCoin
+  Idle --> OutOfService: all slots empty or fault
+  HasMoney --> HasMoney: insertCoin / select with too little money
+  HasMoney --> Idle: cancel → refund escrow
+  HasMoney --> Dispensing: select, enough money, change possible
+  Dispensing --> Idle: dropped, change returned
+  Dispensing --> Idle: jam → refund escrow, mark slot jammed
+  Dispensing --> OutOfService: last item sold
+  OutOfService --> Idle: restock / repair
+```
+
+| Event | Idle | HasMoney | OutOfService |
+| --- | --- | --- | --- |
+| `insertCoin` | Add to escrow → HasMoney | Add to escrow | Return coin immediately |
+| `selectProduct` | Prompt to insert coins | Buy if balance covers price and change is possible | Show "out of service" |
+| `cancel` | Nothing | Refund escrow → Idle | Nothing |
+| `restock` (operator) | Update stock | Rejected until the customer finishes | Update stock → Idle |
+
+## Step 5: Key flow
+
+<Walkthrough
+  title="Buy B4 (95¢) with $1.25, change without nickels"
+  height={360}
+  nodes={[
+    { id: 'cust', label: 'Customer', sub: 'coins + keypad', x: 10, y: 50, kind: 'user' },
+    { id: 'vm', label: 'VendingMachine', sub: 'HasMoneyState', x: 36, y: 50, kind: 'service' },
+    { id: 'inv', label: 'Inventory', sub: 'slot B4', x: 62, y: 16, kind: 'db' },
+    { id: 'chg', label: 'ChangeStrategy', sub: 'bounded DP', x: 62, y: 50, kind: 'worker' },
+    { id: 'box', label: 'CoinBox', sub: '1×25¢, 4×10¢, 0×5¢', x: 62, y: 84, kind: 'cache' },
+    { id: 'disp', label: 'Dispenser', sub: 'motor + drop sensor', x: 88, y: 50, kind: 'edge' },
+  ]}
+  steps={[
+    { phase: 'Insert coins', from: 'cust', to: 'vm', label: 'insertCoin(DOLLAR)', state: { vm: 'HasMoney · 100¢' }, detail: 'IdleState puts the coin in escrow, shows $1.00, and returns HasMoneyState.' },
+    { from: 'cust', to: 'vm', label: 'insertCoin(QUARTER)', state: { vm: 'HasMoney · 125¢' }, detail: 'HasMoneyState adds to escrow. Balance is 125 cents, kept as an int, never a double.' },
+    { phase: 'Select', from: 'cust', to: 'vm', label: 'selectProduct(B4)', detail: 'The keypad event is delegated to the current state, which looks up the slot.' },
+    { from: 'vm', to: 'inv', label: 'B4: Chips, 95¢, qty 3', tone: 'ok', detail: 'Slot exists, is not jammed and has stock. The price is read once and used for the whole sale.' },
+    { from: 'vm', to: 'chg', label: 'makeChange(30, box + escrow)', detail: 'Change due is 125 − 95 = 30. The pool includes escrow coins, because they can be paid out as change.' },
+    { from: 'chg', to: 'chg', label: 'greedy: 25 + ? → fails', tone: 'warn', detail: 'Greedy takes a quarter first and then needs 5¢, but there are no nickels. A bounded DP explores other combinations.' },
+    { from: 'chg', to: 'vm', label: '3 × DIME', tone: 'ok', state: { chg: 'change: 3 × 10¢' }, detail: 'The DP finds 10 + 10 + 10. If no combination existed, the sale would be refused with exact change only.' },
+    { phase: 'Dispense', from: 'vm', to: 'disp', label: 'dispense(B4)', state: { inv: 'B4 qty 2' }, detail: 'Stock is decremented first, then the motor turns. Escrow is still untouched, so a failure can refund it.' },
+    { from: 'disp', to: 'vm', label: 'drop sensor OK', tone: 'ok', state: { box: 'escrow in · 1×10¢ left' }, detail: 'Only now is the sale committed: escrow moves into the coin box and 3 dimes are withdrawn.' },
+    { from: 'vm', to: 'cust', label: 'Chips + 30¢, state Idle', tone: 'ok', state: { vm: 'Idle · 0¢' }, detail: 'Change goes to the tray and the machine returns to Idle, or OutOfService if that was the last item.' },
+  ]}
+/>
+
+## Step 6: Payments and change-making
+
+### Money rules
+
+- Store all amounts as **integer cents** (or `BigDecimal` at the edges). `0.1 + 0.2` is not `0.3` in floating point.
+- Keep inserted coins in **escrow**. Only commit them to the coin box after the drop sensor confirms the product.
+- Decide change **before** dispensing. If change cannot be made, refuse the sale and keep the customer in HasMoney (or refund).
+
+### Greedy vs bounded DP
+
+<Compare items={[
+  { title: 'Greedy', tagline: 'Largest coin that fits, repeat', points: ['O(number of denominations)', 'Optimal for canonical systems (US, euro) with unlimited coins', 'Fails with limited coin counts: 30¢ from 1×25 and 4×10 returns nothing', 'Fails for non-canonical sets: 6 from 1, 3, 4 gives 4+1+1, not 3+3'] },
+  { title: 'Bounded DP', tagline: 'Min coins using at most count[c] of each coin', points: ['O(denominations × amount × max count): tiny for vending amounts', 'Always finds a solution if one exists', 'Minimises coins handed out, preserving the coin box', 'A bit more code; easy to unit test against brute force'] },
+]} />
+
+Real machines also keep a **float** of small coins and switch to "exact change only" when the coin box cannot cover the worst-case change for the cheapest product.
+
+### Card and wallet payments
+
+Card payments go through a `PaymentMethod` strategy: **authorize** the price when the customer selects, **dispense**, then **capture**; if the dispense fails, **void** the authorization. Use the transaction id as an idempotency key so a retried capture never charges twice.
+
+## Step 7: Patterns used
+
+| Pattern | Where | Why |
+| --- | --- | --- |
+| State | `VendingState` and its implementations | Each event behaves differently per state; no flag soup |
+| Strategy | `ChangeStrategy`, `PaymentMethod` | Swap greedy for DP, add card or NFC without touching states |
+| Facade | `VendingMachine` | One API for keypad, coin acceptor and operator console |
+| Ports and adapters | `Dispenser`, `CoinReturn`, `Display` | Hardware behind interfaces; tests use fakes |
+| Observer (extension) | Telemetry, stock and jam alerts to a fleet service | Operators restock only machines that need it |
+
+## Step 8: Core code
+
+```java
+public enum Coin {
+    NICKEL(5), DIME(10), QUARTER(25), DOLLAR(100);
+    public final int cents;
+    Coin(int cents) { this.cents = cents; }
+}
+
+public record Product(String name, int priceCents) { }
+
+public final class Slot {
+    private final String code;
+    private final Product product;
+    private int quantity;
+    private boolean jammed;
+    public Slot(String code, Product product, int qty) { this.code = code; this.product = product; this.quantity = qty; }
+    public boolean available() { return quantity > 0 && !jammed; }
+    public void take()         { quantity--; }
+    public void putBack()      { quantity++; }
+    public void markJammed()   { jammed = true; }
+    public String code()       { return code; }
+    public Product product()   { return product; }
+}
+
+public interface Dispenser { boolean dispense(String slotCode); }   // true when the drop sensor fires
+public interface CoinReturn { void pay(Map<Coin, Integer> coins); }
+public interface Display { void show(String message); }
+```
+
+```java
+public interface ChangeStrategy {
+    Optional<Map<Coin, Integer>> makeChange(int amount, Map<Coin, Integer> available);
+}
+
+/** Minimum number of coins, never using more of a coin than is available. */
+public final class BoundedChangeStrategy implements ChangeStrategy {
+    private static final int INF = Integer.MAX_VALUE / 2;
+
+    public Optional<Map<Coin, Integer>> makeChange(int amount, Map<Coin, Integer> available) {
+        Coin[] coins = Coin.values();
+        int[][] best = new int[coins.length + 1][amount + 1];
+        int[][] take = new int[coins.length + 1][amount + 1];
+        Arrays.fill(best[0], INF);
+        best[0][0] = 0;
+        for (int i = 1; i <= coins.length; i++) {
+            int value = coins[i - 1].cents;
+            int max = available.getOrDefault(coins[i - 1], 0);
+            for (int a = 0; a <= amount; a++) {
+                best[i][a] = INF;
+                for (int k = 0; k <= max && k * value <= a; k++) {
+                    int candidate = best[i - 1][a - k * value] + k;
+                    if (candidate < best[i][a]) { best[i][a] = candidate; take[i][a] = k; }
+                }
+            }
+        }
+        if (best[coins.length][amount] >= INF) return Optional.empty();
+        Map<Coin, Integer> change = new EnumMap<>(Coin.class);
+        for (int i = coins.length, a = amount; i > 0; i--) {
+            int k = take[i][a];
+            if (k > 0) change.put(coins[i - 1], k);
+            a -= k * coins[i - 1].cents;
+        }
+        return Optional.of(change);
+    }
+}
+```
+
+```java
+public interface VendingState {
+    default VendingState insertCoin(VendingMachine vm, Coin coin) { vm.coinReturn().pay(Map.of(coin, 1)); return this; }  // reject
+    default VendingState selectProduct(VendingMachine vm, String code) {
+        vm.display().show("Insert coins");
+        return this;
+    }
+    default VendingState cancel(VendingMachine vm) { return this; }
+}
+
+public final class IdleState implements VendingState {
+    public VendingState insertCoin(VendingMachine vm, Coin coin) { vm.addToEscrow(coin); return new HasMoneyState(); }
+}
+
+public final class HasMoneyState implements VendingState {
+    public VendingState insertCoin(VendingMachine vm, Coin coin) { vm.addToEscrow(coin); return this; }
+    public VendingState cancel(VendingMachine vm) { return vm.refundAll(); }
+
+    public VendingState selectProduct(VendingMachine vm, String code) {
+        Optional<Slot> slot = vm.inventory().find(code).filter(Slot::available);
+        if (slot.isEmpty()) { vm.display().show("Sold out"); return this; }
+        int price = slot.get().product().priceCents();
+        if (vm.balance() < price) {
+            vm.display().show("Insert " + (price - vm.balance()) + "c more");
+            return this;
+        }
+        return vm.purchase(slot.get());
+    }
+}
+
+public final class OutOfServiceState implements VendingState {
+    public VendingState selectProduct(VendingMachine vm, String code) { vm.display().show("Out of service"); return this; }
+}
+```
+
+```java
+public final class VendingMachine {
+    private final Inventory inventory;
+    private final CoinBox coinBox;
+    private final ChangeStrategy changeStrategy;
+    private final Dispenser dispenser;
+    private final CoinReturn coinReturn;
+    private final Display display;
+    private final EnumMap<Coin, Integer> escrow = new EnumMap<>(Coin.class);
+    private VendingState state = new IdleState();
+
+    public VendingMachine(Inventory inventory, CoinBox coinBox, ChangeStrategy changeStrategy,
+                          Dispenser dispenser, CoinReturn coinReturn, Display display) {
+        this.inventory = inventory; this.coinBox = coinBox; this.changeStrategy = changeStrategy;
+        this.dispenser = dispenser; this.coinReturn = coinReturn; this.display = display;
+    }
+
+    public synchronized void insertCoin(Coin coin)       { state = state.insertCoin(this, coin); }
+    public synchronized void selectProduct(String code)  { state = state.selectProduct(this, code); }
+    public synchronized void cancel()                    { state = state.cancel(this); }
+
+    public synchronized void restock(String code, Product product, int qty) {
+        if (state instanceof HasMoneyState) throw new IllegalStateException("customer in session");
+        inventory.restock(code, product, qty);
+        if (state instanceof OutOfServiceState && !inventory.isEmpty()) state = new IdleState();
+    }
+
+    VendingState purchase(Slot slot) {
+        int changeDue = balance() - slot.product().priceCents();
+        Optional<Map<Coin, Integer>> change =
+            changeStrategy.makeChange(changeDue, coinBox.poolWith(escrow));
+        if (change.isEmpty()) {
+            display.show("Exact change only");
+            return new HasMoneyState();
+        }
+        slot.take();
+        if (!dispenser.dispense(slot.code())) {        // jam: nothing was sold
+            slot.putBack();
+            slot.markJammed();
+            display.show("Item stuck, refunding");
+            return refundAll();
+        }
+        coinBox.deposit(escrow);
+        escrow.clear();
+        coinBox.withdraw(change.get());
+        coinReturn.pay(change.get());
+        return inventory.isEmpty() ? new OutOfServiceState() : new IdleState();
+    }
+
+    VendingState refundAll() {
+        coinReturn.pay(Map.copyOf(escrow));
+        escrow.clear();
+        return inventory.isEmpty() ? new OutOfServiceState() : new IdleState();
+    }
+
+    void addToEscrow(Coin coin) { escrow.merge(coin, 1, Integer::sum); display.show("Balance " + balance() + "c"); }
+    int balance() { return escrow.entrySet().stream().mapToInt(e -> e.getKey().cents * e.getValue()).sum(); }
+    Inventory inventory()   { return inventory; }
+    CoinReturn coinReturn() { return coinReturn; }
+    Display display()       { return display; }
+}
+```
+
+The order inside `purchase` is the important part:
+
+<Steps items={[
+  { title: 'Check change', detail: 'Run the change strategy over coin box plus escrow. No solution means no sale, and nothing has moved yet.' },
+  { title: 'Reserve stock', detail: 'Decrement the slot so a concurrent remote stock report never sells the same last item twice.' },
+  { title: 'Dispense', detail: 'Turn the motor and wait for the drop sensor. On a jam, put the stock back, mark the slot jammed and refund escrow.' },
+  { title: 'Commit money', detail: 'Move escrow into the coin box, withdraw the change coins and pay them out.' },
+  { title: 'Pick the next state', detail: 'Idle if anything is left to sell, otherwise OutOfService.' },
+]} />
+
+Any failure before the commit refunds the untouched escrow, so the "never lose money" requirement holds by construction.
+
+## Step 9: Concurrency
+
+- **Event sources**: coin acceptor interrupts, keypad, drop sensor, a cancel button, and a remote management link (price changes, restock reports) on different threads.
+- **One lock per machine**: public methods are `synchronized`, so a coin arriving while `purchase` runs waits until the sale is committed or refunded. There is one customer at a time, so contention is negligible.
+- **Alternative, single event loop**: push all events into a `BlockingQueue` consumed by one thread that owns all state. No locks, deterministic ordering, easy to replay logs for debugging. Good fit for embedded controllers.
+- **Price changes mid-sale**: read the price once in `selectProduct`; remote updates apply to the next sale. Reject operator restock while a customer has money in escrow.
+- **Card payments are slow** (1–3 s to authorize): model an `AwaitingAuthorization` state so new coins or a second selection are rejected while waiting, and use idempotency keys for capture and void.
+- **Crash safety**: persist escrow and an in-flight sale record to flash before turning the motor; on reboot, refund or complete based on the drop sensor log.
+
+Common extensions: bills and cards as new `PaymentMethod` implementations, a `PricingStrategy` for promotions, and an audit log of every state transition for cash reconciliation.
+
+<Callout type="tip" title="How to pace this in an interview">
+Clarify coins, slots and failure cases first. Draw the state diagram before any class, then write the `VendingState` interface and `purchase`. Mention integer cents and escrow early. When change-making comes up, give the counterexample where greedy fails with limited coins and offer the bounded DP; most interviewers are looking for exactly that.
+</Callout>
+
+## Trade-offs
+
+<ProsCons
+  pros={[
+    'State pattern makes illegal actions impossible by construction (no coins accepted out of service)',
+    'Escrow plus commit-after-dispense guarantees no lost money',
+    'Change-making and payment are strategies, so rules change without touching states',
+    'Hardware behind ports means the whole machine runs in unit tests',
+  ]}
+  cons={[
+    'Several small classes for a simple-looking device',
+    'Bounded DP is overkill if the coin box never runs low',
+    'One lock serialises everything (fine for one customer, not for a shared kiosk service)',
+    'Dispensing as a critical section hides physical timing; a real controller needs timeouts on the motor',
+  ]}
+/>
+
+## Analogy
+
+<Callout type="analogy">
+A **cashier with a till drawer and a side tray**. Your money sits on the side tray (escrow) while the cashier checks the shelf and counts out change. Only when the product is in your hand does the money go into the till. If the shelf is empty or the cashier cannot make change, your money is slid straight back from the tray.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="The machine sells the last item of its last stocked slot. Which state should it move to?"
+  options={['Idle', 'HasMoney', 'OutOfService', 'Dispensing']}
+  answer={2}
+  explain="With no stock, accepting coins would only lead to refunds. OutOfService rejects coins and selections until a refill resets it."
+/>
+
+<Quiz
+  q="A customer inserts 125 cents for a 95 cent item. Why is change computed before the motor turns?"
+  options={['So the sale can be refused while the coins are still in escrow if exact change is impossible', 'Because the motor runs faster once change is known', 'Because the change DP needs the product weight', 'Only to update the display']}
+  answer={0}
+  explain="Once the product drops, the sale cannot be undone. Deciding change first means an impossible change case ends in a clean refund, not a lost customer balance."
+/>
+
+## Interview questions
+
+<QA q="Why use the State pattern for a vending machine?">
+The same event means different things in different states: a coin is accepted in Idle and HasMoney but returned in OutOfService; select shows a price in Idle but buys in HasMoney. With an enum and `if` chains, every method branches on status and adding a state (AwaitingAuthorization for cards) touches all of them. With State, each class holds the rules for one state and returns the next state, so transitions are explicit, illegal actions fall to safe defaults, and each state is unit-testable on its own.
+</QA>
+
+<QA q="When does greedy change-making fail, and what do you use instead?">
+Greedy is optimal only for canonical coin systems with unlimited coins. It fails when coins are limited: 30 cents from one quarter and four dimes, greedy takes the quarter and then needs a nickel that does not exist, while three dimes work. It also fails for non-canonical sets such as 1, 3, 4 for amount 6. Use a bounded DP (minimum coins with at most count of each denomination); vending amounts are small, so it costs microseconds.
+</QA>
+
+<QA q="How do you guarantee the customer never loses money?">
+Keep inserted coins in escrow, separate from the coin box. Check that change can be made before dispensing. Reserve stock, run the motor, and commit only when the drop sensor confirms: escrow goes to the coin box and change is paid. Any failure before that refunds the untouched escrow. Persist escrow and the in-flight sale so a power cut can be resolved on reboot, and log every transition for audits.
+</QA>
+
+<QA q="Why store money as integer cents?">
+Binary floating point cannot represent most decimal fractions exactly, so sums like 0.10 + 0.20 drift and comparisons with prices fail. Integer cents (or `BigDecimal` with a fixed scale at the boundaries) make arithmetic exact and comparisons trivial. It also matches the hardware, which reports coins as integer values.
+</QA>
+
+<QA q="Where are the race conditions and how do you avoid them?">
+The coin acceptor, keypad, cancel button, drop sensor and remote management link run concurrently and share escrow, stock and state. Making the public methods `synchronized` on the machine serialises them, which is fine because there is one customer at a time. An alternative is a single event loop thread fed by a queue, which avoids locks and makes event order explicit. Also read the price once per sale and block restock while a customer has money in escrow.
+</QA>
+
+<QA q="How would you add card payments?">
+Introduce a `PaymentMethod` strategy and an AwaitingAuthorization state. On selection, authorize the price with an idempotency key; while waiting, reject coins and other selections. On approval, dispense; on success capture, on jam void the authorization. Cash and card share the same `purchase` ordering: confirm payment is possible, dispense, then commit. The existing states barely change.
+</QA>
+
+<QA q="How would you test this design?">
+Inject fakes for `Dispenser`, `CoinReturn` and `Display`. Test each state's reaction to each event, the purchase path (exact money, change, insufficient balance, sold out), the jam path (escrow refunded, slot marked jammed, stock unchanged), and exact change only when the coin box is empty. Property-test the change strategy against a brute-force solver over random coin boxes and amounts.
+</QA>
+
+<Callout type="key">
+Vending machine LLD = **State pattern context + escrow + pluggable change strategy**. Use integer cents, decide change before dispensing, commit money only after the drop sensor confirms, refund escrow on any failure, use bounded DP because greedy fails with limited coins, and serialise events with one lock or one event thread.
+</Callout>

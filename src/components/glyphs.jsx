@@ -26,6 +26,9 @@ export const DOMAIN_STYLE = {
   'agentic-ai': { color: '#4b5fd1', glyph: 'M8 7.5h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3ZM12 7.5V4.5M12 4.5h.01M9.5 12.5v1M14.5 12.5v1M2.5 12v2.5M21.5 12v2.5' },
   'forward-deployed': { color: '#2e7d6b', glyph: 'M5 21V4M5 4.5h11l-2 3.5 2 3.5H5M14 17.5h6M17 14.5v6' },
   'interview-prep': { color: '#a0522d', glyph: 'M4 5.5h16v10H10l-4 3.5v-3.5H4zM8 9.5h8M8 12.5h5' },
+  'cs-fundamentals': { color: '#6b7d1a', glyph: 'M7 7h10v10H7zM10 10h4v4h-4zM9.5 3.5V7M14.5 3.5V7M9.5 17v3.5M14.5 17v3.5M3.5 9.5H7M3.5 14.5H7M17 9.5h3.5M17 14.5h3.5' },
+  'frontend-mobile': { color: '#e76f51', glyph: 'M2.5 4.5h12v9h-12zM2.5 7.5h12M5.5 17.5h6M16.5 8.5h5v12h-5zM19 18h.01' },
+  'data-ml-platforms': { color: '#a23ca8', glyph: 'M3.5 4.5h5v5h-5zM15.5 4.5h5v5h-5zM9.5 15h5v5h-5zM8.5 7h7M6 9.5V12h12V9.5M12 12v3' },
 };
 
 export function GlyphIcon({ d, size = 20, stroke = 1.7, className }) {

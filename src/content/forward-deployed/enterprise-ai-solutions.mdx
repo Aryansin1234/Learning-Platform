@@ -248,14 +248,14 @@ Design patterns that build trust:
     { id: 'dash', label: 'Impact dashboard', sub: 'sponsor view', x: 88, y: 82, kind: 'client' },
   ]}
   steps={[
-    { from: 'fde', to: 'exp', label: 'define fields and rubric', detail: 'Three adjusters agree on 14 required fields and what counts as correct, including how to treat handwritten totals and missing policy numbers.' },
-    { from: 'exp', to: 'gold', label: 'label 180 real claims', detail: 'Stratified sample: routine auto claims, multi-vehicle, handwritten estimates, foreign-language attachments. Two adjusters label each; they disagree on 7% of fields, which sets a realistic ceiling.' },
-    { from: 'fde', to: 'pipe', label: 'baseline: one prompt', tone: 'warn', detail: 'A single prompt with the schema reaches 84% field accuracy and invents a policy number in 3 cases. The human baseline, measured on the same sample, is 93% at 11 minutes per claim.' },
+    { phase: 'Golden set', from: 'fde', to: 'exp', label: 'define fields and rubric', state: { exp: '14 fields agreed' }, detail: 'Three adjusters agree on 14 required fields and what counts as correct, including how to treat handwritten totals and missing policy numbers.' },
+    { from: 'exp', to: 'gold', label: 'label 180 real claims', state: { gold: '180 labelled' }, detail: 'Stratified sample: routine auto claims, multi-vehicle, handwritten estimates, foreign-language attachments. Two adjusters label each; they disagree on 7% of fields, which sets a realistic ceiling.' },
+    { phase: 'Iteration', from: 'fde', to: 'pipe', label: 'baseline: one prompt', tone: 'warn', state: { pipe: '84%, 3 invented' }, detail: 'A single prompt with the schema reaches 84% field accuracy and invents a policy number in 3 cases. The human baseline, measured on the same sample, is 93% at 11 minutes per claim.' },
     { from: 'pipe', to: 'gold', label: 'error analysis', detail: 'Errors cluster in OCR of handwriting and in choosing between subtotal and total. The FDE adds a better OCR step, a schema with null allowed, and two worked examples.' },
-    { from: 'pipe', to: 'gold', label: 'eval: 96%, 0 invented', tone: 'ok', detail: 'The agreed bar was 95% with zero invented identifiers. It passes. No fine-tuning or agent needed.' },
-    { from: 'pipe', to: 'queue', label: 'suggest mode, sources shown', detail: 'Extracted fields prefill the claims form with a link to the page and box each value came from. Low-confidence fields are highlighted for review.' },
-    { from: 'queue', to: 'gold', label: 'overrides become new cases', tone: 'warn', detail: 'Adjusters correct 4% of fields. Each override is logged and the hardest ones are added to the golden set, which grows to 260 cases.' },
-    { from: 'queue', to: 'dash', label: '11 to 4 min per claim', tone: 'ok', detail: 'After six weeks, median handling time drops from 11 to 4 minutes with accuracy after review above the human baseline. Cost per claim in model spend is a few cents.' },
+    { from: 'pipe', to: 'gold', label: 'eval: 96%, 0 invented', tone: 'ok', state: { pipe: '96%, 0 invented' }, detail: 'The agreed bar was 95% with zero invented identifiers. It passes. No fine-tuning or agent needed.' },
+    { phase: 'Production', from: 'pipe', to: 'queue', label: 'suggest mode, sources shown', state: { queue: 'suggest mode' }, detail: 'Extracted fields prefill the claims form with a link to the page and box each value came from. Low-confidence fields are highlighted for review.' },
+    { from: 'queue', to: 'gold', label: 'overrides become new cases', tone: 'warn', state: { gold: '260 cases' }, detail: 'Adjusters correct 4% of fields. Each override is logged and the hardest ones are added to the golden set, which grows to 260 cases.' },
+    { from: 'queue', to: 'dash', label: '11 to 4 min per claim', tone: 'ok', state: { dash: '4 min per claim' }, detail: 'After six weeks, median handling time drops from 11 to 4 minutes with accuracy after review above the human baseline. Cost per claim in model spend is a few cents.' },
   ]}
 />
 
@@ -427,6 +427,22 @@ A working system that nobody uses is a failed project.
 <Callout type="analogy">
 Building enterprise AI is like **training a new hire in a specialist team**. You would not give them the hardest cases on day one. You pick routine work, have senior colleagues define what a good job looks like (golden set), check everything they do at first (suggest mode), let them sign off simple cases once they have proven themselves (approve, then auto), keep spot-checking, and measure whether the team is actually faster. A new hire who is brilliant in the interview (demo) but never gets that onboarding rarely becomes productive.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Two expert labellers disagree on 7 percent of fields in the golden set. How should you use that number?"
+  options={['Drop every disagreeing case so the set is clean', 'Ignore it, because the model should aim for 100 percent anyway', 'Let the model break the ties', 'Treat it as a realistic ceiling, resolve disagreements with a lead and set the pass bar with that in mind']}
+  answer={3}
+  explain="Human disagreement shows how ambiguous the task is. It anchors a fair target and the resolved cases are often the most valuable tests."
+/>
+
+<Quiz
+  q="The first single-prompt baseline invents a policy number in 3 of 180 claims. What is the best next step?"
+  options={['Fine-tune a model on the 180 claims straight away', 'Analyse the errors, allow null in the schema and improve grounding, then re-run the eval', 'Replace the pipeline with a multi-agent system', 'Hide the policy number field from adjusters']}
+  answer={1}
+  explain="Error analysis usually reveals cheap fixes. Letting the model say unknown removes the pressure to invent, and the eval confirms whether the fix worked."
+/>
 
 ## Interview questions
 

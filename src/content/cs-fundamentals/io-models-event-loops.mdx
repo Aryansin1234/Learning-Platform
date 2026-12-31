@@ -1,0 +1,300 @@
+export const meta = {
+  title: 'I/O Models & Event Loops',
+  summary: 'How servers wait for thousands of sockets at once: blocking vs non-blocking I/O, epoll and kqueue, io_uring, and the event loops inside Node.js, Netty and Nginx.',
+  level: 'Intermediate',
+  tags: ['epoll', 'kqueue', 'io_uring', 'event loop', 'reactor', 'proactor', 'Node.js', 'Netty', 'Nginx', 'C10K'],
+  order: 5,
+};
+
+<Callout type="tldr">
+Most server time is spent **waiting** for the network or disk. Blocking I/O parks a whole thread per wait; non-blocking I/O plus a readiness API (**epoll** on Linux, **kqueue** on BSD/macOS) lets one thread watch tens of thousands of sockets and handle whichever is ready. That pattern is the **event loop** inside Node.js, Nginx, Netty, Redis and Go's netpoller. **io_uring** goes further with shared-memory queues for truly asynchronous, batched I/O.
+</Callout>
+
+## Definition
+
+An **I/O model** is how a program asks the operating system to read or write data and how it learns the operation is done. The classic taxonomy (from Stevens' *Unix Network Programming*) has five models:
+
+1. **Blocking I/O**: `read()` sleeps until data arrives.
+2. **Non-blocking I/O**: `read()` returns `EAGAIN` immediately if nothing is ready; the program must try again later.
+3. **I/O multiplexing**: one call (`select`, `poll`, `epoll_wait`, `kevent`) waits on many descriptors and reports which are ready.
+4. **Signal-driven I/O**: the kernel sends a signal when a descriptor is ready. Rarely used.
+5. **Asynchronous I/O**: the program submits the whole operation and is notified when it has **completed** (io_uring, Windows IOCP, POSIX AIO).
+
+An **event loop** is a thread that repeatedly waits for events (ready sockets, timers, completed operations) and dispatches each to a short callback or coroutine, never blocking in between.
+
+## Why it matters
+
+- **Scale.** A thread per connection costs a stack (often 1–8 MB reserved), a kernel task and context switches. At 50,000 mostly idle WebSocket connections that is untenable; with epoll it is one or a few threads.
+- **Latency under load.** Event-driven servers degrade gracefully as connections grow, because idle connections cost only a few kilobytes of state.
+- **Correctness.** Event loops have a sharp failure mode: one slow callback blocks every other connection on that loop. You need to know what blocks.
+- **Choosing a stack.** Node.js, Nginx, Netty, Envoy, Redis, Go, Rust Tokio and Java virtual threads all make different I/O model choices with different trade-offs.
+
+## How it works
+
+### Blocking vs non-blocking vs async
+
+```mermaid
+%% Readiness (epoll) tells you when to read; completion (io_uring, IOCP) tells you it is done
+sequenceDiagram
+  autonumber
+  participant A as App thread
+  participant K as Kernel
+  Note over A,K: Blocking
+  A->>K: read(fd)
+  Note over A: thread sleeps until data arrives
+  K-->>A: 4096 bytes
+  Note over A,K: Non-blocking + epoll (readiness)
+  A->>K: epoll_wait(1000 fds)
+  K-->>A: fd 7 and fd 9 readable
+  A->>K: read(fd 7) returns immediately
+  Note over A,K: io_uring (completion)
+  A->>K: submit read fd 7, read fd 9, write fd 3
+  Note over A: thread keeps working
+  K-->>A: completion queue entries with results
+```
+
+### select, poll, epoll, kqueue
+
+| API | Platform | How it scales | Notes |
+| --- | --- | --- | --- |
+| `select` | Everywhere | O(n) per call, limit of 1024 fds (FD_SETSIZE) | Copies the whole fd set in and out every call |
+| `poll` | POSIX | O(n) per call, no fd limit | Still scans every descriptor every call |
+| `epoll` | Linux 2.6+ | O(ready) per call | Interest list kept in the kernel; edge- or level-triggered |
+| `kqueue` | FreeBSD, macOS | O(ready) per call | Also handles files, signals, timers, process events |
+| IOCP | Windows | Completion-based | Proactor model; threads pull completed operations |
+| `io_uring` | Linux 5.1+ | Batched, completion-based | Shared ring buffers, can avoid syscalls entirely |
+
+**epoll** has three calls: `epoll_create1` (make an instance), `epoll_ctl` (add, modify or remove a descriptor and the events you care about), `epoll_wait` (block until some are ready). In **level-triggered** mode (default) a ready descriptor is reported every time until drained. In **edge-triggered** mode (`EPOLLET`) it is reported once per change, so you must read until `EAGAIN` or you will hang. `EPOLLEXCLUSIVE` and `SO_REUSEPORT` avoid the thundering herd when many processes accept on one port.
+
+A minimal level-triggered loop, in C:
+
+```c
+int ep = epoll_create1(0);
+struct epoll_event ev = { .events = EPOLLIN, .data.fd = listen_fd };
+epoll_ctl(ep, EPOLL_CTL_ADD, listen_fd, &ev);
+
+struct epoll_event ready[256];
+for (;;) {
+    int n = epoll_wait(ep, ready, 256, -1);        /* sleep until something is ready */
+    for (int i = 0; i < n; i++) {
+        int fd = ready[i].data.fd;
+        if (fd == listen_fd) accept_and_register(ep, listen_fd);
+        else handle_readable(fd);                  /* must not block */
+    }
+}
+```
+
+### io_uring
+
+io_uring (Linux 5.1, 2019, by Jens Axboe) shares two ring buffers between the app and kernel: a **submission queue** and a **completion queue**. The app writes many operations (read, write, accept, send, fsync, open, even timeouts) as entries, makes one `io_uring_enter` call (or none, with kernel-side polling via SQPOLL), and later reaps completions.
+
+- **Fewer syscalls**: batch hundreds of operations per call, important after Spectre/Meltdown mitigations made syscalls more expensive.
+- **True async for files**: epoll cannot make regular file reads non-blocking; io_uring can.
+- **Zero-copy and registered buffers** reduce copies for networking and storage.
+- **Security caveat**: io_uring has been a large source of kernel vulnerabilities. Google disabled it on ChromeOS, Android apps and its production servers in 2023, and Docker's default seccomp profile blocks it. Check your platform before relying on it.
+
+Users include TigerBeetle, ScyllaDB (via Seastar), QEMU, RocksDB's MultiGet, PostgreSQL 18's new asynchronous I/O subsystem, and Rust runtimes like `tokio-uring` and `glommio`.
+
+### Reactor vs proactor
+
+<Compare items={[
+  { title: 'Reactor', tagline: 'Tell me when I can do I/O', points: ['Built on readiness APIs: epoll, kqueue, select', 'Handler performs the read or write itself, non-blocking', 'Natural fit for sockets on Linux', 'Node.js (libuv on Linux), Netty, Nginx, Redis, Tokio'] },
+  { title: 'Proactor', tagline: 'Tell me when my I/O is done', points: ['Built on completion APIs: IOCP, io_uring', 'Kernel performs the operation into your buffer', 'Works for files as well as sockets', 'Windows IOCP, Boost.Asio on Windows, io_uring runtimes'] },
+]} />
+
+### Inside real event loops
+
+<Walkthrough
+  title="One event loop thread serving two clients"
+  height={340}
+  nodes={[
+    { id: 'a', label: 'Client A', sub: 'keep-alive', x: 10, y: 18, kind: 'client' },
+    { id: 'b', label: 'Client B', sub: 'WebSocket', x: 10, y: 82, kind: 'client' },
+    { id: 'kernel', label: 'Kernel', sub: 'sockets + epoll', x: 42, y: 50, kind: 'edge' },
+    { id: 'loop', label: 'Event loop', sub: '1 thread', x: 74, y: 18, kind: 'service' },
+    { id: 'pool', label: 'Worker pool', sub: '4 threads', x: 74, y: 82, kind: 'worker' },
+  ]}
+  steps={[
+    { phase: 'Readiness', from: 'a', to: 'kernel', label: 'POST /login (fd 7)', state: { kernel: 'fd 7 readable' }, detail: 'Bytes arrive in fd 7’s socket buffer. No user thread is involved yet.' },
+    { from: 'b', to: 'kernel', label: 'WS frame “ping” (fd 9)', state: { kernel: 'fd 7, fd 9 readable' }, detail: 'Another socket becomes readable at about the same time.' },
+    { from: 'loop', to: 'kernel', label: 'epoll_wait(timeout 12 ms)', state: { loop: 'sleeping in epoll' }, detail: 'The loop sleeps until any watched socket is ready or the next timer is due.' },
+    { from: 'kernel', to: 'loop', label: 'ready: fd 7, fd 9', state: { loop: '2 events to handle', kernel: null }, detail: 'One call returns both ready descriptors. Idle connections cost nothing here.' },
+    { phase: 'Inline work', from: 'loop', to: 'loop', label: 'read fd 9, reply pong', tone: 'ok', detail: 'Short work runs inline on the loop: parse, respond, return to the loop in microseconds.' },
+    { phase: 'Offload', from: 'loop', to: 'pool', label: 'bcrypt(password)', state: { pool: 'bcrypt running', loop: 'free for events' }, detail: 'Hashing takes ~100 ms of CPU. Running it on the loop would freeze every connection, so it is offloaded.' },
+    { from: 'pool', to: 'loop', label: 'done → queue callback', state: { pool: null, loop: '1 callback queued' }, detail: 'The worker signals the loop (eventfd or a pipe), and the result callback is queued.' },
+    { phase: 'Reply', from: 'loop', to: 'kernel', label: 'write(fd 7, 200 OK)', detail: 'The non-blocking write copies into the socket buffer. Unsent bytes wait for EPOLLOUT.' },
+    { from: 'kernel', to: 'a', label: '200 OK', tone: 'ok', state: { loop: 'idle' }, detail: 'Client A gets its response; client B was never delayed by the slow hash.' },
+  ]}
+/>
+
+**Node.js** runs JavaScript on one thread on top of **libuv**. Each loop iteration moves through phases:
+
+```mermaid
+%% libuv event loop phases; process.nextTick and promise microtasks run between each callback
+flowchart LR
+  T["timers: setTimeout, setInterval"] --> P["pending callbacks"]
+  P --> I["idle, prepare"]
+  I --> PO["poll: wait for I/O, run I/O callbacks"]
+  PO --> C["check: setImmediate"]
+  C --> CL["close callbacks"]
+  CL --> T
+```
+
+File system calls, DNS `lookup`, crypto and zlib run on libuv's thread pool (4 threads by default). Use `worker_threads` for CPU-heavy JavaScript and watch **event loop lag** (`perf_hooks.monitorEventLoopDelay`).
+
+**Netty** (Java) uses a **boss** event loop group to accept connections and a **worker** group, usually 2 × cores, each thread owning many channels for life so handlers need no locks. It uses native epoll or io_uring transports when available. Vert.x, gRPC-Java, Spring WebFlux, Cassandra and Elasticsearch build on it.
+
+**Nginx** runs one master and one worker process per core (`worker_processes auto`). Each worker is a single-threaded epoll loop handling thousands of connections; `reuseport` gives each worker its own accept queue. Blocking file reads can be offloaded to thread pools (`aio threads`).
+
+**Redis** executes commands on one main thread with an epoll loop, so each command is atomic without locks; since 6.0, optional I/O threads parse and write sockets in parallel, and Valkey 8 (2024) reworked I/O threading for more than 1 million requests per second per instance.
+
+**Go** hides all of this: goroutines call blocking-looking `Read`, and the runtime's **netpoller** (epoll/kqueue) parks and resumes them. Java virtual threads do the same since JDK 21.
+
+### C10K and C10M
+
+<Timeline items={[
+  { when: '1999', title: 'The C10K problem', detail: 'Dan Kegel asks how one server can handle 10,000 concurrent clients; answer: non-blocking I/O and event notification.' },
+  { when: '2000–02', title: 'kqueue and epoll', detail: 'kqueue in FreeBSD 4.1 (2000); epoll in Linux 2.5.44, shipped in 2.6 (2003).' },
+  { when: '2004–09', title: 'Event-driven servers', detail: 'Nginx (2004), Netty, and Node.js (2009) make event loops mainstream.' },
+  { when: '2013', title: 'The C10M problem', detail: 'Robert Graham argues 10 million connections need kernel bypass: DPDK, user-space stacks, core pinning.' },
+  { when: '2019', title: 'io_uring', detail: 'Completion-based async I/O arrives in Linux 5.1.' },
+  { when: '2023–25', title: 'Async everywhere', detail: 'Java virtual threads, PostgreSQL 18 async I/O, and multishot io_uring operations for networking.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '1024', label: 'select() limit on file descriptors (FD_SETSIZE)' },
+  { value: '~1–3 KB', label: 'Kernel memory per idle TCP socket, plus app state' },
+  { value: '1M+', label: 'Concurrent connections achieved on one tuned Linux box' },
+  { value: '4', label: 'Default libuv thread pool threads in Node.js' },
+  { value: '2 × cores', label: 'Default Netty worker event loop threads' },
+  { value: '~100–200 ns', label: 'Cost of a cheap syscall, before batching helps' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'File descriptor', def: 'Integer handle for an open file, socket or pipe. Limits set by `ulimit -n` and `fs.nr_open`.' },
+  { term: 'Readiness', def: 'A descriptor can be read or written without blocking. What epoll and kqueue report.' },
+  { term: 'Completion', def: 'An operation has finished and its result is available. What io_uring and IOCP report.' },
+  { term: 'Level-triggered', def: 'Notify every time while the condition holds, until you drain it.' },
+  { term: 'Edge-triggered', def: 'Notify once when the state changes; you must read until EAGAIN.' },
+  { term: 'Thundering herd', def: 'Many waiters wake for one event and all but one go back to sleep. Fixed with EPOLLEXCLUSIVE or SO_REUSEPORT.' },
+  { term: 'Backpressure', def: 'Slowing producers when consumers cannot keep up, for example pausing reads when write buffers are full.' },
+  { term: 'Event loop lag', def: 'How late the loop runs scheduled work. High lag means something is blocking it.' },
+  { term: 'Kernel bypass', def: 'Running the network stack in user space with direct NIC access (DPDK, AF_XDP).' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Handles tens of thousands of connections per thread with little memory',
+    'No locks needed when each connection is owned by one loop thread',
+    'Predictable performance as idle connection counts grow',
+    'io_uring batches syscalls and makes file I/O truly asynchronous',
+  ]}
+  cons={[
+    'One blocking call or CPU-heavy callback stalls every connection on the loop',
+    'Callback and async code is harder to read, debug and profile',
+    'Must manage backpressure and partial reads and writes yourself',
+    'io_uring has a security track record that leads many platforms to disable it',
+  ]}
+/>
+
+## Best practices
+
+- **Never block the loop.** Move CPU-heavy work (hashing, compression, JSON of huge payloads, image work) and blocking calls (sync file I/O, blocking DB drivers) to worker pools.
+- **Measure event loop lag** and alert on it; it is the earliest sign of a blocking callback.
+- **Raise file descriptor limits** (`ulimit -n`, systemd `LimitNOFILE`) to well above your target connection count.
+- **Use one loop per core** with `SO_REUSEPORT` or a framework that does it, instead of one loop for the whole machine.
+- **Implement backpressure**: stop reading from a socket when its outbound buffer is full, and respect stream `write()` return values in Node.js.
+- **Prefer runtimes that hide the loop** (Go, Java virtual threads) when team familiarity with async code is low.
+- **Benchmark before adopting io_uring**, and confirm it is allowed by your kernel, seccomp profile and security team.
+
+## Real-world examples
+
+<Callout type="example">
+- **Nginx** holds hundreds of thousands of keep-alive connections per server with a handful of worker processes.
+- **WhatsApp** famously ran around 2 million TCP connections per server on FreeBSD with Erlang, which uses kqueue under its lightweight processes.
+- **Cloudflare** moved from Nginx to Pingora, a Rust and Tokio based proxy, cutting CPU and memory use while serving a large share of internet traffic.
+- **Discord, Slack and trading platforms** use event loops (Elixir/Erlang, Netty, Tokio) to keep millions of WebSocket connections open.
+- **ScyllaDB** uses the Seastar framework: one thread per core, no shared state, async I/O end to end.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **PostgreSQL 18 (2025)** added an asynchronous I/O subsystem with worker and io_uring methods, speeding sequential scans and vacuum.
+- **io_uring networking** keeps growing: multishot accept and receive, provided buffer rings and zero-copy receive (Linux 6.15) for high-throughput servers.
+- **Java virtual threads** and **structured concurrency** let blocking-style Java code scale like event loops, reducing the need for reactive frameworks.
+- **Rust async** (Tokio, Monoio, Glommio) powers new proxies and databases, and thread-per-core designs are increasingly common.
+</Callout>
+
+## Comparison with related concepts
+
+| | Thread per connection | Event loop (reactor) | Async completion (proactor) | Virtual threads / goroutines |
+| --- | --- | --- | --- | --- |
+| Code style | Blocking, sequential | Callbacks or async/await | Callbacks or async/await | Blocking, sequential |
+| Connections per thread | 1 | Thousands | Thousands | Many per carrier |
+| Main risk | Memory and context switches | Blocking the loop | Complexity, platform support | Pinning, CPU-heavy tasks |
+| Examples | Apache prefork, classic Tomcat | Node.js, Nginx, Netty, Redis | IOCP servers, io_uring runtimes | Go, Java 21+, Erlang |
+
+## Analogy
+
+<Callout type="analogy">
+**Blocking I/O** is a waiter who takes an order and stands at the kitchen door until the food is ready: you need one waiter per table. An **event loop** is one waiter with a pager: they take orders from many tables and only go to the kitchen when it buzzes that a dish is ready (epoll). **io_uring** is handing the kitchen a whole list of orders and getting a tray of finished dishes back later. The danger: if that single waiter stops to fold napkins for ten minutes (a blocking callback), every table waits.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A Node.js service with the default libuv thread pool starts 8 `crypto.pbkdf2` calls at once, each needing about 100 ms of CPU, on an 8-core machine. Roughly when does the last one finish?"
+  options={['After about 100 ms', 'After about 200 ms', 'After about 800 ms', 'Never, because it blocks the event loop']}
+  answer={1}
+  explain="The default pool has 4 threads, so the 8 jobs run in two waves of 4. Raising UV_THREADPOOL_SIZE would let them all run in parallel."
+/>
+
+<Quiz
+  q="In Node.js, a synchronous block schedules `setTimeout(f, 0)`, `Promise.resolve().then(g)` and `process.nextTick(h)`. Which callback runs first after the synchronous code finishes?"
+  options={['f, the timer callback', 'g, the promise callback', 'h, the nextTick callback', 'The order is not deterministic']}
+  answer={2}
+  explain="The nextTick queue drains first, then promise microtasks, and only then does the loop move to the timers phase."
+/>
+
+## Interview questions
+
+<QA q="What is the difference between blocking, non-blocking and asynchronous I/O?">
+**Blocking**: the call sleeps until the operation can complete. **Non-blocking**: the call returns immediately with `EAGAIN` if it would block, and you retry when a readiness API says the descriptor is ready; you still perform the copy yourself. **Asynchronous**: you submit the operation and buffer, the kernel performs it, and you are notified on completion (io_uring, IOCP). Readiness-based is the reactor pattern; completion-based is the proactor pattern.
+</QA>
+
+<QA q="Why is epoll faster than select or poll?">
+`select` and `poll` take the full list of descriptors on every call, so the kernel scans all of them and copies the set back: O(n) per call even if one is ready, and `select` is capped at 1024 fds. `epoll` keeps the interest list inside the kernel (registered once with `epoll_ctl`) and keeps a ready list filled by callbacks when sockets change state, so `epoll_wait` costs O(number ready). With 50,000 mostly idle connections that difference is enormous.
+</QA>
+
+<QA q="What happens if you run a CPU-heavy function inside the Node.js event loop?">
+Everything on that process stalls. The single JavaScript thread cannot return to the poll phase, so no other requests are read, no timers fire and health checks time out. Latency for all users spikes by the duration of the computation. Fix by moving the work to `worker_threads`, a separate service or a queue, chunking it with `setImmediate`, and monitoring event loop delay.
+</QA>
+
+<QA q="Explain edge-triggered vs level-triggered epoll.">
+**Level-triggered** (default) reports a descriptor as ready on every `epoll_wait` call while data remains unread; it is forgiving. **Edge-triggered** reports only when the state changes (new data arrives), so if you read only part of the data you will not be told again and the connection can hang. With edge-triggered mode you must use non-blocking sockets and read or write until `EAGAIN`. It reduces wake-ups and is used by Nginx and high-performance servers.
+</QA>
+
+<QA q="What is io_uring and when would you use it over epoll?">
+io_uring is a Linux async I/O interface built on shared submission and completion rings. You queue many operations and reap results with few or no syscalls, and it supports regular files (which epoll cannot make non-blocking), networking, fsync and more. Use it for storage-heavy engines (databases, queues), high-IOPS NVMe workloads, or proxies where syscall overhead dominates. Prefer epoll when portability, maturity or security policy matter, since many hardened environments disable io_uring.
+</QA>
+
+<QA q="What was the C10K problem and how was it solved? What about C10M?">
+C10K (Dan Kegel, 1999) asked how to serve 10,000 concurrent connections on one machine when thread-per-connection servers ran out of memory and drowned in context switches. The answer was non-blocking sockets with scalable event notification (epoll, kqueue) and event-driven servers like Nginx. C10M (2013) pushed to 10 million and argued the kernel itself becomes the bottleneck, so you bypass it with DPDK or AF_XDP, user-space TCP stacks, core pinning and lock-free data structures.
+</QA>
+
+<QA q="How do goroutines give blocking-style code the scalability of an event loop?">
+Goroutines call ordinary blocking-looking functions, but the Go runtime sets sockets to non-blocking mode. When a read would block, the runtime registers the socket with its netpoller (epoll on Linux, kqueue on macOS), parks the goroutine and runs another on the same OS thread. When epoll reports readiness, the goroutine is made runnable again. So you get an event loop's efficiency with sequential code; Java virtual threads work the same way.
+</QA>
+
+<QA q="How do Nginx and Netty use multiple cores if their event loops are single-threaded?">
+They run **several loops**, typically one per core. Nginx forks a worker process per core, each with its own epoll loop, and uses `SO_REUSEPORT` so the kernel spreads new connections across workers. Netty runs an EventLoopGroup with about 2 × cores threads; each channel is pinned to one loop for its lifetime so handlers need no locking. Work is parallel across connections, sequential within one.
+</QA>
+
+<Callout type="key">
+Servers scale by **not dedicating a thread to waiting**. Readiness APIs (epoll, kqueue) power reactor-style event loops; completion APIs (io_uring, IOCP) power proactors. Run one loop per core, **never block the loop**, handle backpressure, and know that Go and Java virtual threads give you the same efficiency with blocking-style code.
+</Callout>

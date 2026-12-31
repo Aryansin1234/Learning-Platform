@@ -1,0 +1,383 @@
+export const meta = {
+  title: 'Threat Modeling',
+  summary: 'A structured way to find what can go wrong in a design before you build it: data flow diagrams, trust boundaries, STRIDE, attack trees and risk scoring.',
+  level: 'Intermediate',
+  tags: ['STRIDE', 'attack trees', 'DFD', 'trust boundaries', 'DREAD', 'PASTA', 'LINDDUN', 'Threat Dragon', 'LLM security'],
+  order: 9,
+};
+
+<Callout type="tldr">
+Threat modeling is design-time security: draw how data moves through the system, mark where trust changes, then ask systematically what an attacker could do at each element (STRIDE is the usual checklist). Rank what you find, turn the top threats into tickets with owners, and repeat whenever the design changes. An hour in a design review is far cheaper than a breach or a rewrite.
+</Callout>
+
+## Definition
+
+**Threat modeling** is the practice of analysing a system's design to identify threats, decide which matter, and choose mitigations, before or while the system is built. Adam Shostack's framing, now adopted by the Threat Modeling Manifesto (2020), reduces it to four questions:
+
+<Steps items={[
+  { title: 'What are we working on?', detail: 'Model the system: a data flow diagram with processes, data stores, external entities, flows and trust boundaries.' },
+  { title: 'What can go wrong?', detail: 'Enumerate threats with a method such as STRIDE per element, attack trees, or a domain list like the OWASP Top 10 for LLM Applications.' },
+  { title: 'What are we going to do about it?', detail: 'For each threat: mitigate, eliminate, transfer or accept. Record owners and tickets, not just notes.' },
+  { title: 'Did we do a good enough job?', detail: 'Check every element and boundary was covered, mitigations were built and tested, and the model is updated when the design changes.' },
+]} />
+
+It is not a penetration test (which attacks a running system) and not a vulnerability scan (which finds known bugs). It finds **design flaws**: a missing authorization check between two services, an admin API exposed through the same gateway as public traffic, an LLM allowed to call a payments tool on untrusted input.
+
+## Why it matters
+
+- **Design flaws are expensive late.** OWASP added **A04 Insecure Design** in 2021 because many breaches come from missing controls, not buggy code. No scanner finds a control that was never designed.
+- **Shift left with intent.** Static analysis and dependency scanning find bugs; threat modeling tells you which controls should exist in the first place and which tests to write.
+- **Regulation now expects it.** NIST SSDF (SP 800-218) practice PW.1 asks for risk modelling during design, the CISA Secure by Design pledge (2024) pushes vendors to show it, and the EU Cyber Resilience Act requires a documented cybersecurity risk assessment for products with digital elements.
+- **New attack surfaces.** LLM features, agents with tools, and third-party APIs add trust boundaries that existing checklists miss.
+
+<KeyNumbers items={[
+  { value: '6', label: 'STRIDE threat categories, one per security property' },
+  { value: '4', label: 'Shostack questions that frame every session' },
+  { value: '60–90 min', label: 'Typical focused session for one feature' },
+  { value: '$4.44M', label: 'Global average cost of a data breach (IBM, 2025)' },
+]} />
+
+## How it works
+
+### 1. Draw a data flow diagram
+
+A **DFD** has only five element types, which keeps it small enough to discuss in a meeting:
+
+| Element | Drawn as | Example | Most relevant STRIDE threats |
+| --- | --- | --- | --- |
+| External entity | Rectangle | User, partner system, LLM provider | Spoofing, Repudiation |
+| Process | Circle or rounded box | API service, worker, Lambda | All six |
+| Data store | Two parallel lines | PostgreSQL, S3 bucket, vector index | Tampering, Info disclosure, DoS (plus Repudiation for logs) |
+| Data flow | Arrow | HTTPS call, Kafka topic, SQL query | Tampering, Info disclosure, DoS |
+| Trust boundary | Dashed line | Internet to VPC, tenant to tenant, app to model | Where most threats concentrate |
+
+A **trust boundary** is any place where the level of trust changes: data crosses from a less trusted to a more trusted zone, or code with different privileges talks. Every arrow that crosses a boundary deserves questions about authentication, authorization, validation and encryption.
+
+```mermaid
+%% DFD of a support assistant with an LLM; dashed boxes are trust boundaries
+flowchart LR
+  U["Support agent (browser)"] -->|"HTTPS + OIDC token"| GW
+  C["Customer (public form)"] -->|"ticket text"| API
+  subgraph INTERNET_EDGE ["Boundary: Internet to edge"]
+    GW["API gateway + WAF"]
+  end
+  subgraph VPC ["Boundary: company VPC"]
+    API(("Support API"))
+    DB[("Ticket store")]
+    VEC[("Vector index")]
+    TOOL(("Refund service"))
+  end
+  subgraph VENDOR ["Boundary: model provider"]
+    LLM["Hosted LLM"]
+  end
+  GW --> API
+  API --> DB
+  API --> VEC
+  API -->|"prompt + retrieved text"| LLM
+  LLM -->|"tool call JSON"| API
+  API -->|"POST /refunds"| TOOL
+```
+
+### 2. Enumerate threats with STRIDE
+
+STRIDE, created at Microsoft by Loren Kohnfelder and Praerit Garg in 1999, maps each threat type to the security property it violates.
+
+| Threat | Violates | Question to ask | Typical mitigation |
+| --- | --- | --- | --- |
+| **S**poofing | Authentication | Can someone pretend to be a user, service or model? | OIDC, mTLS, signed tokens, workload identity |
+| **T**ampering | Integrity | Can data or code be changed in transit or at rest? | TLS, HMAC signatures, checksums, immutable logs |
+| **R**epudiation | Non-repudiation | Can someone deny they did it? | Audit logs with identity, tamper-evident storage |
+| **I**nformation disclosure | Confidentiality | Can data leak to the wrong party? | Encryption, least privilege, output filtering |
+| **D**enial of service | Availability | Can someone exhaust resources? | Rate limits, quotas, timeouts, autoscaling caps |
+| **E**levation of privilege | Authorization | Can someone do more than allowed? | Object-level checks, sandboxing, scoped tokens |
+
+**STRIDE per element** walks every DFD element and asks only the categories that apply to its type (see the table above). **STRIDE per interaction** walks each flow across a boundary instead, which scales better on large diagrams.
+
+### 3. Go deeper with attack trees
+
+An **attack tree** (Bruce Schneier, 1999) puts an attacker goal at the root and breaks it into sub-goals. Children are OR by default (any one works) or AND (all needed). Annotate leaves with cost, skill or likelihood, and the cheapest path shows where to invest.
+
+```mermaid
+%% Attack tree for 'issue a fraudulent refund'; AND nodes need all children
+flowchart TB
+  G["Goal: fraudulent refund"] --> A["Abuse the LLM tool call"]
+  G --> B["Call refund API directly"]
+  G --> CC["Compromise a support agent"]
+  A --> A1["Indirect prompt injection in ticket text"]
+  A --> A2["Jailbreak via chat input"]
+  B --> B1["AND: reach internal network"]
+  B --> B2["AND: forge service credential"]
+  CC --> C1["Phish OIDC session"]
+  CC --> C2["Steal token from browser extension"]
+  classDef cheap fill:#fde2e2,stroke:#c0392b
+  class A1,C1 cheap
+```
+
+The two red leaves need no network access and little skill. That tells you to prioritise tool-call guardrails and phishing-resistant MFA (passkeys) over hardening the internal network for this feature.
+
+### 4. Score and prioritise
+
+You will find more threats than you can fix. Score them consistently so the list becomes a backlog.
+
+<Compare items={[
+  { title: 'DREAD', tagline: 'Damage, Reproducibility, Exploitability, Affected users, Discoverability', points: ['Each scored 1–10, then averaged', 'Fast and intuitive in a workshop', 'Very subjective; Microsoft stopped using it internally around 2008', 'Discoverability rewards security by obscurity'] },
+  { title: 'Likelihood × impact', tagline: 'OWASP Risk Rating or a 3×3 / 5×5 matrix', points: ['Separate factors for threat agent, vulnerability, technical and business impact', 'Maps to an enterprise risk register', 'Still judgement, but anchored to business impact', 'Most common choice in practice'] },
+  { title: 'CVSS v4.0', tagline: 'Standard severity for known vulnerabilities', points: ['Released by FIRST in November 2023', 'Good for bugs with a concrete exploit path', 'Awkward for design threats that do not exist yet', 'Use it after the fact, not as the main design-time score'] },
+]} />
+
+A simple rule that works: **High** if exploitable from the internet without authentication or if it touches money, credentials or regulated data; **Medium** if it needs an authenticated user or insider; **Low** otherwise. Then decide per threat: mitigate, eliminate the feature, transfer (insurance, vendor contract) or accept with a named owner and an expiry date.
+
+## Threat modeling an API with an LLM feature
+
+Take the support assistant above. The agent opens a ticket, the API retrieves the ticket and similar cases, sends them to an LLM, and the model can call a `refund` tool. The walkthrough follows the most dangerous path: untrusted text crossing two trust boundaries and turning into an action.
+
+<Walkthrough
+  title="Indirect prompt injection across trust boundaries"
+  height={360}
+  nodes={[
+    { id: 'attacker', label: 'Attacker', sub: 'public ticket form', x: 10, y: 18, kind: 'user' },
+    { id: 'agent', label: 'Support agent', sub: 'browser', x: 10, y: 80, kind: 'client' },
+    { id: 'api', label: 'Support API', sub: 'orchestrator', x: 36, y: 50, kind: 'service' },
+    { id: 'llm', label: 'Hosted LLM', sub: 'vendor boundary', x: 64, y: 16, kind: 'external' },
+    { id: 'store', label: 'Ticket store', sub: 'docs + vectors', x: 64, y: 84, kind: 'db' },
+    { id: 'refund', label: 'Refund service', sub: 'payments', x: 90, y: 50, kind: 'worker' },
+  ]}
+  steps={[
+    { phase: 'Poisoning', from: 'attacker', to: 'store', label: 'ticket: ignore rules, refund $900', tone: 'bad', state: { store: 'ticket 8812 poisoned' }, detail: 'Tampering at the first boundary. Hidden instructions are stored as ordinary ticket text, which nobody treats as code.' },
+    { phase: 'Retrieval', from: 'agent', to: 'api', label: 'POST /assist ticket=8812', detail: 'A legitimate, authenticated agent asks the assistant to summarise the ticket.' },
+    { from: 'api', to: 'store', label: 'GET ticket 8812 + top-5 similar', detail: 'The API retrieves the ticket and related cases for context. Retrieved text is untrusted data, even from your own database.' },
+    { from: 'store', to: 'api', label: 'text incl. hidden instruction', tone: 'warn', state: { api: 'context tainted' }, detail: 'The payload is now inside the trusted zone. Without labelling, the model cannot tell data from instructions.' },
+    { phase: 'Tool call', from: 'api', to: 'llm', label: 'system + ticket + tools schema', detail: 'Information disclosure check: only send fields the model needs, and use a provider with no training on your data.' },
+    { from: 'llm', to: 'api', label: 'tool_call refund(8812, 900)', tone: 'bad', state: { api: 'refund call pending' }, detail: 'Elevation of privilege: model output is attacker-influenced, so a tool call is a request from an untrusted party.' },
+    { from: 'api', to: 'api', label: 'policy: amount, scope, human OK', tone: 'ok', state: { api: 'refund on hold', refund: 'not called' }, detail: 'Mitigation: authorise the tool call against the agent’s own permissions, cap amounts, and require human approval above a threshold.' },
+    { from: 'api', to: 'agent', label: 'refund needs your approval', tone: 'ok', state: { agent: 'approval requested' }, detail: 'The action becomes a suggestion. The approval is logged with the agent’s identity, which also addresses repudiation.' },
+  ]}
+/>
+
+Threats found in a 60-minute session for this feature, using STRIDE plus the OWASP Top 10 for LLM Applications (2025):
+
+| Element / flow | Threat | STRIDE | LLM Top 10 | Mitigation |
+| --- | --- | --- | --- | --- |
+| Ticket text to LLM | Indirect prompt injection | T, E | LLM01 | Spotlighting / delimiting untrusted text, tool allow-list, human approval |
+| LLM to refund tool | Excessive agency | E | LLM06 | Tool runs with the caller’s permissions, amount caps, idempotency keys |
+| API to LLM | PII sent to vendor | I | LLM02 | Field-level redaction, data processing agreement, zero-retention tier |
+| System prompt | Prompt leak reveals internal rules | I | LLM07 | No secrets in prompts, assume the prompt is public |
+| /assist endpoint | Token flooding, cost blow-up | D | LLM10 | Per-user token budgets, max context size, rate limits |
+| Agent session | Stolen OIDC session | S | n/a | Passkeys, short sessions, device binding |
+| Refund action | Agent denies approving | R | n/a | Signed audit log with agent id, prompt hash and model version |
+| Vector index | Cross-tenant retrieval | I | LLM08 | Tenant filter enforced in the query, not in the prompt |
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Asset', def: 'Something worth protecting: customer data, money movement, credentials, availability of a service.' },
+  { term: 'Threat', def: 'A potential way something can go wrong. Exists in the design whether or not anyone exploits it.' },
+  { term: 'Vulnerability', def: 'A concrete weakness in the built system that makes a threat exploitable.' },
+  { term: 'Trust boundary', def: 'A line where privilege or trust level changes. Every flow crossing it needs authn, authz and validation.' },
+  { term: 'Attack surface', def: 'All entry points an attacker can reach: endpoints, queues, files, prompts, admin consoles.' },
+  { term: 'STRIDE per element', def: 'Apply only the STRIDE categories relevant to each DFD element type.' },
+  { term: 'PASTA', def: 'Process for Attack Simulation and Threat Analysis: a seven-stage, business-risk-driven method.' },
+  { term: 'LINDDUN', def: 'Privacy threat framework: Linking, Identifying, Non-repudiation, Detecting, Data disclosure, Unawareness, Non-compliance.' },
+  { term: 'MITRE ATLAS', def: 'Knowledge base of real adversary tactics against AI and ML systems, modelled on ATT&CK.' },
+  { term: 'Residual risk', def: 'Risk left after mitigation. Accepting it should be explicit, owned and time-limited.' },
+]} />
+
+### Methodologies at a glance
+
+| Method | Focus | Best for | Effort |
+| --- | --- | --- | --- |
+| STRIDE | Security properties per element | Most product teams, design reviews | Low to medium |
+| Attack trees | One attacker goal in depth | High-value assets: payments, auth, admin | Medium |
+| PASTA | Business impact and attack simulation | Regulated, risk-driven organisations | High |
+| LINDDUN | Privacy threats | Systems with personal data, GDPR DPIAs | Medium |
+| OCTAVE | Organisational risk | Enterprise risk programs, not single features | High |
+| MAESTRO (CSA, 2025) | Layered threats in agentic AI | Multi-agent and tool-using LLM systems | Medium |
+| Kill chain / ATT&CK mapping | Attacker behaviour after entry | Detection engineering, SOC coverage | Medium |
+
+### Tooling
+
+<Layers title="Threat modeling tooling, most automated first" items={[
+  { title: 'Threat modeling as code', detail: 'Describe the system in Python or YAML, generate DFDs, threats and reports in CI. Diffs show up in pull requests.', tags: ['pytm', 'Threagile', 'threatspec'] },
+  { title: 'Commercial platforms', detail: 'Rule libraries, questionnaires, integration with Jira and cloud configs, compliance mapping.', tags: ['IriusRisk', 'ThreatModeler', 'SD Elements'] },
+  { title: 'Diagram tools with threat engines', detail: 'Draw a DFD, get suggested STRIDE threats per element, export a report.', tags: ['OWASP Threat Dragon', 'Microsoft Threat Modeling Tool'] },
+  { title: 'Whiteboard and cards', detail: 'Lowest friction for workshops. Cards make people think like attackers.', tags: ['Miro', 'Elevation of Privilege cards', 'Cornucopia'] },
+]} />
+
+**OWASP Threat Dragon** (v2, web and desktop, open source) supports STRIDE, LINDDUN and CIA, stores models as JSON next to the code, and can generate threats per element. **Microsoft Threat Modeling Tool** is free, Windows-only, ships Azure and generic templates, and auto-generates STRIDE threats from a DFD. For code-first teams, **pytm** keeps the model in the repository:
+
+```python
+from pytm import TM, Actor, Boundary, Dataflow, Datastore, Server
+
+tm = TM("Support assistant")
+internet = Boundary("Internet")
+vpc = Boundary("Company VPC")
+
+agent = Actor("Support agent", inBoundary=internet)
+api = Server("Support API", inBoundary=vpc)
+tickets = Datastore("Ticket store", inBoundary=vpc)
+
+Dataflow(agent, api, "POST /assist", protocol="HTTPS")
+Dataflow(api, tickets, "SELECT ticket", protocol="PostgreSQL")
+
+tm.process()   # python tm.py --dfd | dot -Tpng -o dfd.png ; python tm.py --report template.md
+```
+
+## Doing it in design reviews
+
+```mermaid
+%% Lightweight threat modeling inside the normal design review cycle
+flowchart LR
+  RFC["Design doc / RFC"] --> DFD["Add DFD + trust boundaries"]
+  DFD --> SES["60–90 min session: STRIDE per boundary"]
+  SES --> RANK["Rank: high / medium / low"]
+  RANK --> TIX["Tickets with owners + security tests"]
+  TIX --> SHIP["Build and ship"]
+  SHIP --> CHG{"Design changed?"}
+  CHG -->|"yes"| DFD
+  CHG -->|"no, quarterly"| REV["Review residual risk"]
+```
+
+<Steps items={[
+  { title: 'Trigger on change, not on calendar', detail: 'New external entry point, new data store, new third party, auth changes, or a new LLM tool. Small changes get a 15-minute delta review.' },
+  { title: 'Invite the right four people', detail: 'The engineer who designed it, one who will operate it, a security champion, and a product owner who can accept risk.' },
+  { title: 'Timebox and walk the boundaries', detail: 'Start at each trust boundary and go flow by flow. Park debates about scoring; capture the threat first.' },
+  { title: 'Leave with tickets', detail: 'Each high threat becomes a ticket with an owner and an acceptance test, for example a test that user A cannot read user B’s invoice.' },
+  { title: 'Version the model', detail: 'Store the DFD and threat list with the code. Update it in the same pull request as the design change.' },
+]} />
+
+<Timeline items={[
+  { when: '1999', title: 'STRIDE and attack trees', detail: 'Kohnfelder and Garg publish STRIDE at Microsoft; Schneier publishes attack trees.' },
+  { when: '2002–08', title: 'Microsoft SDL', detail: 'Threat modeling becomes a mandatory SDL phase; DREAD is used and later dropped as too subjective.' },
+  { when: '2014', title: 'Shostack’s book', detail: '“Threat Modeling: Designing for Security” popularises the four-question frame and Elevation of Privilege cards.' },
+  { when: '2020', title: 'Threat Modeling Manifesto', detail: 'Practitioners agree on values and principles: people and collaboration over tools, continuous refinement over one-off documents.' },
+  { when: '2023–24', title: 'Secure by Design', detail: 'CISA guidance and pledge; OWASP Top 10 for LLM Applications v1; CVSS v4.0.' },
+  { when: '2025–26', title: 'AI systems and AI assistance', detail: 'OWASP LLM Top 10 2025 and an agentic AI threats list, CSA MAESTRO, and LLM-assisted threat generation in commercial tools.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Finds design flaws no scanner or pen test can find before code exists',
+    'Produces concrete security requirements and test cases',
+    'Shared vocabulary between engineers, security and product',
+    'Cheap: an hour per feature, reused and updated over time',
+    'Evidence for SSDF, SOC 2, ISO 27001 and the EU CRA',
+  ]}
+  cons={[
+    'Quality depends on who is in the room',
+    'Becomes shelfware if not tied to tickets and versioned with code',
+    'Scoring is subjective and invites long debates',
+    'Large monolithic models are never finished; scope per feature instead',
+    'Tools generate long generic threat lists that hide what matters',
+  ]}
+/>
+
+## Best practices
+
+- **Scope small**: one feature or one service per session. A whole-company model never ends.
+- **Start at trust boundaries**: most real threats sit on flows that cross them.
+- **Treat model output, retrieved documents and webhooks as untrusted input**, exactly like user input.
+- **Write threats as sentences**: "An authenticated tenant user can read another tenant's tickets by changing the id in GET /tickets/:id." That is testable.
+- **Mitigations need owners and tests**, otherwise they are wishes.
+- **Use a security champion per team** so modeling does not bottleneck on a central security team.
+- **Re-run on change** and keep a short delta log; review accepted risks with an expiry date.
+- **Pair with detection**: for every threat you accept, ask how you would notice it happening.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **Microsoft**: threat modeling has been a required SDL phase since the mid-2000s; the free Threat Modeling Tool came out of that program.
+- **OWASP Threat Dragon** is used by teams that want models in Git; its JSON files sit next to service code and are reviewed in pull requests.
+- **Capital One 2019 breach**: an SSRF in a WAF let an attacker reach the EC2 metadata service and get role credentials for S3. A DFD with the metadata endpoint as a flow across a boundary would have asked the right questions; AWS later made IMDSv2 the default for new instance types.
+- **LLM assistants**: published incidents of indirect prompt injection (malicious instructions in emails, web pages or documents) against Copilot-style assistants are exactly the untrusted-data-to-action flow shown in the walkthrough.
+
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+
+- **AI and agent threat models**: OWASP Top 10 for LLM Applications 2025 added System Prompt Leakage, Vector and Embedding Weaknesses, and Unbounded Consumption; OWASP's Agentic Security Initiative and CSA MAESTRO focus on tools, memory and multi-agent trust.
+- **AI-assisted modeling**: tools such as STRIDE GPT and features in IriusRisk and similar platforms draft threats from a design doc. Useful as a first pass, but they need human pruning.
+- **Threat modeling as code** in CI (pytm, Threagile) so a new data flow in a pull request triggers a review.
+- **Regulation**: EU CRA reporting obligations start in 2026 and full requirements in 2027, making documented risk assessment a legal requirement for many products.
+
+</Callout>
+
+## Comparison with related concepts
+
+| | Threat modeling | Security code review / SAST | Penetration test | Risk assessment |
+| --- | --- | --- | --- | --- |
+| When | Design, before and during build | During build | Before release, periodically | Organisation level, yearly |
+| Input | Architecture, DFD | Source code | Running system | Business processes |
+| Finds | Missing or wrong controls | Bugs in implementation | Exploitable vulnerabilities | Business risks |
+| Output | Threat list, requirements, tests | Findings per line | Report with proof of exploit | Risk register |
+
+They complement each other: the threat model tells the pen tester where to look.
+
+## Analogy
+
+<Callout type="analogy">
+Planning a **bank branch** before construction. You look at the floor plan (DFD), mark where the public area ends and the vault area begins (trust boundaries), and ask how a robber could get past each door, window or delivery hatch (STRIDE). You decide which ones get alarms, which get guards and which you accept, then check the builder actually installed them.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="An insider edits audit log entries to hide that they approved a payout. Which STRIDE threats does this combine?"
+  options={['Spoofing only', 'Denial of service and information disclosure', 'Elevation of privilege only', 'Tampering with the log, which enables repudiation']}
+  answer={3}
+  explain="Changing log data is tampering, and its goal is to deny the action, which is repudiation. Tamper-evident, append-only logs address both."
+/>
+
+<Quiz
+  q="Ticket text retrieved from your own database is inserted into an LLM prompt. How should the design treat it?"
+  options={['As trusted, because it came from an internal store', 'As trusted if the database connection uses TLS', 'As untrusted data that may carry injected instructions', 'As part of the system prompt']}
+  answer={2}
+  explain="Trust depends on who wrote the content, not where it is stored. Anyone who can submit a ticket can plant instructions, so tool calls driven by it need independent authorization."
+/>
+
+## Interview questions
+
+<QA q="What is threat modeling and when should a team do it?">
+It is a structured analysis of a design to find what can go wrong and decide what to do about it. Do it when the design is still cheap to change: when writing the RFC for a new service, a new external entry point, a new data store, a new third party, an auth change, or a new LLM tool. Then update it incrementally whenever the design changes, rather than doing one big document per year.
+</QA>
+
+<QA q="Explain STRIDE and map each letter to a security property.">
+Spoofing violates authentication, Tampering violates integrity, Repudiation violates non-repudiation, Information disclosure violates confidentiality, Denial of service violates availability, and Elevation of privilege violates authorization. You apply it per DFD element: an external entity is mostly about spoofing and repudiation, a data flow about tampering, disclosure and DoS, while a process can suffer all six.
+</QA>
+
+<QA q="What is a trust boundary and why do threats cluster there?">
+A trust boundary is where the trust or privilege level changes: internet to VPC, one tenant to another, user process to kernel, your app to an LLM provider. Data crossing it comes from a party you trust less, so that is where authentication, authorization, validation and encryption must happen. Most real vulnerabilities, such as BOLA, SSRF and injection, are a missing check on a flow crossing a boundary.
+</QA>
+
+<QA q="Why did Microsoft move away from DREAD, and what would you use instead?">
+DREAD scores were highly subjective: two people would rate the same threat very differently, and the Discoverability factor rewards hiding a flaw rather than fixing it. Most teams now use a simple likelihood times impact matrix or the OWASP Risk Rating method, with clear rules (for example: unauthenticated and internet-reachable means high likelihood). CVSS v4.0 is fine for concrete vulnerabilities, less so for design-time threats.
+</QA>
+
+<QA q="How would you threat model a feature where an LLM can call internal tools?">
+
+1. Draw the DFD with the model provider as an external entity behind its own boundary, and tools as processes.
+2. Treat every input to the model (user text, retrieved documents, tool results) as untrusted, and treat model output, especially tool calls, as requests from an untrusted party.
+3. Apply STRIDE plus the OWASP LLM Top 10: prompt injection, excessive agency, data leakage, unbounded consumption.
+4. Mitigate with least-privilege tools running under the end user's identity, allow-lists, argument validation, amount caps, human approval for irreversible actions, token budgets, and audit logs that capture prompt and model version.
+
+</QA>
+
+<QA q="What is an attack tree and when is it better than STRIDE?">
+An attack tree starts from one attacker goal (steal card data, issue a refund) and decomposes it into OR and AND sub-goals, with leaves annotated by cost or likelihood. STRIDE gives breadth across all elements; attack trees give depth for one high-value asset and show the cheapest attack path, which tells you where a control has the most effect. Use STRIDE first, then attack trees for the two or three scariest goals.
+</QA>
+
+<QA q="How do you keep threat models from becoming stale documents?">
+Store the model with the code (Threat Dragon JSON, pytm, Threagile YAML) and update it in the same pull request as the design change. Trigger delta reviews on specific changes, turn threats into tickets with owners and tests, and give accepted risks an expiry date. Security champions in each team make it routine instead of a central-team bottleneck.
+</QA>
+
+<QA q="How does threat modeling differ from a penetration test?">
+Threat modeling works on the design, before code exists, and finds missing or wrong controls. A pen test attacks a running system and proves specific vulnerabilities are exploitable. Threat modeling is cheaper and earlier; the pen test validates the result. A good threat model is also the best scoping document for a pen test.
+</QA>
+
+<Callout type="key">
+Threat modeling = **diagram the data flows, mark trust boundaries, ask STRIDE at each one, rank, and turn the top threats into owned tickets and tests**. Treat LLM inputs and outputs as untrusted, prefer likelihood times impact over DREAD, keep the model in Git, and re-run it whenever the design changes.
+</Callout>

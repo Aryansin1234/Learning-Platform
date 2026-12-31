@@ -319,15 +319,15 @@ stateDiagram-v2
     { id: 'route', label: 'Routing shard', sub: 'CRP overlay', x: 70, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'phone', to: 'ingest', label: 'batch of 5 GPS points', detail: 'Phones ahead of our driver send batched points. The ingest tier strips identity and validates timestamps and accuracy.' },
+    { phase: 'Ingest', from: 'phone', to: 'ingest', label: 'batch of 5 GPS points', detail: 'Phones ahead of our driver send batched points. The ingest tier strips identity and validates timestamps and accuracy.' },
     { from: 'ingest', to: 'kafka', label: 'append, key = cell', detail: 'Keying by geographic cell means one consumer partition sees all points for that stretch of motorway.' },
-    { from: 'kafka', to: 'agg', label: 'consume', detail: 'The map matcher snaps points to road segments. The aggregator sees speeds on segment 88213 drop from 105 to 12 km per hour within two minutes.' },
-    { from: 'agg', to: 'speeds', label: 'segment 88213: 12 km/h', tone: 'warn', detail: 'With enough samples and an incident report, the new speed is published with high confidence. Affected overlay cells are re-customised.' },
-    { from: 'phone', to: 'nav', label: 'progress ping', detail: 'Our driver is still 6 km before the slowdown. The navigation service loads the session and re-evaluates the remaining route.' },
+    { phase: 'Aggregate', from: 'kafka', to: 'agg', label: 'consume', state: { agg: '88213: 105 → 12 km/h' }, detail: 'The map matcher snaps points to road segments. The aggregator sees speeds on segment 88213 drop from 105 to 12 km per hour within two minutes.' },
+    { from: 'agg', to: 'speeds', label: 'segment 88213: 12 km/h', tone: 'warn', state: { speeds: '88213 = 12 km/h' }, detail: 'With enough samples and an incident report, the new speed is published with high confidence. Affected overlay cells are re-customised.' },
+    { phase: 'Reroute', from: 'phone', to: 'nav', label: 'progress ping', state: { nav: '6 km before slowdown' }, detail: 'Our driver is still 6 km before the slowdown. The navigation service loads the session and re-evaluates the remaining route.' },
     { from: 'nav', to: 'route', label: 'route(current pos, heading)', detail: 'The query starts from the current position and heading so it never suggests an immediate U-turn.' },
     { from: 'route', to: 'speeds', label: 'read new weights', detail: 'The routing shard already has refreshed cell weights. The old route now costs 18 minutes more than an alternative via the next exit.' },
-    { from: 'route', to: 'nav', label: 'alt route saves 14 min', tone: 'ok', detail: 'The saving is above the hysteresis threshold, so it is worth interrupting the driver.' },
-    { from: 'nav', to: 'phone', label: 'push reroute + new ETA', tone: 'ok', detail: 'The client receives the new polyline and instructions, announces the change by voice and continues tracking on device.' },
+    { from: 'route', to: 'nav', label: 'alt route saves 14 min', tone: 'ok', state: { nav: 'reroute approved' }, detail: 'The saving is above the hysteresis threshold, so it is worth interrupting the driver.' },
+    { from: 'nav', to: 'phone', label: 'push reroute + new ETA', tone: 'ok', state: { phone: 'new route + ETA' }, detail: 'The client receives the new polyline and instructions, announces the change by voice and continues tracking on device.' },
   ]}
 />
 
@@ -446,6 +446,22 @@ flowchart LR
 <Callout type="analogy">
 A **national road atlas, a taxi radio and an experienced driver**. The atlas pages (tiles) are printed in advance at several zoom levels and handed out everywhere. The experienced driver knows the motorways by heart and only thinks about small streets near the start and end (contraction hierarchies). The taxi radio (location pings) tells everyone where traffic is jammed, so the driver adjusts the plan mid-journey (rerouting), and if the radio goes silent the driver still has the atlas in the glovebox (offline maps).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="10 million phones are navigating and each sends one batched GPS upload every 5 seconds. Roughly what request rate must the ingest tier absorb?"
+  options={['About 2 million per second', 'About 200,000 per second', 'About 20 million per second', 'About 50 million per second']}
+  answer={0}
+  explain="10M / 5 s is 2M requests per second. Batching 5 points per request is what keeps it at 2M instead of 10M."
+/>
+
+<Quiz
+  q="Why are GPS pings keyed by geographic cell in Kafka instead of by device id?"
+  options={['Device ids are personal data and cannot be used as keys', 'Cell keys compress better', 'So one consumer sees all points on a stretch of road and can compute segment speeds without a shuffle', 'Kafka cannot partition on strings']}
+  answer={2}
+  explain="Traffic speed is an aggregate per road segment. Co-locating all pings for an area on one partition makes that aggregation local and cheap."
+/>
 
 ## Interview questions
 

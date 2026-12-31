@@ -346,13 +346,13 @@ The home timeline is reported at Meta, X, LinkedIn and Instagram in some form. S
     { id: 'posts', label: 'Post store', sub: 'hydrate bodies', x: 93, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'gw', label: 'GET /feed', detail: 'The client asks for the first page with a cursor. The gateway authenticates the user and applies a per-user rate limit.' },
-    { from: 'gw', to: 'tl', label: 'feed for user 42', detail: 'The timeline service is stateless and horizontally scaled.' },
-    { from: 'tl', to: 'cache', label: 'LRANGE timeline:42', tone: 'ok', detail: 'Post ids pushed by fan-out on write for normal accounts the user follows. This is a single fast read.' },
-    { from: 'tl', to: 'celeb', label: 'recent posts of followed celebrities', tone: 'warn', detail: 'Accounts with huge follower counts are not fanned out, because one post would mean millions of writes. Their recent posts are pulled and merged at read time.' },
-    { from: 'tl', to: 'rank', label: 'score candidates', detail: 'The merged candidate list is scored by a ranking model using engagement features. Chronological feeds skip this step.' },
-    { from: 'tl', to: 'posts', label: 'multi-get bodies', detail: 'Ids are hydrated into full posts from a cache in front of the post store, with author and media URLs.' },
-    { from: 'tl', to: 'app', label: '20 items and next cursor', tone: 'ok', detail: 'The page returns with a cursor. Media loads separately from the CDN.' },
+    { phase: 'Request', from: 'app', to: 'gw', label: 'GET /feed', ms: 40, detail: 'The client asks for the first page with a cursor. The gateway authenticates the user and applies a per-user rate limit.' },
+    { from: 'gw', to: 'tl', label: 'feed for user 42', ms: 1, detail: 'The timeline service is stateless and horizontally scaled.' },
+    { phase: 'Gather', from: 'tl', to: 'cache', label: 'LRANGE timeline:42', tone: 'ok', ms: 2, state: { tl: 'fan-out ids loaded' }, detail: 'Post ids pushed by fan-out on write for normal accounts the user follows. This is a single fast read.' },
+    { from: 'tl', to: 'celeb', label: 'recent posts of followed celebrities', tone: 'warn', ms: 5, state: { tl: '+ celebrity posts' }, detail: 'Accounts with huge follower counts are not fanned out, because one post would mean millions of writes. Their recent posts are pulled and merged at read time.' },
+    { phase: 'Rank and hydrate', from: 'tl', to: 'rank', label: 'score candidates', ms: 20, state: { rank: 'candidates scored' }, detail: 'The merged candidate list is scored by a ranking model using engagement features. Chronological feeds skip this step.' },
+    { from: 'tl', to: 'posts', label: 'multi-get bodies', ms: 5, detail: 'Ids are hydrated into full posts from a cache in front of the post store, with author and media URLs.' },
+    { from: 'tl', to: 'app', label: '20 items and next cursor', tone: 'ok', ms: 40, state: { app: '20 items + cursor' }, detail: 'The page returns with a cursor. Media loads separately from the CDN.' },
   ]}
 />
 
@@ -533,3 +533,19 @@ Requirements: charge, refund, never double-charge, auditable, integrate with ext
 <Callout type="key">
 Companies ask problems close to their own products, but nearly all of them reduce to about 25 core designs across six themes. Master the building blocks, practise the core problems timed and out loud, use the company sections to predict the deep dive, and never rely on memorised answers: interviewers change one constraint to see whether you can reason.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An account with 50 million followers posts. Why does a hybrid feed design not fan this post out on write?"
+  options={['One post would trigger 50 million timeline writes, so pulling celebrity posts at read time is cheaper', 'Redis lists cannot hold more than a million entries', 'Celebrity posts are never ranked', 'Fan-out on write breaks cursor pagination']}
+  answer={0}
+  explain="Write amplification for huge accounts is extreme and delays delivery. Merging a small set of celebrity posts at read time keeps writes bounded while normal accounts still get cheap precomputed timelines."
+/>
+
+<Quiz
+  q="A URL shortener uses 7-character base62 codes. Roughly how many distinct codes does that allow?"
+  options={['About 3.5 million', 'About 62 million', 'About 3.5 trillion', 'About 3.5 billion']}
+  answer={2}
+  explain="62 to the power of 7 is about 3.5 × 10^12, which covers billions of new links per year for centuries."
+/>

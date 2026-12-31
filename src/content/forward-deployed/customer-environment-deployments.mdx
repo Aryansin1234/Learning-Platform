@@ -371,14 +371,14 @@ When something breaks inside a customer's environment, you need access, and they
     { id: 'log', label: 'Audit trail', sub: 'customer SIEM', x: 60, y: 85, kind: 'db' },
   ]}
   steps={[
-    { from: 'eng', to: 'tkt', label: 'request read-only access, 2h, incident INC-2291', detail: 'The engineer has no standing access. The request names the incident, the scope (read-only, product namespace only) and the duration.' },
+    { phase: 'Request', from: 'eng', to: 'tkt', label: 'request read-only access, 2h, incident INC-2291', state: { tkt: 'INC-2291 pending' }, detail: 'The engineer has no standing access. The request names the incident, the scope (read-only, product namespace only) and the duration.' },
     { from: 'tkt', to: 'cust', label: 'approval request', detail: 'The customer admin gets a notification with the reason and scope. Some customers require two approvers or approval only during business hours.' },
-    { from: 'cust', to: 'tkt', label: 'approved', tone: 'ok', detail: 'The approval is recorded on both sides. Without it nothing happens, which is the point.' },
-    { from: 'tkt', to: 'iam', label: 'enable trust for session, expiry 2h', detail: 'A time-bound policy lets the vendor engineer assume a read-only role scoped to the product resources.' },
-    { from: 'eng', to: 'k8s', label: 'kubectl get pods, logs via bastion', detail: 'Commands go through a recorded session. The engineer finds the ingestion worker crash-looping on an expired certificate in the customer CA bundle.' },
-    { from: 'k8s', to: 'log', label: 'session and commands logged', detail: 'Every API call lands in the customer audit trail and SIEM, tagged with the engineer identity and incident ID.' },
-    { from: 'eng', to: 'cust', label: 'fix requires write: rotate CA secret', tone: 'warn', detail: 'Write access is a separate approval. Often the customer applies the fix themselves while the vendor engineer guides them.' },
-    { from: 'iam', to: 'eng', label: 'access expires automatically', tone: 'ok', detail: 'At the end of the window the credential stops working. A summary of actions goes into the incident report for the customer security team.' },
+    { from: 'cust', to: 'tkt', label: 'approved', tone: 'ok', state: { tkt: 'approved, read-only 2h' }, detail: 'The approval is recorded on both sides. Without it nothing happens, which is the point.' },
+    { phase: 'Access', from: 'tkt', to: 'iam', label: 'enable trust for session, expiry 2h', state: { iam: 'trust on, expires 2h' }, detail: 'A time-bound policy lets the vendor engineer assume a read-only role scoped to the product resources.' },
+    { phase: 'Diagnosis', from: 'eng', to: 'k8s', label: 'kubectl get pods, logs via bastion', state: { k8s: 'CA cert expired' }, detail: 'Commands go through a recorded session. The engineer finds the ingestion worker crash-looping on an expired certificate in the customer CA bundle.' },
+    { from: 'k8s', to: 'log', label: 'session and commands logged', state: { log: 'session recorded' }, detail: 'Every API call lands in the customer audit trail and SIEM, tagged with the engineer identity and incident ID.' },
+    { phase: 'Close-out', from: 'eng', to: 'cust', label: 'fix requires write: rotate CA secret', tone: 'warn', detail: 'Write access is a separate approval. Often the customer applies the fix themselves while the vendor engineer guides them.' },
+    { from: 'iam', to: 'eng', label: 'access expires automatically', tone: 'ok', state: { iam: 'trust revoked', tkt: 'closed' }, detail: 'At the end of the window the credential stops working. A summary of actions goes into the incident report for the customer security team.' },
   ]}
 />
 
@@ -482,6 +482,22 @@ These are typical planning values from practice, not standards.
 <Callout type="analogy">
 Multi-tenant SaaS is a **hotel**: you run the building and guests share it. Single-tenant is a **private villa you manage**. BYOC is being a **contractor who maintains equipment in the client's own building**: you bring the machines, but they own the keys, decide when you visit, and a security guard escorts you (break-glass). Air-gapped is **servicing equipment inside a secure facility**: you hand over parts at the gate, they install them, and you never see the room. Each step gives the client more control and makes your job harder.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A customer allows zero inbound connections into its VPC, but you still need to ship updates and receive health telemetry. Which pattern fits?"
+  options={['Open one port for a vendor-hosted SSH bastion', 'Peer your VPC into theirs so you can reach the cluster directly', 'Ask the customer to email log files every week', 'An in-VPC agent that makes outbound-only TLS calls to your control plane to pull updates and send allow-listed telemetry']}
+  answer={3}
+  explain="Outbound-only agents respect the no-inbound rule while keeping updates and telemetry flowing, and the customer can see and restrict exactly what leaves."
+/>
+
+<Quiz
+  q="Your policy supports N-2 versions. A customer on N-4 hits a bug that was fixed in N-1. What is the best response?"
+  options={['Backport the fix to N-4 and keep maintaining that branch indefinitely', 'Help them upgrade to a supported version using the documented path and preflight checks, with a time-boxed exception if needed', 'Send them an untracked one-off patched build', 'Refuse all support until they upgrade on their own']}
+  answer={1}
+  explain="Supporting every old version does not scale across hundreds of installs. Guided upgrades with preflight checks fix the issue and bring them back into policy."
+/>
 
 ## Interview questions
 

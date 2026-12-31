@@ -284,14 +284,14 @@ Most interactive calls stream tokens with **Server-Sent Events** or a similar ch
     { id: 'usage', label: 'Usage store', sub: 'cost by tenant', x: 94, y: 50, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'gw', label: 'chat-default, tenant t-42, stream', detail: 'The app calls a logical model name with an OpenAI-compatible request. The gateway validates the virtual key and finds its policy: allowed models, budget, logging rules.' },
-    { from: 'gw', to: 'redis', label: 'reserve 3.2k in + 1k max out', tone: 'ok', detail: 'Input tokens are estimated with the tokenizer, and input plus max_tokens is reserved from the tenant bucket for this model. The tenant has room, so the call proceeds.' },
-    { from: 'gw', to: 'gw', label: 'redact email and card number', detail: 'PII patterns are masked before the prompt is logged. The tenant policy also requires masking before sending upstream, so placeholders replace the values.' },
-    { from: 'gw', to: 'cache', label: 'semantic lookup: miss', detail: 'The question is personalised, below the similarity threshold of any cached entry for this tenant, so the request goes upstream.' },
-    { from: 'gw', to: 'pa', label: 'forward, request times out', tone: 'bad', detail: 'Provider A returns no first byte within the 8 second time-to-first-token budget. Nothing has been streamed to the client yet, so failover is safe.' },
-    { from: 'gw', to: 'pb', label: 'failover, translated request', tone: 'warn', detail: 'The router picks the next target in the fallback chain, translating the tool schema to Provider B format. The circuit breaker records the failure for Provider A.' },
-    { from: 'pb', to: 'app', label: 'SSE tokens relayed live', tone: 'ok', detail: 'Chunks are flushed as they arrive with buffering disabled. If the client disconnects, the gateway cancels the upstream call.' },
-    { from: 'gw', to: 'usage', label: 'log 3.2k in, 640 out, cost', detail: 'Actual usage reconciles the reservation and refunds 360 unused tokens. Cost is recorded with tenant, app, feature, run ID and the fact that a fallback served it.' },
+    { phase: 'Admit', from: 'app', to: 'gw', label: 'chat-default, tenant t-42, stream', ms: 5, detail: 'The app calls a logical model name with an OpenAI-compatible request. The gateway validates the virtual key and finds its policy: allowed models, budget, logging rules.' },
+    { from: 'gw', to: 'redis', label: 'reserve 3.2k in + 1k max out', tone: 'ok', ms: 2, state: { redis: 't-42: 4.2k reserved' }, detail: 'Input tokens are estimated with the tokenizer, and input plus max_tokens is reserved from the tenant bucket for this model. The tenant has room, so the call proceeds.' },
+    { from: 'gw', to: 'gw', label: 'redact email and card number', ms: 1, state: { gw: 'PII masked' }, detail: 'PII patterns are masked before the prompt is logged. The tenant policy also requires masking before sending upstream, so placeholders replace the values.' },
+    { from: 'gw', to: 'cache', label: 'semantic lookup: miss', ms: 15, state: { cache: 'miss' }, detail: 'The question is personalised, below the similarity threshold of any cached entry for this tenant, so the request goes upstream.' },
+    { phase: 'Upstream', from: 'gw', to: 'pa', label: 'forward, request times out', tone: 'bad', ms: 8000, state: { pa: 'timeout, breaker +1' }, detail: 'Provider A returns no first byte within the 8 second time-to-first-token budget. Nothing has been streamed to the client yet, so failover is safe.' },
+    { from: 'gw', to: 'pb', label: 'failover, translated request', tone: 'warn', ms: 450, state: { pb: 'serving' }, detail: 'The router picks the next target in the fallback chain, translating the tool schema to Provider B format. The circuit breaker records the failure for Provider A.' },
+    { from: 'pb', to: 'app', label: 'SSE tokens relayed live', tone: 'ok', ms: 1500, detail: 'Chunks are flushed as they arrive with buffering disabled. If the client disconnects, the gateway cancels the upstream call.' },
+    { phase: 'Account', from: 'gw', to: 'usage', label: 'log 3.2k in, 640 out, cost', ms: 3, state: { redis: '360 refunded', usage: 'cost via fallback' }, detail: 'Actual usage reconciles the reservation and refunds 360 unused tokens. Cost is recorded with tenant, app, feature, run ID and the fact that a fallback served it.' },
   ]}
 />
 
@@ -417,6 +417,22 @@ The concepts on this page apply to all of them; feature sets change quickly, so 
 <Callout type="analogy">
 An LLM gateway is a company's **travel desk**. Employees do not book flights directly with each airline using the corporate card. They tell the travel desk "I need to be in Berlin by 9 am". The desk knows the policy (economy for short trips), the budget for each department, which airlines are delayed today, and rebooks you on another carrier when your flight is cancelled. It keeps the receipts so finance can bill each team. And if the travel desk itself closes, nobody travels, so it needs to be very reliable.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Each of 20 gateway pods keeps its own in-memory token bucket per tenant instead of using a shared store. What goes wrong?"
+  options={['Nothing, as long as pods are stateless', 'Gateway latency rises about twentyfold', 'The semantic cache stops working', 'Each pod admits up to the full limit, so a tenant can exceed its quota by up to 20 times']}
+  answer={3}
+  explain="Quotas are global per tenant, so the counter must be shared, for example in Redis, or each pod must get an explicit slice of the limit."
+/>
+
+<Quiz
+  q="Provider A has failed half of its calls over the last 30 seconds. What does a circuit breaker in the gateway do?"
+  options={['Stops sending traffic to A for a cooldown and routes straight to fallbacks, then probes A with a few requests before closing again', 'Retries every request to A three times with backoff', 'Lowers max_tokens for all requests to A', 'Serves every request from the semantic cache']}
+  answer={0}
+  explain="Fast-failing avoids burning each request on a long timeout and gives the provider room to recover. Half-open probes detect when it is healthy again."
+/>
 
 ## Interview questions
 

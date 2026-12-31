@@ -111,15 +111,15 @@ Tips for app-level joins:
     { id: 'products', label: 'products_db', sub: 'MySQL', x: 82, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'browser', to: 'api', label: 'GET /orders/9001', detail: 'The user opens an order. The page needs order status, the customer name and product details.' },
-    { from: 'api', to: 'orders', label: 'SELECT ... FROM orders, order_items', detail: 'The orders database owns orders and their line items, so this join still happens inside one database.' },
-    { from: 'orders', to: 'api', label: 'user_id=42, skus [7, 19]', detail: 'The order holds only IDs that point into other domains. There are no foreign keys across databases.' },
-    { from: 'api', to: 'users', label: 'SELECT name FROM users WHERE id=42', detail: 'The API now fans out. This lookup and the next one run in parallel, so the page waits for the slower of the two.' },
-    { from: 'api', to: 'products', label: 'SELECT ... WHERE id IN (7, 19)', detail: 'One batched query for all products on the order, not one query per item.' },
-    { from: 'users', to: 'api', label: 'Asha', tone: 'ok', detail: 'The users database answers. A cached display name would skip this hop entirely.' },
-    { from: 'products', to: 'api', label: '2 rows', tone: 'ok', detail: 'If one product had been deleted, the API must still render the order, using the name copied onto the order item.' },
-    { from: 'api', to: 'api', label: 'merge by id (app-level join)', detail: 'The API joins the three result sets in memory with a map keyed by ID. This is the work the database used to do in one SQL join.' },
-    { from: 'api', to: 'browser', label: '200 OK order JSON', tone: 'ok', detail: 'Three databases, one response. Each database stayed small and was queried only on its own primary key.' },
+    { phase: 'Request', from: 'browser', to: 'api', label: 'GET /orders/9001', ms: 20, detail: 'The user opens an order. The page needs order status, the customer name and product details.' },
+    { phase: 'Local join', from: 'api', to: 'orders', label: 'SELECT ... FROM orders, order_items', ms: 1, detail: 'The orders database owns orders and their line items, so this join still happens inside one database.' },
+    { from: 'orders', to: 'api', label: 'user_id=42, skus [7, 19]', ms: 2, state: { api: 'user 42 · skus 7, 19' }, detail: 'The order holds only IDs that point into other domains. There are no foreign keys across databases.' },
+    { phase: 'Fan-out', from: 'api', to: 'users', label: 'SELECT name FROM users WHERE id=42', ms: 1, state: { api: 'waiting on 2 DBs' }, detail: 'The API now fans out. This lookup and the next one run in parallel, so the page waits for the slower of the two.' },
+    { from: 'api', to: 'products', label: 'SELECT ... WHERE id IN (7, 19)', ms: 0.1, detail: 'One batched query for all products on the order, not one query per item.' },
+    { from: 'users', to: 'api', label: 'Asha', tone: 'ok', ms: 1, state: { api: '1 of 2 back' }, detail: 'The users database answers. A cached display name would skip this hop entirely.' },
+    { from: 'products', to: 'api', label: '2 rows', tone: 'ok', ms: 2, state: { api: '2 of 2 back' }, detail: 'If one product had been deleted, the API must still render the order, using the name copied onto the order item.' },
+    { phase: 'Merge', from: 'api', to: 'api', label: 'merge by id (app-level join)', ms: 0.2, state: { api: 'merged order view' }, detail: 'The API joins the three result sets in memory with a map keyed by ID. This is the work the database used to do in one SQL join.' },
+    { from: 'api', to: 'browser', label: '200 OK order JSON', tone: 'ok', ms: 20, state: { browser: 'order rendered', api: null }, detail: 'Three databases, one response. Each database stayed small and was queried only on its own primary key.' },
   ]}
 />
 
@@ -241,6 +241,22 @@ Federation is the storage side of **database per service**: each service is the 
 <Callout type="analogy">
 A big company moves from **one giant filing cabinet** to **separate department cabinets**: HR keeps employee files, Sales keeps customer files, Warehouse keeps stock files. Each department works faster and nobody blocks anyone else. But a report that needs all three now means walking to three cabinets and putting the pages together yourself, and if you change an employee's name, Sales' copies do not update by magic.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The order page queries users_db and products_db in parallel. Each independently takes over 40 ms on 1% of requests. Roughly what share of page loads wait at least 40 ms?"
+  options={['0.01%', '1%', 'About 2%', 'About 50%']}
+  answer={2}
+  explain="The page is slow if either call is slow: 1 - 0.99 × 0.99 is about 2%. Every extra database in the fan-out pushes tail latency up further."
+/>
+
+<Quiz
+  q="users_db is down but orders_db and products_db are healthy. What should the order page do?"
+  options={['Return HTTP 500 for the whole page', 'Retry users_db in a tight loop until it answers', 'Read the customer name through a foreign key in orders_db', 'Render the order with a cached or copied customer name and mark that part as degraded']}
+  answer={3}
+  explain="Federation creates independent failure domains. Copying small display fields at write time and degrading gracefully keeps one database outage from taking the page down."
+/>
 
 ## Interview questions
 

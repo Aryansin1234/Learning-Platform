@@ -312,15 +312,15 @@ Receivers differ: one is on fibre with a 4K monitor, another on a train with a p
     { id: 'c', label: 'Chen', sub: 'mobile, thumbnail', x: 88, y: 82, kind: 'client' },
   ]}
   steps={[
-    { from: 'a', to: 'sig', label: 'publish offer, rids q h f', detail: 'Alice joins and offers one audio track and one video track with three simulcast encodings: quarter, half and full resolution.' },
-    { from: 'a', to: 'sfu', label: 'SRTP: audio + 180p + 360p + 720p', detail: 'After ICE and DTLS complete, Alice uploads all three layers to the SFU, about 2 Mbps in total.' },
-    { from: 'b', to: 'sig', label: 'subscribe Alice, maxHeight 720', detail: 'Bob shows Alice as the active speaker in a large tile and asks for up to 720p.' },
+    { phase: 'Publish', from: 'a', to: 'sig', label: 'publish offer, rids q h f', detail: 'Alice joins and offers one audio track and one video track with three simulcast encodings: quarter, half and full resolution.' },
+    { from: 'a', to: 'sfu', label: 'SRTP: audio + 180p + 360p + 720p', state: { sfu: 'Alice: 3 layers in' }, detail: 'After ICE and DTLS complete, Alice uploads all three layers to the SFU, about 2 Mbps in total.' },
+    { phase: 'Subscribe', from: 'b', to: 'sig', label: 'subscribe Alice, maxHeight 720', detail: 'Bob shows Alice as the active speaker in a large tile and asks for up to 720p.' },
     { from: 'c', to: 'sig', label: 'subscribe Alice, maxHeight 180', detail: 'Chen is on a phone in gallery view with a small tile, so he asks for 180p.' },
-    { from: 'sfu', to: 'b', label: 'forward 720p layer', tone: 'ok', detail: 'Bob has plenty of downlink bandwidth. The SFU forwards the full layer, rewriting sequence numbers so the switch is seamless.' },
-    { from: 'sfu', to: 'c', label: 'forward 180p layer', tone: 'ok', detail: 'Chen gets the smallest layer. The SFU never decodes anything; it only chooses which packets to send.' },
-    { from: 'c', to: 'sfu', label: 'feedback: delay rising, loss 8%', tone: 'warn', detail: 'Chen enters a tunnel. Congestion control feedback shows queueing delay and loss, so his downlink estimate drops sharply.' },
-    { from: 'sfu', to: 'c', label: 'drop to 7 fps temporal layer, keep audio', tone: 'warn', detail: 'The SFU sends only the base temporal layer of 180p and protects audio. If bandwidth falls further, video pauses entirely while audio continues.' },
-    { from: 'c', to: 'sfu', label: 'bandwidth recovers, PLI', tone: 'ok', detail: 'When the estimate recovers, the SFU switches Chen back up and requests a keyframe from Alice, rate-limited across all receivers.' },
+    { from: 'sfu', to: 'b', label: 'forward 720p layer', tone: 'ok', state: { b: 'receiving 720p' }, detail: 'Bob has plenty of downlink bandwidth. The SFU forwards the full layer, rewriting sequence numbers so the switch is seamless.' },
+    { from: 'sfu', to: 'c', label: 'forward 180p layer', tone: 'ok', state: { c: 'receiving 180p' }, detail: 'Chen gets the smallest layer. The SFU never decodes anything; it only chooses which packets to send.' },
+    { phase: 'Adapt', from: 'c', to: 'sfu', label: 'feedback: delay rising, loss 8%', tone: 'warn', state: { c: 'loss 8%' }, detail: 'Chen enters a tunnel. Congestion control feedback shows queueing delay and loss, so his downlink estimate drops sharply.' },
+    { from: 'sfu', to: 'c', label: 'drop to 7 fps temporal layer, keep audio', tone: 'warn', state: { c: '180p @ 7 fps + audio' }, detail: 'The SFU sends only the base temporal layer of 180p and protects audio. If bandwidth falls further, video pauses entirely while audio continues.' },
+    { from: 'c', to: 'sfu', label: 'bandwidth recovers, PLI', tone: 'ok', state: { c: 'receiving 180p' }, detail: 'When the estimate recovers, the SFU switches Chen back up and requests a keyframe from Alice, rate-limited across all receivers.' },
   ]}
 />
 
@@ -446,6 +446,22 @@ flowchart LR
 <Callout type="analogy">
 A **switchboard operator with multiple copies of every letter**. Each speaker hands the operator their message once, written in three sizes: a postcard, a letter and a full poster (simulcast). The operator never rewrites anything (SFU, not MCU); they just pick which size to pass to each listener based on how big their mailbox is today (bandwidth estimation). An MCU operator, by contrast, would read every letter and retype a combined summary for each listener, slow and tiring. If you live behind a gated community that refuses outside mail, a courier with a pass carries it in (TURN). And for listeners on another continent, the operator sends one bundle to a partner operator there, who hands out the copies locally (cascading).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In a 10-person meeting each participant uploads 2 Mbps of simulcast and receives 9 streams averaging 0.5 Mbps. What does the SFU carry for this meeting?"
+  options={['20 Mbps in, 20 Mbps out', '20 Mbps in, 45 Mbps out', '2 Mbps in, 45 Mbps out', '90 Mbps in, 90 Mbps out']}
+  answer={1}
+  explain="Ingress is 10 × 2 Mbps. Egress is 10 receivers × 9 streams × 0.5 Mbps. Egress grows with N squared, which is why large meetings cap visible tiles."
+/>
+
+<Quiz
+  q="Why does the SFU rate-limit keyframe requests (PLI) it forwards to a sender across all receivers?"
+  options={['PLI packets are encrypted differently', 'Senders cannot produce keyframes for simulcast layers', 'Keyframes reset congestion control', 'Keyframes are several times larger than normal frames, so many receivers asking at once would flood the sender’s uplink']}
+  answer={3}
+  explain="One keyframe can serve every receiver joining or recovering at the same time. Coalescing requests keeps the sender’s bitrate stable."
+/>
 
 ## Interview questions
 

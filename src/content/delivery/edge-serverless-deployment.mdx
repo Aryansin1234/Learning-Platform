@@ -205,13 +205,13 @@ Similar models elsewhere:
     { id: 'db', label: 'RDS Proxy', sub: 'pooled connections', x: 88, y: 88, kind: 'db' },
   ]}
   steps={[
-    { from: 'ci', to: 'v8', label: 'publish version 8', detail: 'Code and config become an immutable version. Version 7 is untouched and still serving 100% through alias live.' },
-    { from: 'v8', to: 'v8', label: 'provisioned concurrency ready', detail: 'Twenty execution environments are initialised for version 8 before any traffic, so the canary does not see cold starts.' },
-    { from: 'cd', to: 'v8', label: 'PreTraffic hook: smoke test', tone: 'ok', detail: 'A hook function invokes version 8 directly with test requests. A failure here stops the deployment with zero user impact.' },
-    { from: 'cd', to: 'api', label: 'alias weights 90 / 10', tone: 'warn', detail: 'The alias now routes 10% of invocations to version 8. Callers still invoke live and need no change.' },
+    { phase: 'Prepare', from: 'ci', to: 'v8', label: 'publish version 8', state: { v8: 'published, 0%' }, detail: 'Code and config become an immutable version. Version 7 is untouched and still serving 100% through alias live.' },
+    { from: 'v8', to: 'v8', label: 'provisioned concurrency ready', state: { v8: '20 envs warm' }, detail: 'Twenty execution environments are initialised for version 8 before any traffic, so the canary does not see cold starts.' },
+    { from: 'cd', to: 'v8', label: 'PreTraffic hook: smoke test', tone: 'ok', state: { cd: 'smoke test passed' }, detail: 'A hook function invokes version 8 directly with test requests. A failure here stops the deployment with zero user impact.' },
+    { phase: 'Canary', from: 'cd', to: 'api', label: 'alias weights 90 / 10', tone: 'warn', state: { api: 'live: v7 90 / v8 10' }, detail: 'The alias now routes 10% of invocations to version 8. Callers still invoke live and need no change.' },
     { from: 'v8', to: 'db', label: 'queries via RDS Proxy', detail: 'New execution environments reuse pooled database connections instead of opening new ones, so the canary does not cause a connection storm.' },
-    { from: 'cw', to: 'cd', label: 'alarms OK after 5 minutes', tone: 'ok', detail: 'Error rate and latency alarms stayed green during the bake period.' },
-    { from: 'cd', to: 'api', label: 'alias 100% to version 8', tone: 'ok', detail: 'Full shift. Version 7 still exists, so rollback is another alias update if a late problem appears.' },
+    { from: 'cw', to: 'cd', label: 'alarms OK after 5 minutes', tone: 'ok', state: { cw: 'OK for 5 min' }, detail: 'Error rate and latency alarms stayed green during the bake period.' },
+    { phase: 'Full shift', from: 'cd', to: 'api', label: 'alias 100% to version 8', tone: 'ok', state: { api: 'live: v8 100%', v7: 'kept for rollback' }, detail: 'Full shift. Version 7 still exists, so rollback is another alias update if a late problem appears.' },
   ]}
 />
 
@@ -365,6 +365,22 @@ Schema migrations need extra care because old and new function versions run at t
 <Callout type="analogy">
 An immutable deploy platform is like a **print shop that never reprints over old posters**. Every version of your poster is printed and stored on its own rack with a label (the deployment URL). The billboard downtown (your domain) just shows whichever rack number you tell it. Changing the billboard takes a second, and if the new poster has a typo, you point back to yesterday's rack. Preview environments are giving reviewers a copy from the new rack before it goes on the billboard. The catch: people who already photographed the old poster (loaded clients) still follow its directions for a while.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A Lambda canary sends 10% of traffic to version 8 for 5 minutes, but the function only gets 20 requests per minute. What is the problem?"
+  options={['Nothing, 5 minutes is the standard bake time', 'Version 8 will be throttled', 'The alias weight is ignored at low traffic', 'Only about 10 invocations reach version 8, too few for alarms to catch anything short of total failure']}
+  answer={3}
+  explain="20 x 5 x 10% is about 10 requests. Low-traffic functions need longer bakes, synthetic traffic or a smoke test hook to get a meaningful signal."
+/>
+
+<Quiz
+  q="What happens to invocations already running on version 7 when the alias shifts to 100% version 8?"
+  options={['They are killed immediately', 'They finish on version 7; only new invocations go to version 8', 'They are replayed on version 8', 'They return 503 errors']}
+  answer={1}
+  explain="The alias only decides where new invocations route. Running executions finish on the version they started on, which is why immutable versions make shifts safe."
+/>
 
 ## Interview questions
 

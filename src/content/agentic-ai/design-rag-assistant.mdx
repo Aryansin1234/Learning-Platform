@@ -262,15 +262,15 @@ Post-filtering a vector search (retrieve top 50, then drop forbidden) fails: for
     { id: 'llm', label: 'LLM', sub: 'grounded answer', x: 93, y: 80, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'api', label: 'parental leave in Germany?', detail: 'The SSO token identifies the user and tenant. The question is rewritten using conversation context into a standalone query.' },
-    { from: 'api', to: 'id', label: 'principals for user', detail: 'Returns the user ID, mapped source identities and about 180 groups and channels, cached with a short TTL.' },
-    { from: 'api', to: 'idx', label: 'BM25 + kNN, filter principals', detail: 'Both lexical and vector retrieval run on the tenant shards with the principal filter applied inside the search. Only chunks the user is allowed to see compete for the top 100.' },
-    { from: 'idx', to: 'rr', label: '100 candidates, fused', detail: 'Reciprocal rank fusion merges the two lists. A cross-encoder reranks to the best 15.' },
-    { from: 'api', to: 'acl', label: 're-check 15 chunks', tone: 'warn', detail: 'The ACL store has a newer version for one document: an HR draft was un-shared two minutes ago and the index has not caught up yet.' },
-    { from: 'acl', to: 'api', label: '14 allowed, 1 revoked', tone: 'ok', detail: 'The revoked chunk is dropped before it ever reaches the model. The index update arrives shortly afterwards.' },
-    { from: 'api', to: 'llm', label: 'question + 14 numbered passages', detail: 'The prompt instructs the model to answer only from the passages and cite them by number, or say it does not know.' },
-    { from: 'llm', to: 'api', label: 'answer with [1] [3]', detail: 'Citation markers are validated: each must refer to a passage that was provided and supports the sentence.' },
-    { from: 'api', to: 'user', label: 'streamed answer + links', tone: 'ok', detail: 'Each citation links to the source document and section, which the user can open with their own permissions.' },
+    { phase: 'Identify', from: 'user', to: 'api', label: 'parental leave in Germany?', ms: 150, state: { api: 'standalone query' }, detail: 'The SSO token identifies the user and tenant. The question is rewritten using conversation context into a standalone query.' },
+    { from: 'api', to: 'id', label: 'principals for user', ms: 3, state: { api: '~180 principals' }, detail: 'Returns the user ID, mapped source identities and about 180 groups and channels, cached with a short TTL.' },
+    { phase: 'Retrieve', from: 'api', to: 'idx', label: 'BM25 + kNN, filter principals', ms: 60, detail: 'Both lexical and vector retrieval run on the tenant shards with the principal filter applied inside the search. Only chunks the user is allowed to see compete for the top 100.' },
+    { from: 'idx', to: 'rr', label: '100 candidates, fused', ms: 80, state: { rr: 'top 15' }, detail: 'Reciprocal rank fusion merges the two lists. A cross-encoder reranks to the best 15.' },
+    { phase: 'Re-check', from: 'api', to: 'acl', label: 're-check 15 chunks', tone: 'warn', ms: 10, state: { acl: 'HR draft revoked' }, detail: 'The ACL store has a newer version for one document: an HR draft was un-shared two minutes ago and the index has not caught up yet.' },
+    { from: 'acl', to: 'api', label: '14 allowed, 1 revoked', tone: 'ok', ms: 2, state: { api: '14 passages' }, detail: 'The revoked chunk is dropped before it ever reaches the model. The index update arrives shortly afterwards.' },
+    { phase: 'Answer', from: 'api', to: 'llm', label: 'question + 14 numbered passages', ms: 400, detail: 'The prompt instructs the model to answer only from the passages and cite them by number, or say it does not know.' },
+    { from: 'llm', to: 'api', label: 'answer with [1] [3]', ms: 1200, state: { api: 'citations valid' }, detail: 'Citation markers are validated: each must refer to a passage that was provided and supports the sentence.' },
+    { from: 'api', to: 'user', label: 'streamed answer + links', tone: 'ok', ms: 20, detail: 'Each citation links to the source document and section, which the user can open with their own permissions.' },
   ]}
 />
 
@@ -474,6 +474,22 @@ flowchart TB
 <Callout type="analogy">
 A **research librarian in a building with locked rooms**. Couriers (connectors) bring copies of new papers and the latest list of who holds which keys. The catalogue (index) notes, on every card, which keys open its room. When you ask a question, the librarian only searches cards for rooms you have keys to, double-checks the latest key list before handing you anything, and answers by quoting the pages with references, saying "I could not find that" rather than guessing, and never "there is something in the locked room".
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Search already filters by the user’s principals. Why re-check the final 15 chunks against the ACL store before calling the LLM?"
+  options={['To improve ranking quality', 'The index is updated asynchronously, so a permission revoked seconds ago may not have reached it yet', 'To reduce the number of prompt tokens', 'To remove duplicate chunks']}
+  answer={1}
+  explain="Index updates lag the source of truth. A cheap point check on a handful of chunks closes that window for the content that would actually reach the model."
+/>
+
+<Quiz
+  q="After first-stage hybrid retrieval returns 100 candidates, which step usually gives the largest answer-quality gain per millisecond?"
+  options={['Doubling the embedding dimension', 'Sending all 100 chunks to the LLM', 'Lowering the BM25 weight in fusion', 'A cross-encoder reranker that scores each query and chunk pair together and keeps the best 10 to 20']}
+  answer={3}
+  explain="Bi-encoder and BM25 scores are fast but coarse. A cross-encoder reads query and chunk jointly, which sharply improves precision on a small candidate set at tens of milliseconds."
+/>
 
 ## Interview questions
 

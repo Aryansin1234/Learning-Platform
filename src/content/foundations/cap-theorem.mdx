@@ -89,15 +89,15 @@ The walkthrough shows a CP system (a three-node etcd cluster, which uses Raft ma
     { id: 'e3', label: 'etcd-3', sub: 'majority side', x: 76, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'client', to: 'e1', label: 'PUT /flags/checkout = on', detail: 'A network partition has isolated etcd-1 from the other two nodes. The client happens to be connected to etcd-1, the leader of term 3.' },
-    { from: 'e1', to: 'e1', label: 'append #42 (term 3)', detail: 'The leader writes the entry to its own log, but it is not committed until a majority (2 of 3) stores it.' },
+    { phase: 'Minority side', from: 'client', to: 'e1', label: 'PUT /flags/checkout = on', state: { e1: 'leader t3 · isolated', e2: 'follower t3', e3: 'follower t3' }, detail: 'A network partition has isolated etcd-1 from the other two nodes. The client happens to be connected to etcd-1, the leader of term 3.' },
+    { from: 'e1', to: 'e1', label: 'append #42 (term 3)', state: { e1: '#42 uncommitted' }, detail: 'The leader writes the entry to its own log, but it is not committed until a majority (2 of 3) stores it.' },
     { from: 'e1', to: 'e2', label: 'AppendEntries #42 → lost', tone: 'bad', detail: 'The replication messages to etcd-2 and etcd-3 never arrive. The leader can count only its own copy.' },
-    { from: 'e1', to: 'client', label: 'error: request timed out', tone: 'bad', detail: 'This is the CP choice: no quorum, no commit. The client gets an error instead of a write that might be lost. etcd-1 soon steps down because it cannot hear a majority.' },
-    { from: 'e2', to: 'e3', label: 'RequestVote (term 4)', detail: 'On the majority side, etcd-2 stops receiving heartbeats, times out and starts an election.' },
-    { from: 'e3', to: 'e2', label: 'vote granted', tone: 'ok', detail: 'Two of three votes is a majority, so etcd-2 becomes leader of term 4. The minority side can never do this.' },
+    { from: 'e1', to: 'client', label: 'error: request timed out', tone: 'bad', state: { e1: 'stepped down' }, detail: 'This is the CP choice: no quorum, no commit. The client gets an error instead of a write that might be lost. etcd-1 soon steps down because it cannot hear a majority.' },
+    { phase: 'Majority side', from: 'e2', to: 'e3', label: 'RequestVote (term 4)', state: { e2: 'candidate t4' }, detail: 'On the majority side, etcd-2 stops receiving heartbeats, times out and starts an election.' },
+    { from: 'e3', to: 'e2', label: 'vote granted', tone: 'ok', state: { e2: 'leader t4', e3: 'follower t4' }, detail: 'Two of three votes is a majority, so etcd-2 becomes leader of term 4. The minority side can never do this.' },
     { from: 'client', to: 'e2', label: 'retry PUT /flags/checkout', detail: 'The client library fails over to another endpoint it can still reach.' },
     { from: 'e2', to: 'e3', label: 'AppendEntries #42 (term 4)', detail: 'The new leader replicates the entry to its follower.' },
-    { from: 'e3', to: 'e2', label: 'success', tone: 'ok', detail: 'Leader plus etcd-3 is a majority, so the entry is committed. When the partition heals, etcd-1 drops its uncommitted entry and copies the new leader log.' },
+    { from: 'e3', to: 'e2', label: 'success', tone: 'ok', state: { e2: '#42 committed', e3: '#42' }, detail: 'Leader plus etcd-3 is a majority, so the entry is committed. When the partition heals, etcd-1 drops its uncommitted entry and copies the new leader log.' },
     { from: 'e2', to: 'client', label: 'OK (revision 1043)', tone: 'ok', detail: 'The write succeeded exactly once, on the side that holds a quorum. Consistency was kept by giving up availability on the minority side.' },
   ]}
 />
@@ -191,6 +191,22 @@ Note the C in ACID (data respects constraints and invariants) is a different ide
 <Callout type="analogy">
 A **group chat app** whose servers lose contact with each other (a partition). Option one: block sending messages until the servers reconnect, so no one ever sees a different history (CP). Option two: let everyone keep chatting, knowing some people will briefly see messages in a different order or miss a few until the servers sync (AP). There is no option three where everyone keeps chatting and always sees exactly the same history while the servers can't talk.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="During a network partition, a CP system receives a write on the minority side. What does it do?"
+  options={['Accepts it and reconciles later', 'Rejects it or times out because it cannot reach a quorum', 'Forwards it to a random node', 'Writes it to a cache']}
+  answer={1}
+  explain="Without a majority the write cannot be committed safely, so a CP system returns an error. It gives up availability on that side to keep consistency."
+/>
+
+<Quiz
+  q="There is no partition right now. According to PACELC, what is the system still trading off?"
+  options={['Nothing: CAP only applies during partitions', 'Latency versus consistency', 'Durability versus throughput', 'Cost versus security']}
+  answer={1}
+  explain="PACELC: else (no partition), choose between latency and consistency. Waiting for remote replicas costs time on every request."
+/>
 
 ## Interview questions
 

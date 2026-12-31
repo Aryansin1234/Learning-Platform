@@ -80,15 +80,15 @@ sequenceDiagram
     { id: 'app2', label: 'App server 2', sub: '10.0.1.12:8080', x: 88, y: 78, kind: 'service' },
   ]}
   steps={[
-    { from: 'laptop', to: 'squid', label: 'CONNECT shop.example.com:443', detail: 'The browser is configured (via PAC file) to use the proxy. For HTTPS it asks the proxy to open a tunnel, sending Proxy-Authorization.' },
-    { from: 'squid', to: 'squid', label: 'ACL: user ok, domain allowed', detail: 'Squid checks its rules: is this user allowed out, and is the domain on a blocklist? It logs the host name.' },
-    { from: 'squid', to: 'nginx', label: 'TCP SYN to 198.51.100.7:443', detail: 'Squid resolves the name and connects from its own egress IP. The origin side never sees 10.20.0.15.' },
-    { from: 'squid', to: 'laptop', label: 'HTTP/1.1 200 Connection established', detail: 'The tunnel is up. From now on Squid blindly relays bytes in both directions.' },
-    { from: 'laptop', to: 'nginx', label: 'TLS ClientHello · SNI shop.example.com', detail: 'The TLS handshake runs end to end through the tunnel. Squid cannot read it without TLS inspection.' },
-    { from: 'nginx', to: 'nginx', label: 'terminate TLS · cache MISS /products', detail: 'Nginx holds the certificate, decrypts the request, and checks its proxy cache before bothering a backend.' },
-    { from: 'nginx', to: 'app1', label: 'GET /products · XFF: 192.0.2.10', detail: 'Plain HTTP over a keep-alive upstream connection. The app sees the corporate proxy’s IP as the client, not the laptop.' },
-    { from: 'app1', to: 'nginx', label: '200 OK · Cache-Control: max-age=60', detail: 'The app answers. Nginx stores the response for 60 seconds for the next client.' },
-    { from: 'nginx', to: 'laptop', label: '200 OK · gzip (via tunnel)', tone: 'ok', detail: 'Nginx compresses, re-encrypts on the client’s TLS session and sends it back through Squid’s tunnel.' },
+    { phase: 'Forward proxy', from: 'laptop', to: 'squid', label: 'CONNECT shop.example.com:443', ms: 1, detail: 'The browser is configured (via PAC file) to use the proxy. For HTTPS it asks the proxy to open a tunnel, sending Proxy-Authorization.' },
+    { from: 'squid', to: 'squid', label: 'ACL: user ok, domain allowed', ms: 1, state: { squid: 'user ok, allowed' }, detail: 'Squid checks its rules: is this user allowed out, and is the domain on a blocklist? It logs the host name.' },
+    { from: 'squid', to: 'nginx', label: 'TCP SYN to 198.51.100.7:443', ms: 30, detail: 'Squid resolves the name and connects from its own egress IP. The origin side never sees 10.20.0.15.' },
+    { from: 'squid', to: 'laptop', label: 'HTTP/1.1 200 Connection established', ms: 1, state: { squid: 'tunnel open' }, detail: 'The tunnel is up. From now on Squid blindly relays bytes in both directions.' },
+    { phase: 'Reverse proxy', from: 'laptop', to: 'nginx', label: 'TLS ClientHello · SNI shop.example.com', ms: 31, detail: 'The TLS handshake runs end to end through the tunnel. Squid cannot read it without TLS inspection.' },
+    { from: 'nginx', to: 'nginx', label: 'terminate TLS · cache MISS /products', ms: 1, state: { nginx: 'TLS done, cache MISS' }, detail: 'Nginx holds the certificate, decrypts the request, and checks its proxy cache before bothering a backend.' },
+    { from: 'nginx', to: 'app1', label: 'GET /products · XFF: 192.0.2.10', ms: 1, state: { app1: 'client = 192.0.2.10' }, detail: 'Plain HTTP over a keep-alive upstream connection. The app sees the corporate proxy’s IP as the client, not the laptop.' },
+    { from: 'app1', to: 'nginx', label: '200 OK · Cache-Control: max-age=60', ms: 20, state: { nginx: '/products cached 60 s' }, detail: 'The app answers. Nginx stores the response for 60 seconds for the next client.' },
+    { from: 'nginx', to: 'laptop', label: '200 OK · gzip (via tunnel)', tone: 'ok', ms: 31, detail: 'Nginx compresses, re-encrypts on the client’s TLS session and sends it back through Squid’s tunnel.' },
   ]}
 />
 
@@ -241,6 +241,22 @@ server {
 <Callout type="analogy">
 A **forward proxy** is your personal assistant who makes calls for you: the other side only hears the assistant, and the assistant can refuse to dial numbers on the company blocklist. A **reverse proxy** is a company's switchboard operator: callers dial one public number and never learn the direct extensions of the people who answer.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your app rate-limits by the leftmost IP in `X-Forwarded-For`. Why is that unsafe?"
+  options={['XFF is stripped by every proxy, so the value is always empty', 'XFF only ever contains private addresses', 'A client can send its own XFF header and proxies append to it, so the leftmost entry is attacker-controlled', 'XFF is encrypted and cannot be parsed by the app']}
+  answer={2}
+  explain="Only entries added by proxies you operate are trustworthy. Read from the right, skipping your known proxy hops, or have the edge overwrite the header."
+/>
+
+<Quiz
+  q="In the walkthrough, which address does the reverse proxy Nginx see as the TCP peer of the incoming connection?"
+  options={['10.20.0.15, the laptop', '192.0.2.10, the forward proxy egress IP', '10.0.1.11, the app server', '198.51.100.7, its own public IP']}
+  answer={1}
+  explain="The forward proxy opens a new TCP connection from its egress IP, so the laptop address never leaves the corporate network. That is how forward proxies hide clients."
+/>
 
 ## Interview questions
 

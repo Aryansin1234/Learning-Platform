@@ -83,15 +83,15 @@ flowchart LR
     { id: 'db', label: 'PostgreSQL', sub: 'orders table', x: 62, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'kms', label: 'GenerateDataKey AES_256', detail: 'The service asks KMS for a new data key under the KMS key alias. IAM checks the service role is allowed to use that key.' },
-    { from: 'kms', to: 'app', label: 'Plaintext + CiphertextBlob', tone: 'ok', detail: 'KMS returns the same data key twice: once in plaintext and once encrypted (wrapped) by the KMS key. The call is logged in CloudTrail.' },
-    { from: 'app', to: 'app', label: 'AES-256-GCM encrypt, wipe key', detail: 'The record is encrypted locally with the plaintext data key and a random nonce. The plaintext key is then cleared from memory.' },
-    { from: 'app', to: 'db', label: 'INSERT ciphertext, encrypted_dek', detail: 'Ciphertext and the wrapped data key are stored side by side. A database dump alone is useless without KMS access.' },
-    { from: 'app', to: 'db', label: 'SELECT … WHERE id = 42', detail: 'Later, a read request needs the record back.' },
+    { phase: 'Write', from: 'app', to: 'kms', label: 'GenerateDataKey AES_256', detail: 'The service asks KMS for a new data key under the KMS key alias. IAM checks the service role is allowed to use that key.' },
+    { from: 'kms', to: 'app', label: 'Plaintext + CiphertextBlob', tone: 'ok', state: { app: 'data key in memory' }, detail: 'KMS returns the same data key twice: once in plaintext and once encrypted (wrapped) by the KMS key. The call is logged in CloudTrail.' },
+    { from: 'app', to: 'app', label: 'AES-256-GCM encrypt, wipe key', state: { app: 'key wiped' }, detail: 'The record is encrypted locally with the plaintext data key and a random nonce. The plaintext key is then cleared from memory.' },
+    { from: 'app', to: 'db', label: 'INSERT ciphertext, encrypted_dek', state: { db: 'ciphertext + wrapped key' }, detail: 'Ciphertext and the wrapped data key are stored side by side. A database dump alone is useless without KMS access.' },
+    { phase: 'Read', from: 'app', to: 'db', label: 'SELECT … WHERE id = 42', detail: 'Later, a read request needs the record back.' },
     { from: 'db', to: 'app', label: 'ciphertext + encrypted_dek', detail: 'The database returns both blobs. It never had a usable key.' },
-    { from: 'app', to: 'kms', label: 'Decrypt(CiphertextBlob)', detail: 'Only the small wrapped key goes to KMS, never the data. KMS checks IAM and the key policy again, so access can be revoked centrally.' },
-    { from: 'kms', to: 'app', label: 'Plaintext data key', tone: 'ok', detail: 'KMS unwraps the data key with the KMS key inside its HSM and returns it.' },
-    { from: 'app', to: 'app', label: 'AES-GCM decrypt + verify tag', tone: 'ok', detail: 'The app decrypts locally. The GCM tag check fails loudly if the ciphertext was tampered with. Caching data keys briefly cuts KMS calls.' },
+    { phase: 'Unwrap', from: 'app', to: 'kms', label: 'Decrypt(CiphertextBlob)', detail: 'Only the small wrapped key goes to KMS, never the data. KMS checks IAM and the key policy again, so access can be revoked centrally.' },
+    { from: 'kms', to: 'app', label: 'Plaintext data key', tone: 'ok', state: { app: 'data key in memory' }, detail: 'KMS unwraps the data key with the KMS key inside its HSM and returns it.' },
+    { from: 'app', to: 'app', label: 'AES-GCM decrypt + verify tag', tone: 'ok', state: { app: 'record decrypted' }, detail: 'The app decrypts locally. The GCM tag check fails loudly if the ciphertext was tampered with. Caching data keys briefly cuts KMS calls.' },
   ]}
 />
 
@@ -242,6 +242,22 @@ sequenceDiagram
 <Callout type="analogy">
 Envelope encryption is a **hotel safe**. Your valuables (data) go in a room safe locked with its own code (data key). The code itself is written down and sealed in an envelope that only the front desk master key (KMS key) can open. Steal the safe and the envelope, and you still need the front desk. TLS is a **sealed armoured courier**: before anything is handed over, the courier shows an ID card (certificate) issued by a trusted agency (CA). mTLS is when the courier also checks **your** ID before handing over the package.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An attacker steals a full database dump holding ciphertext and the encrypted data keys. What else do they need to read the records?"
+  options={['Nothing, AES-GCM ciphertext can be reversed', 'The database admin password', 'The GCM nonce, which is kept secret', 'Permission to call KMS Decrypt with that KMS key']}
+  answer={3}
+  explain="The data keys are wrapped by a KMS key that never leaves the HSM. Without a KMS Decrypt call allowed by IAM and the key policy, the dump is useless. Nonces are not secret."
+/>
+
+<Quiz
+  q="Why does TLS 1.3 give forward secrecy on every connection?"
+  options={['It only allows ephemeral (EC)DHE key exchange, so a server key stolen later cannot decrypt recorded traffic', 'It encrypts certificates with AES-256', 'It rotates the server certificate every hour', 'It uses a pre-shared key for every session']}
+  answer={0}
+  explain="TLS 1.3 removed static RSA key exchange. Session keys come from ephemeral Diffie-Hellman shares that are discarded, so the long-term key only authenticates."
+/>
 
 ## Interview questions
 

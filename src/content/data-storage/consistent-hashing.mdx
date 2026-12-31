@@ -82,13 +82,13 @@ Walk through one lookup with a ketama-style client, then watch what happens to t
     { id: 'c', label: 'Node C', sub: 'pos 600', x: 52, y: 84, kind: 'cache' },
   ]}
   steps={[
-    { from: 'client', to: 'client', label: 'hash(user:77) = 150', detail: 'The client hashes the key onto the same ring as the nodes.' },
-    { from: 'client', to: 'client', label: 'successor(150) → Node B @300', detail: 'A binary search over the sorted node positions finds the first node clockwise from 150. Node D is not on the ring yet, so that is B.' },
+    { phase: 'Lookup', from: 'client', to: 'client', label: 'hash(user:77) = 150', detail: 'The client hashes the key onto the same ring as the nodes.' },
+    { from: 'client', to: 'client', label: 'successor(150) → Node B @300', state: { client: 'user:77 → B' }, detail: 'A binary search over the sorted node positions finds the first node clockwise from 150. Node D is not on the ring yet, so that is B.' },
     { from: 'client', to: 'b', label: 'GET user:77', detail: 'The request goes straight to Node B. No central lookup service is needed.' },
-    { from: 'b', to: 'client', label: 'VALUE user:77', tone: 'ok', detail: 'B owns every key between A (100) and B (300).' },
-    { from: 'd', to: 'd', label: 'join ring at pos 220', tone: 'warn', detail: 'Node D is added. Its position falls between A and B, so it takes over the range from 100 to 220.' },
-    { from: 'b', to: 'd', label: 'move keys in range (100, 220]', detail: 'Only keys in that slice move, and only from D’s successor B. user:77 at 150 is one of them. A and C keep all their keys.' },
-    { from: 'client', to: 'client', label: 'ring updated: successor(150) → D', detail: 'The client gets the new membership and recomputes. Keys between 220 and 300 still map to B.' },
+    { from: 'b', to: 'client', label: 'VALUE user:77', tone: 'ok', state: { b: 'owns (100, 300]' }, detail: 'B owns every key between A (100) and B (300).' },
+    { phase: 'Node join', from: 'd', to: 'd', label: 'join ring at pos 220', tone: 'warn', state: { d: 'joining at 220' }, detail: 'Node D is added. Its position falls between A and B, so it takes over the range from 100 to 220.' },
+    { from: 'b', to: 'd', label: 'move keys in range (100, 220]', state: { d: 'owns (100, 220]', b: 'owns (220, 300]' }, detail: 'Only keys in that slice move, and only from D’s successor B. user:77 at 150 is one of them. A and C keep all their keys.' },
+    { phase: 'Rerouted', from: 'client', to: 'client', label: 'ring updated: successor(150) → D', state: { client: 'user:77 → D' }, detail: 'The client gets the new membership and recomputes. Keys between 220 and 300 still map to B.' },
     { from: 'client', to: 'd', label: 'GET user:77', detail: 'The same key now goes to Node D. With modulo hashing, most keys would have changed node instead of one slice.' },
     { from: 'd', to: 'client', label: 'VALUE user:77', tone: 'ok', detail: 'Roughly K / N keys moved. In a pure cache the moved keys are simply misses that refill; in a database the data is streamed before ownership switches.' },
   ]}
@@ -232,6 +232,22 @@ Lookup is **O(log(N · V))** for N nodes and V vnodes each. Adding a node costs 
 <Callout type="analogy">
 **Books on shelves around a circular room**. Each book goes on the first shelf clockwise from where its title lands. When you add a new shelf, you only move the books between it and the shelf before it; every other shelf is untouched. With modulo hashing, adding one shelf would mean renumbering and moving almost every book in the room. Virtual nodes are like giving each librarian several small shelf sections spread around the room, so nobody ends up with all the popular aisles.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A cache cluster grows from 4 to 5 nodes. Roughly what share of keys change node with `hash mod N`, and with a consistent hash ring?"
+  options={['20% with mod N, 80% with the ring', '80% with mod N, 20% with the ring', '25% with both', '100% with mod N, 50% with the ring']}
+  answer={1}
+  explain="With mod N a key stays only if h mod 4 equals h mod 5, which holds for 1 in 5 keys. On a ring only the slice taken by the new node moves, about 1/5 of keys."
+/>
+
+<Quiz
+  q="In a Dynamo-style ring with replication factor 3, where are a key’s replicas stored?"
+  options={['On three randomly chosen nodes', 'On the three least loaded nodes', 'On the owning node and the next two distinct physical nodes clockwise', 'Only on the owner; a background job copies it to every node']}
+  answer={2}
+  explain="The preference list walks clockwise from the key and skips virtual nodes that map to a physical node already chosen, so replicas land on different machines."
+/>
 
 ## Interview questions
 

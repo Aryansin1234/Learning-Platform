@@ -302,14 +302,14 @@ The MAP makes **customer-side dependencies visible**. When week 2 slips because 
     { id: 'doc', label: 'Scoping doc', sub: 'plus MAP', x: 76, y: 18, kind: 'queue' },
   ]}
   steps={[
-    { from: 'sp', to: 'fde', label: 'we want a claims chatbot', tone: 'warn', detail: 'A solution-shaped ask. The FDE asks what success in six months looks like and hears: faster claims and fewer escalations.' },
-    { from: 'fde', to: 'users', label: 'shadow 5 handlers, 2 hours each', detail: 'Observation shows the time sink is coverage checking across policy versions, not reading emails.' },
-    { from: 'fde', to: 'data', label: 'baseline: median 14 min, 12% escalated', detail: 'The audit log confirms the shadowing numbers at scale. Now the project has a measured baseline.' },
-    { from: 'fde', to: 'sec', label: 'early review: EU region, no PII in logs', detail: 'Starting security conversations in week one turns a later blocker into known constraints that shape the design.' },
-    { from: 'fde', to: 'fde', label: 'decompose and score 6 use cases', detail: 'Clause retrieval scores high on value and feasibility. Fraud flagging is high value but data is not ready, so it becomes a later big bet.' },
-    { from: 'fde', to: 'doc', label: 'problem statement, metrics, out of scope', detail: 'The doc names users, baseline, target, metric owner and explicitly excludes automatic approvals and other lines of business.' },
-    { from: 'doc', to: 'sp', label: 'review: chatbot replaced by coverage assistant', detail: 'The sponsor sees the data and agrees the narrower, measurable scope. The original chatbot idea is recorded as a possible later phase.' },
-    { from: 'sp', to: 'doc', label: 'signed, steering every 2 weeks', tone: 'ok', detail: 'Signed scope and a change process. Future requests have a home: the backlog, prioritised by steering.' },
+    { phase: 'Framing', from: 'sp', to: 'fde', label: 'we want a claims chatbot', tone: 'warn', detail: 'A solution-shaped ask. The FDE asks what success in six months looks like and hears: faster claims and fewer escalations.' },
+    { phase: 'Evidence', from: 'fde', to: 'users', label: 'shadow 5 handlers, 2 hours each', state: { users: 'time sink: coverage' }, detail: 'Observation shows the time sink is coverage checking across policy versions, not reading emails.' },
+    { from: 'fde', to: 'data', label: 'baseline: median 14 min, 12% escalated', state: { data: 'baseline 14 min' }, detail: 'The audit log confirms the shadowing numbers at scale. Now the project has a measured baseline.' },
+    { from: 'fde', to: 'sec', label: 'early review: EU region, no PII in logs', state: { sec: 'constraints known' }, detail: 'Starting security conversations in week one turns a later blocker into known constraints that shape the design.' },
+    { phase: 'Scoping', from: 'fde', to: 'fde', label: 'decompose and score 6 use cases', detail: 'Clause retrieval scores high on value and feasibility. Fraud flagging is high value but data is not ready, so it becomes a later big bet.' },
+    { from: 'fde', to: 'doc', label: 'problem statement, metrics, out of scope', state: { doc: 'draft v1' }, detail: 'The doc names users, baseline, target, metric owner and explicitly excludes automatic approvals and other lines of business.' },
+    { phase: 'Sign-off', from: 'doc', to: 'sp', label: 'review: chatbot replaced by coverage assistant', state: { doc: 'in review' }, detail: 'The sponsor sees the data and agrees the narrower, measurable scope. The original chatbot idea is recorded as a possible later phase.' },
+    { from: 'sp', to: 'doc', label: 'signed, steering every 2 weeks', tone: 'ok', state: { doc: 'signed', sp: 'steering 2-weekly' }, detail: 'Signed scope and a change process. Future requests have a home: the backlog, prioritised by steering.' },
   ]}
 />
 
@@ -426,6 +426,22 @@ The general rule: **make conflicts explicit, put them in writing, escalate to th
 <Callout type="analogy">
 Discovery is what a good **doctor** does. The patient walks in saying "I need antibiotics". The doctor does not write the prescription; they ask when it started, how bad it is, what makes it worse, take a temperature (the baseline), and examine the patient (shadowing). The diagnosis might be something else entirely. The treatment plan has a measurable goal ("fever gone in three days") and a follow-up date, and the patient agreed to it.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In interviews, claims handlers say reading emails is their biggest time sink. Shadowing and the audit log show coverage checks take most of the time. What should drive the scope?"
+  options={['The interviews, because users know their own work best', 'Whatever the sponsor asked for originally', 'The observed behaviour backed by audit-log data, because people often misjudge where their time goes', 'Neither; build both features and see which gets used']}
+  answer={2}
+  explain="Self-reports are a starting point, but observation confirmed by system data at scale is the stronger evidence for where value lies."
+/>
+
+<Quiz
+  q="Which success metric is the strongest choice for the coverage assistant pilot?"
+  options={['Median handling time and escalation rate against the measured baseline, with a named metric owner', 'Number of assistant conversations per day', 'Model accuracy on a public benchmark', 'Sponsor satisfaction score at the end of the pilot']}
+  answer={0}
+  explain="A business outcome compared with a measured baseline and owned by someone at the customer is what proves value. Usage counts and benchmarks do not."
+/>
 
 ## Interview questions
 

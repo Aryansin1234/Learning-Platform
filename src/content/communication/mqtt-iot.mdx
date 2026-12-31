@@ -191,14 +191,14 @@ Persistent sessions let a vehicle drive through a tunnel and still receive the c
     { id: 'ctl', label: 'Control service', sub: 'sends commands', x: 82, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'dev', to: 'brk', label: 'CONNECT will=offline (retained)', detail: 'The device dials out over TLS on port 8883, authenticates with its X.509 certificate, sets keep-alive to 60 s and registers a last will: publish offline to devices/press4/status, retained, if it vanishes.' },
+    { phase: 'Connect', from: 'dev', to: 'brk', label: 'CONNECT will=offline (retained)', state: { brk: 'will registered' }, detail: 'The device dials out over TLS on port 8883, authenticates with its X.509 certificate, sets keep-alive to 60 s and registers a last will: publish offline to devices/press4/status, retained, if it vanishes.' },
     { from: 'dev', to: 'brk', label: 'PUBLISH status online (retain)', detail: 'Immediately after CONNACK the device overwrites the retained status with online.' },
-    { from: 'brk', to: 'dash', label: 'status online', tone: 'ok', detail: 'The dashboard, subscribed to devices/+/status, receives the update. A dashboard that connects later would get the retained value at once.' },
-    { from: 'ctl', to: 'brk', label: 'PUBLISH cmd/set-speed QoS 1', detail: 'An operator lowers the press speed. The control service publishes to devices/press4/cmd with QoS 1 and a command ID in the payload.' },
+    { from: 'brk', to: 'dash', label: 'status online', tone: 'ok', state: { dash: 'press4: online' }, detail: 'The dashboard, subscribed to devices/+/status, receives the update. A dashboard that connects later would get the retained value at once.' },
+    { phase: 'Command', from: 'ctl', to: 'brk', label: 'PUBLISH cmd/set-speed QoS 1', detail: 'An operator lowers the press speed. The control service publishes to devices/press4/cmd with QoS 1 and a command ID in the payload.' },
     { from: 'brk', to: 'dev', label: 'PUBLISH set-speed packetId 12', detail: 'The broker pushes the command down the existing connection. No inbound port on the device is needed, which is why this works behind carrier NAT.' },
-    { from: 'dev', to: 'brk', label: 'PUBACK 12', tone: 'ok', detail: 'The device acknowledges. Had the ack been lost, the broker would resend with the DUP flag, so the device deduplicates by command ID.' },
-    { from: 'dev', to: 'dev', label: 'signal lost, no PINGREQ', tone: 'warn', detail: 'The truck carrying a sensor or the factory network drops. The device sends nothing, not even a ping.' },
-    { from: 'brk', to: 'dash', label: 'will: status offline', tone: 'warn', detail: 'After 90 s (1.5 times keep-alive) the broker gives up on the connection and publishes the will. The retained status flips to offline for everyone.' },
+    { from: 'dev', to: 'brk', label: 'PUBACK 12', tone: 'ok', state: { dev: 'speed lowered' }, detail: 'The device acknowledges. Had the ack been lost, the broker would resend with the DUP flag, so the device deduplicates by command ID.' },
+    { phase: 'Disconnect', from: 'dev', to: 'dev', label: 'signal lost, no PINGREQ', tone: 'warn', state: { dev: 'no signal' }, detail: 'The truck carrying a sensor or the factory network drops. The device sends nothing, not even a ping.' },
+    { from: 'brk', to: 'dash', label: 'will: status offline', tone: 'warn', state: { dash: 'press4: offline', brk: 'will fired' }, detail: 'After 90 s (1.5 times keep-alive) the broker gives up on the connection and publishes the will. The retained status flips to offline for everyone.' },
   ]}
 />
 
@@ -402,6 +402,22 @@ mosquitto_pub -h localhost -t 'devices/press4/cmd' -q 1 -m '{"id":"c-91","speed"
 <Callout type="analogy">
 MQTT is a **radio dispatch room**. Each truck has one open radio channel to dispatch (the broker). Trucks announce on named channels like "north/truck7/location", and anyone tuned to "north/+" hears it. The board on the wall shows each truck's last reported position (retained messages). Every driver has told dispatch in advance "if you lose me, tell everyone I am off the air" (last will). Important orders are repeated until the driver says "copy" (QoS 1).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A device publishes to `devices/press4/sensors/temp`. Which subscription filter receives it?"
+  options={['devices/+/status', 'devices/+', 'devices/+/+', 'devices/#']}
+  answer={3}
+  explain="`+` matches exactly one topic level, so none of the `+` filters reach three levels below devices. `#` matches any number of remaining levels."
+/>
+
+<Quiz
+  q="A device with a retained online status and a last will of offline shuts down cleanly by sending a normal DISCONNECT. What do dashboards see?"
+  options={['The will fires and status becomes offline', 'Still online, because a normal DISCONNECT discards the will, so the device should publish offline itself first', 'The broker deletes the retained status', 'Offline, but only after 1.5 times the keep-alive']}
+  answer={1}
+  explain="The will is only for unexpected loss of the connection. A clean shutdown must update the retained status explicitly, or in MQTT 5 disconnect with the reason code that asks the broker to send the will."
+/>
 
 ## Interview questions
 

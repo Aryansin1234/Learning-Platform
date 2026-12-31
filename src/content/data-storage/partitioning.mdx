@@ -102,15 +102,15 @@ Follow a date-range query through the planner, then a second query that cannot b
     { id: 'p04', label: 'orders_2026_04', sub: 'Apr partition', x: 80, y: 84, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'pg', label: "WHERE order_date >= '2026-03-01' ...", detail: 'The query filters on order_date, the partition key, with a range from 1 March up to (but not including) 1 April.' },
-    { from: 'pg', to: 'pg', label: 'compare with partition bounds', detail: 'The planner reads each partition bound from the catalog, for example FROM 2026-03-01 TO 2026-04-01, and tests which ones can overlap the filter.' },
-    { from: 'pg', to: 'pg', label: 'prune Feb, Apr, default', tone: 'warn', detail: 'Partitions whose range cannot match are removed from the plan. EXPLAIN shows only one child table under the Append node.' },
-    { from: 'pg', to: 'p03', label: 'Seq Scan on orders_2026_03', detail: 'Only the March partition is read. Scanning one month is fast even without an index, because the other months never get touched.' },
-    { from: 'p03', to: 'pg', label: '41,280 rows', detail: 'Rows from the single surviving partition flow back to the executor.' },
-    { from: 'pg', to: 'pg', label: 'Aggregate sum(amount)', detail: 'The sum is computed over March only.' },
-    { from: 'pg', to: 'app', label: '1 row in 38 ms', tone: 'ok', detail: 'The same query on an unpartitioned table would read years of orders.' },
-    { from: 'app', to: 'pg', label: 'WHERE customer_id = 7 (no date)', detail: 'A second query filters only on customer_id. Nothing in it tells the planner which months can match.' },
-    { from: 'pg', to: 'p02', label: 'scan every partition', tone: 'bad', detail: 'No pruning is possible, so the plan visits all partitions (using the per-partition customer_id index if it exists). This is why the partition key should match the most common filter.' },
+    { phase: 'Planning', from: 'app', to: 'pg', label: "WHERE order_date >= '2026-03-01' ...", ms: 1, detail: 'The query filters on order_date, the partition key, with a range from 1 March up to (but not including) 1 April.' },
+    { from: 'pg', to: 'pg', label: 'compare with partition bounds', ms: 0.5, detail: 'The planner reads each partition bound from the catalog, for example FROM 2026-03-01 TO 2026-04-01, and tests which ones can overlap the filter.' },
+    { from: 'pg', to: 'pg', label: 'prune Feb, Apr, default', tone: 'warn', ms: 0.5, state: { pg: '1 partition left' }, detail: 'Partitions whose range cannot match are removed from the plan. EXPLAIN shows only one child table under the Append node.' },
+    { phase: 'Pruned scan', from: 'pg', to: 'p03', label: 'Seq Scan on orders_2026_03', ms: 30, state: { p03: 'scanning' }, detail: 'Only the March partition is read. Scanning one month is fast even without an index, because the other months never get touched.' },
+    { from: 'p03', to: 'pg', label: '41,280 rows', ms: 3, state: { p03: null, pg: '41,280 rows' }, detail: 'Rows from the single surviving partition flow back to the executor.' },
+    { from: 'pg', to: 'pg', label: 'Aggregate sum(amount)', ms: 2, detail: 'The sum is computed over March only.' },
+    { from: 'pg', to: 'app', label: '1 row in 38 ms', tone: 'ok', ms: 1, state: { app: '1 row · 38 ms', pg: null }, detail: 'The same query on an unpartitioned table would read years of orders.' },
+    { phase: 'No pruning', from: 'app', to: 'pg', label: 'WHERE customer_id = 7 (no date)', ms: 1, state: { pg: 'no partition key' }, detail: 'A second query filters only on customer_id. Nothing in it tells the planner which months can match.' },
+    { from: 'pg', to: 'p02', label: 'scan every partition', tone: 'bad', ms: 450, state: { p02: 'scanned', p03: 'scanned', p04: 'scanned' }, detail: 'No pruning is possible, so the plan visits all partitions (using the per-partition customer_id index if it exists). This is why the partition key should match the most common filter.' },
   ]}
 />
 
@@ -221,6 +221,22 @@ Every shard is a partition, but not every partition is a shard.
 <Callout type="analogy">
 A **library** does not keep every book in one giant pile. It splits them into sections: fiction, science, history. It is still one library with one catalogue, but to find a physics book you only walk to the science section. That is partition pruning. Opening a second library building across town for some sections is sharding.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Retention rules require removing orders older than two years every month. The table is range-partitioned by month. What is the best way to do it?"
+  options={['DETACH and DROP the oldest monthly partition', 'DELETE rows older than two years, then VACUUM', 'TRUNCATE the parent table and reload recent data', 'UPDATE old rows to set a deleted flag']}
+  answer={0}
+  explain="Dropping a partition is a quick metadata operation with no row-by-row WAL, no dead tuples and no vacuum work, unlike a mass DELETE."
+/>
+
+<Quiz
+  q="A PostgreSQL orders table is partitioned by order_date. You want a UNIQUE constraint on order_id. What does PostgreSQL require?"
+  options={['Nothing; global unique indexes across partitions are supported', 'A trigger on the parent table only', 'The constraint must include the partition key, for example (order_id, order_date)', 'The table must switch to hash partitioning']}
+  answer={2}
+  explain="Unique indexes are local to each partition, so uniqueness can only be enforced when the partition key is part of the constraint. Global uniqueness on order_id alone needs another mechanism."
+/>
 
 ## Interview questions
 

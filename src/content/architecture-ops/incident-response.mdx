@@ -94,15 +94,15 @@ flowchart LR
     { id: 'cust', label: 'Customers', sub: 'subscribers', x: 70, y: 86, kind: 'client' },
   ]}
   steps={[
-    { from: 'mon', to: 'pd', label: 'checkout p99 SLO fast burn', tone: 'bad', detail: 'The latency SLO for checkout is burning at 15 times the allowed rate. The monitor triggers a high-urgency incident.' },
-    { from: 'pd', to: 'oc', label: 'page: phone + push', detail: 'The primary on-call acknowledges within 2 minutes. That time is the time to acknowledge.' },
-    { from: 'oc', to: 'chan', label: '/inc declare SEV2', tone: 'warn', detail: 'About 15% of checkouts are timing out, a subset of users, so SEV2. A dedicated channel is created and the on-call is the first incident commander.' },
-    { from: 'chan', to: 'chan', label: 'assign IC, ops, comms roles', detail: 'A second engineer takes the IC role so the on-call can focus on operations. Support lead takes comms.' },
-    { from: 'chan', to: 'sp', label: 'Investigating: slow checkout', detail: 'Comms posts the first update within 10 minutes: what users see, not internal guesses.' },
+    { phase: 'Detection', from: 'mon', to: 'pd', label: 'checkout p99 SLO fast burn', tone: 'bad', state: { mon: 'burn 15x' }, detail: 'The latency SLO for checkout is burning at 15 times the allowed rate. The monitor triggers a high-urgency incident.' },
+    { from: 'pd', to: 'oc', label: 'page: phone + push', state: { oc: 'acked in 2 min' }, detail: 'The primary on-call acknowledges within 2 minutes. That time is the time to acknowledge.' },
+    { phase: 'Coordination', from: 'oc', to: 'chan', label: '/inc declare SEV2', tone: 'warn', state: { chan: 'SEV2 open' }, detail: 'About 15% of checkouts are timing out, a subset of users, so SEV2. A dedicated channel is created and the on-call is the first incident commander.' },
+    { from: 'chan', to: 'chan', label: 'assign IC, ops, comms roles', state: { chan: 'SEV2 · roles assigned' }, detail: 'A second engineer takes the IC role so the on-call can focus on operations. Support lead takes comms.' },
+    { from: 'chan', to: 'sp', label: 'Investigating: slow checkout', state: { sp: 'Investigating' }, detail: 'Comms posts the first update within 10 minutes: what users see, not internal guesses.' },
     { from: 'sp', to: 'cust', label: 'email + RSS notification', detail: 'Subscribers are notified. Support links the page instead of answering each ticket.' },
-    { from: 'oc', to: 'flag', label: 'new-recs-widget: OFF', tone: 'ok', detail: 'The timeline shows latency rose when a new recommendations widget was ramped to 50%. Turning the flag off is the safest mitigation, faster than a rollback.' },
-    { from: 'mon', to: 'chan', label: 'p99 back to 280 ms', tone: 'ok', detail: 'Latency recovers within minutes. Mitigated. The IC keeps the incident open while the team watches for 30 minutes.' },
-    { from: 'chan', to: 'sp', label: 'Resolved', tone: 'ok', detail: 'Comms marks the incident resolved with a short summary. Total customer impact: 41 minutes.' },
+    { phase: 'Mitigation', from: 'oc', to: 'flag', label: 'new-recs-widget: OFF', tone: 'ok', state: { flag: 'new-recs-widget OFF' }, detail: 'The timeline shows latency rose when a new recommendations widget was ramped to 50%. Turning the flag off is the safest mitigation, faster than a rollback.' },
+    { from: 'mon', to: 'chan', label: 'p99 back to 280 ms', tone: 'ok', state: { mon: 'p99 280 ms', chan: 'SEV2 · mitigated' }, detail: 'Latency recovers within minutes. Mitigated. The IC keeps the incident open while the team watches for 30 minutes.' },
+    { phase: 'Resolution', from: 'chan', to: 'sp', label: 'Resolved', tone: 'ok', state: { sp: 'Resolved', chan: 'resolved · 41 min' }, detail: 'Comms marks the incident resolved with a short summary. Total customer impact: 41 minutes.' },
     { from: 'chan', to: 'chan', label: 'postmortem doc, review in 5 days', detail: 'The bot exports the timeline into a postmortem template and assigns an owner. The widget stays off until the cause is fixed.' },
   ]}
 />
@@ -226,6 +226,22 @@ A **game day** is a planned exercise where you cause or simulate a failure and p
 <Callout type="analogy">
 A **fire brigade**. The dispatcher pages the crew (on-call), the chief at the scene (incident commander) does not hold a hose but decides where the hoses go, one firefighter talks to the neighbours and the press (comms). First they put the fire out (mitigate), then find out why it started (resolve), and afterwards the fire investigator writes a report that leads to new building codes (postmortem action items), not to blaming whoever lit the stove.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Which first status page update is best during a checkout incident?"
+  options={['We are investigating connection pool exhaustion in the recommendations service.', 'Some customers are seeing slow or failed checkouts. We are investigating and will update within 30 minutes.', 'All systems operational.', 'No update until the root cause is known.']}
+  answer={1}
+  explain="Early updates describe user impact in plain language and promise the next update time. Internal guesses can be wrong and mean nothing to customers."
+/>
+
+<Quiz
+  q="A flag change mitigated the incident and metrics look normal again. When should the incident commander resolve it?"
+  options={['Immediately, since metrics are normal', 'Only once the root cause is fixed in code', 'After a short watch period confirms stability, with the remaining work tracked through the postmortem', 'Only after the postmortem meeting has happened']}
+  answer={2}
+  explain="Resolving tracks user impact, not the code fix. A short watch catches relapses, and the root cause fix becomes a postmortem action item rather than keeping the incident open for days."
+/>
 
 ## Interview questions
 

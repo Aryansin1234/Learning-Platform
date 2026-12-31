@@ -364,13 +364,13 @@ Design choices worth defending:
     { id: 'obs', label: 'Metrics', sub: 'outcome rates', x: 90, y: 50, kind: 'queue' },
   ]}
   steps={[
-    { from: 'agent', to: 'gw', label: 'messages + tool schemas', detail: 'Tools are defined with closed schemas, enums for modes and nullable optional fields. Only tools relevant to this step are offered, which raises selection accuracy.' },
-    { from: 'gw', to: 'llm', label: 'strict mode on', detail: 'The provider or engine constrains decoding so the tool name is from the list and arguments match the schema.' },
-    { from: 'llm', to: 'agent', label: 'refund_order with order_id ORD-5521', detail: 'Syntax is guaranteed. Whether ORD-5521 is the right order, and whether refund is the right tool, is not.' },
-    { from: 'agent', to: 'val', label: 'validate args and permissions', tone: 'warn', detail: 'Checks: order exists and belongs to this customer, amount within total, tool allowed for this user role. Semantic failures go back to the model with the error.' },
-    { from: 'val', to: 'tool', label: 'call with idempotency key', tone: 'ok', detail: 'An idempotency key derived from the conversation and step means a retried agent step cannot refund twice. See the idempotency topic.' },
-    { from: 'tool', to: 'agent', label: 'structured result or typed error', detail: 'Tool errors are returned to the model as structured messages it can act on, such as order_not_found, rather than stack traces.' },
-    { from: 'agent', to: 'obs', label: 'record outcome per tool', detail: 'Parse rate, schema-valid rate, semantic-valid rate, wrong-tool rate and repair rate per tool and model version. At a million calls a day, 0.1 percent is a thousand incidents.' },
+    { phase: 'Generation', from: 'agent', to: 'gw', label: 'messages + tool schemas', ms: 5, detail: 'Tools are defined with closed schemas, enums for modes and nullable optional fields. Only tools relevant to this step are offered, which raises selection accuracy.' },
+    { from: 'gw', to: 'llm', label: 'strict mode on', ms: 20, state: { gw: 'strict: on' }, detail: 'The provider or engine constrains decoding so the tool name is from the list and arguments match the schema.' },
+    { from: 'llm', to: 'agent', label: 'refund_order with order_id ORD-5521', ms: 600, state: { agent: 'refund_order(ORD-5521)' }, detail: 'Syntax is guaranteed. Whether ORD-5521 is the right order, and whether refund is the right tool, is not.' },
+    { phase: 'Validation', from: 'agent', to: 'val', label: 'validate args and permissions', tone: 'warn', ms: 15, state: { val: 'owner ok, amount ok' }, detail: 'Checks: order exists and belongs to this customer, amount within total, tool allowed for this user role. Semantic failures go back to the model with the error.' },
+    { phase: 'Execution', from: 'val', to: 'tool', label: 'call with idempotency key', tone: 'ok', ms: 80, state: { tool: 'idem key stored' }, detail: 'An idempotency key derived from the conversation and step means a retried agent step cannot refund twice. See the idempotency topic.' },
+    { from: 'tool', to: 'agent', label: 'structured result or typed error', ms: 10, state: { agent: 'result: refunded' }, detail: 'Tool errors are returned to the model as structured messages it can act on, such as order_not_found, rather than stack traces.' },
+    { phase: 'Telemetry', from: 'agent', to: 'obs', label: 'record outcome per tool', ms: 1, state: { obs: 'semantic-valid 99.9%' }, detail: 'Parse rate, schema-valid rate, semantic-valid rate, wrong-tool rate and repair rate per tool and model version. At a million calls a day, 0.1 percent is a thousand incidents.' },
   ]}
 />
 
@@ -473,6 +473,22 @@ Reliability tactics beyond decoding:
 <Callout type="analogy">
 Constrained decoding is a **form with fixed boxes and drop-down menus** instead of a blank sheet of paper. The person filling it in cannot write in the margins or skip the date box, so every form can be scanned by a machine. But the form cannot stop them from picking the wrong option in a drop-down, writing a made-up account number, or running out of space in the last box. That is why someone still checks the form (validation) and sends it back with a note when it is wrong (repair).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A provider’s strict tool mode requires every property to be listed as required. How do you model an optional `coupon_code`?"
+  options={['Leave it out of the schema and parse it from free text', 'Keep it required but allow the type string or null', 'Set additionalProperties to true', 'Mention it only in the field description']}
+  answer={1}
+  explain="Strict modes such as OpenAI structured outputs require all keys; optionality is expressed as a nullable type. The model then emits null when there is no coupon instead of inventing one."
+/>
+
+<Quiz
+  q="You run a million strict-mode tool calls a day. Which failure can still happen at a meaningful rate?"
+  options={['Output that is not parseable JSON', 'An enum value outside the allowed list', 'A missing required key', 'A well-formed call with the wrong order_id or the wrong tool']}
+  answer={3}
+  explain="Constrained decoding guarantees syntax and types, not meaning. Semantic validation against real data and permissions is still needed before the side effect runs."
+/>
 
 ## Interview questions
 

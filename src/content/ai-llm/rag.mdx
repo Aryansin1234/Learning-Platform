@@ -181,15 +181,15 @@ After generation, the application maps `[S1]` style markers back to URLs and can
     { id: 'llm', label: 'LLM', sub: 'generator', x: 58, y: 88, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'api', label: 'How many vacation days carry over?', detail: 'The request arrives with the user identity from SSO. The service loads the user group memberships for access control.' },
-    { from: 'api', to: 'api', label: 'rewrite query', detail: 'Using recent chat history, the service rewrites the question into a standalone query and keeps the original for the final prompt.' },
-    { from: 'api', to: 'emb', label: 'embed(query)', detail: 'The query is embedded with the same model used at ingestion time.' },
-    { from: 'api', to: 'vdb', label: 'top 50, filter acl and region', detail: 'The vector search runs with metadata filters applied inside the index, so only chunks this user may read are considered.' },
-    { from: 'vdb', to: 'api', label: '50 candidate chunks', tone: 'ok', detail: 'Candidates come back with scores, text and metadata such as title, URL and updated_at.' },
-    { from: 'api', to: 'rr', label: 'score(query, chunk) x 50', detail: 'A cross-encoder reads each query and chunk pair together and produces a more accurate relevance score.' },
-    { from: 'rr', to: 'api', label: 'best 6 chunks', tone: 'ok', detail: 'The service drops duplicates, orders the chunks and fits them into the token budget with IDs S1 to S6.' },
-    { from: 'api', to: 'llm', label: 'system rules + sources + question', detail: 'The prompt instructs the model to answer only from sources, cite them and admit when the answer is missing.' },
-    { from: 'llm', to: 'user', label: 'Up to 5 days carry over [S2]', tone: 'ok', detail: 'The answer streams back. Citation markers are mapped to links, and the trace is logged for evaluation.' },
+    { phase: 'Query prep', from: 'user', to: 'api', label: 'How many vacation days carry over?', ms: 30, state: { api: 'ACL groups loaded' }, detail: 'The request arrives with the user identity from SSO. The service loads the user group memberships for access control.' },
+    { from: 'api', to: 'api', label: 'rewrite query', ms: 250, state: { api: 'standalone query' }, detail: 'Using recent chat history, the service rewrites the question into a standalone query and keeps the original for the final prompt.' },
+    { phase: 'Retrieval', from: 'api', to: 'emb', label: 'embed(query)', ms: 20, detail: 'The query is embedded with the same model used at ingestion time.' },
+    { from: 'api', to: 'vdb', label: 'top 50, filter acl and region', ms: 20, detail: 'The vector search runs with metadata filters applied inside the index, so only chunks this user may read are considered.' },
+    { from: 'vdb', to: 'api', label: '50 candidate chunks', tone: 'ok', ms: 5, state: { api: '50 candidates' }, detail: 'Candidates come back with scores, text and metadata such as title, URL and updated_at.' },
+    { phase: 'Rerank', from: 'api', to: 'rr', label: 'score(query, chunk) x 50', ms: 80, detail: 'A cross-encoder reads each query and chunk pair together and produces a more accurate relevance score.' },
+    { from: 'rr', to: 'api', label: 'best 6 chunks', tone: 'ok', ms: 5, state: { api: 'top 6 as S1 to S6' }, detail: 'The service drops duplicates, orders the chunks and fits them into the token budget with IDs S1 to S6.' },
+    { phase: 'Generation', from: 'api', to: 'llm', label: 'system rules + sources + question', ms: 500, state: { llm: 'grounded on 6 sources' }, detail: 'The prompt instructs the model to answer only from sources, cite them and admit when the answer is missing.' },
+    { from: 'llm', to: 'user', label: 'Up to 5 days carry over [S2]', tone: 'ok', ms: 1500, state: { user: 'answer cites S2' }, detail: 'The answer streams back. Citation markers are mapped to links, and the trace is logged for evaluation.' },
   ]}
 />
 
@@ -406,6 +406,22 @@ A full design walkthrough is in [Design a RAG Assistant](#/agentic-ai/design-rag
 <Callout type="analogy">
 RAG is an **open-book exam**. The student (the LLM) is smart and writes well, but instead of answering from memory, they first go to the library (the index), pull the few most relevant pages, and write an answer with footnotes. If the librarian brings the wrong pages, even the best student gives a wrong answer, which is why most of the work goes into the library.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="To improve answers, a team raises the number of chunks passed to the LLM from 6 to 30. What is the most likely outcome?"
+  options={['Strictly better answers, since recall can only go up', 'Higher cost and latency, and answers can get worse as the relevant facts are diluted by distractors', 'No extra cost, because retrieved text is free with prompt caching', 'Hallucinations become impossible']}
+  answer={1}
+  explain="More context raises token cost and TTFT, and models use facts buried among many marginal chunks less reliably. A reranker plus a small, high-precision set usually beats a large dump."
+/>
+
+<Quiz
+  q="An engineer upgrades the query-side embedding model but leaves the existing document vectors untouched. What happens?"
+  options={['A small quality gain from the better model', 'Only latency changes', 'Nothing, because cosine similarity is model independent', 'Retrieval degrades badly, because query and document vectors now live in different vector spaces']}
+  answer={3}
+  explain="Similarity only means something between vectors from the same model. A model change requires re-embedding the corpus, usually into a new index with a cutover after evaluation."
+/>
 
 ## Interview questions
 

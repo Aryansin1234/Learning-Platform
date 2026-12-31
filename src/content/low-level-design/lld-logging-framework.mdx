@@ -218,14 +218,14 @@ sequenceDiagram
     { id: 'file', label: 'RollingFileAppender', sub: 'PatternLayout', x: 92, y: 70, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'lg', label: 'debug("charge ok id={}", id)', detail: 'The call reaches the gateway logger with a message template and an argument. No string has been built yet.' },
-    { from: 'lg', to: 'lg', label: 'DEBUG >= effective DEBUG: enabled', tone: 'ok', detail: 'One volatile read and an integer compare. If the level were INFO, the method would return here with no allocation.' },
-    { from: 'lg', to: 'lg', label: 'new LogEvent(time, thread, MDC copy)', detail: 'The event captures everything that depends on the calling thread now: thread name, timestamp and a snapshot of the MDC map, because the writer thread runs later and elsewhere.' },
-    { from: 'lg', to: 'lp', label: 'callAppenders: walk to parent', detail: 'The gateway logger has no appenders of its own, so the walk moves up to com.shop.payment.' },
-    { from: 'lp', to: 'async', label: 'append(event)', detail: 'The payment logger appender is an AsyncAppender wrapping the rolling file. Because additivity is false, the walk stops here and root never sees the event.' },
-    { from: 'async', to: 'async', label: 'queue.offer(event): accepted', tone: 'ok', detail: 'A bounded ArrayBlockingQueue. If it were full, the overflow policy decides: block, drop DEBUG and INFO, or drop the oldest. The request thread returns in under a microsecond.' },
-    { from: 'writer', to: 'async', label: 'queue.take()', detail: 'The background writer drains events, often in batches with drainTo, so file writes are amortised.' },
-    { from: 'writer', to: 'file', label: 'append: filter, format, write', tone: 'ok', detail: 'The file appender runs its filters, formats the line with PatternLayout and writes bytes under its own lock. Only this thread writes the file, so lines never interleave.' },
+    { phase: 'Level gate', from: 'app', to: 'lg', label: 'debug("charge ok id={}", id)', detail: 'The call reaches the gateway logger with a message template and an argument. No string has been built yet.' },
+    { from: 'lg', to: 'lg', label: 'DEBUG >= effective DEBUG: enabled', tone: 'ok', state: { lg: 'DEBUG enabled' }, detail: 'One volatile read and an integer compare. If the level were INFO, the method would return here with no allocation.' },
+    { from: 'lg', to: 'lg', label: 'new LogEvent(time, thread, MDC copy)', state: { lg: 'event + MDC snapshot' }, detail: 'The event captures everything that depends on the calling thread now: thread name, timestamp and a snapshot of the MDC map, because the writer thread runs later and elsewhere.' },
+    { phase: 'Hierarchy walk', from: 'lg', to: 'lp', label: 'callAppenders: walk to parent', detail: 'The gateway logger has no appenders of its own, so the walk moves up to com.shop.payment.' },
+    { from: 'lp', to: 'async', label: 'append(event)', state: { lp: 'walk stops here' }, detail: 'The payment logger appender is an AsyncAppender wrapping the rolling file. Because additivity is false, the walk stops here and root never sees the event.' },
+    { from: 'async', to: 'async', label: 'queue.offer(event): accepted', tone: 'ok', state: { async: 'queue 1 / 8192' }, detail: 'A bounded ArrayBlockingQueue. If it were full, the overflow policy decides: block, drop DEBUG and INFO, or drop the oldest. The request thread returns in under a microsecond.' },
+    { phase: 'Async write', from: 'writer', to: 'async', label: 'queue.take()', state: { async: 'queue 0 / 8192' }, detail: 'The background writer drains events, often in batches with drainTo, so file writes are amortised.' },
+    { from: 'writer', to: 'file', label: 'append: filter, format, write', tone: 'ok', state: { file: 'line written' }, detail: 'The file appender runs its filters, formats the line with PatternLayout and writes bytes under its own lock. Only this thread writes the file, so lines never interleave.' },
   ]}
 />
 
@@ -664,6 +664,22 @@ Start with the three questions every log call answers: is it enabled (level), ho
 <Callout type="analogy">
 A **company mailroom**. Every employee (logger) has a rank threshold: notes below it go in the bin at the desk, before anyone walks anywhere (level check). A note that passes is put in a sealed envelope with the date and sender stamped on it (immutable event). The envelope travels up the management chain (hierarchy); each manager has their own outboxes (appenders), and some managers say "do not send copies further up" (additivity off). Each outbox has a clerk who types the note in the house style (layout) and files it. For the busy outboxes, notes go into a tray of fixed size and a runner files them later (async appender); when the tray is full, routine memos are thrown away but urgent ones are kept.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An appender has three filters in order: LevelFilter returns NEUTRAL, MarkerFilter returns DENY, ThresholdFilter would return ACCEPT. What happens to the event?"
+  options={['It is logged, because the last filter accepts', 'It is logged, because NEUTRAL counts as accept', 'It is dropped, because the chain stops at the first definite answer, DENY', 'It is passed to the root logger instead']}
+  answer={2}
+  explain="NEUTRAL defers to the next filter; ACCEPT or DENY ends the chain. ThresholdFilter is never consulted."
+/>
+
+<Quiz
+  q="Logger `com.shop.payment` has an AsyncAppender and additivity false; root has a ConsoleAppender. Where does an event logged by `com.shop.payment.gateway` end up?"
+  options={['Only in the payment AsyncAppender, because the walk stops at the non-additive logger', 'In both the file and the console', 'Only on the console', 'Nowhere, because the gateway logger has no appenders']}
+  answer={0}
+  explain="The walk climbs from gateway to payment, calls its appenders and stops because additivity is false, so root never sees it."
+/>
 
 ## Interview questions
 

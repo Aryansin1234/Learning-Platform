@@ -182,16 +182,16 @@ Too small and chunks lose context; too large and the embedding becomes a blurry 
     { id: 'llm', label: 'LLM', sub: 'chat completion', x: 60, y: 86, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'app', label: 'How do I rotate API keys?', detail: 'The question arrives with the user session, which tells the service the tenant is acme and the user role.' },
-    { from: 'app', to: 'embed', label: 'POST /embeddings', detail: 'The question is embedded with the same model used at ingest time. Mixing models makes the vectors incomparable.' },
-    { from: 'embed', to: 'app', label: 'float[1536]', tone: 'ok', detail: 'A normalised 1536-dimension vector comes back in tens of milliseconds.' },
-    { from: 'app', to: 'vdb', label: 'search limit=50, tenant=acme', detail: 'Qdrant walks the HNSW graph while applying the tenant filter, and the service also runs a BM25 query for exact terms like API key.' },
-    { from: 'vdb', to: 'app', label: '50 chunks + scores', tone: 'ok', detail: 'Candidates come back with their text and metadata. The two result lists are merged with reciprocal rank fusion.' },
-    { from: 'app', to: 'rerank', label: 'rerank(query, 50 chunks)', detail: 'A cross-encoder reads the question and each chunk together and scores relevance more accurately than vector distance.' },
-    { from: 'rerank', to: 'app', label: 'top 5 chunks', tone: 'ok', detail: 'Only the five best chunks are kept, to fit the context window and reduce cost and distraction.' },
-    { from: 'app', to: 'llm', label: 'system + 5 chunks + question', detail: 'The prompt tells the model to answer only from the provided sources and cite them by ID.' },
-    { from: 'llm', to: 'app', label: 'answer with [doc-12] citations', tone: 'ok', detail: 'The model returns a grounded answer. The service can check that every cited ID was in the context.' },
-    { from: 'app', to: 'user', label: 'streamed answer + source links', tone: 'ok', detail: 'Tokens stream to the browser, with links to the source documents so the user can verify.' },
+    { phase: 'Embed', from: 'user', to: 'app', label: 'How do I rotate API keys?', ms: 30, state: { app: 'tenant acme' }, detail: 'The question arrives with the user session, which tells the service the tenant is acme and the user role.' },
+    { from: 'app', to: 'embed', label: 'POST /embeddings', ms: 20, detail: 'The question is embedded with the same model used at ingest time. Mixing models makes the vectors incomparable.' },
+    { from: 'embed', to: 'app', label: 'float[1536]', tone: 'ok', ms: 20, state: { app: 'query vector ready' }, detail: 'A normalised 1536-dimension vector comes back in tens of milliseconds.' },
+    { phase: 'Retrieve', from: 'app', to: 'vdb', label: 'search limit=50, tenant=acme', ms: 5, detail: 'Qdrant walks the HNSW graph while applying the tenant filter, and the service also runs a BM25 query for exact terms like API key.' },
+    { from: 'vdb', to: 'app', label: '50 chunks + scores', tone: 'ok', ms: 5, state: { app: '50 candidates (RRF)' }, detail: 'Candidates come back with their text and metadata. The two result lists are merged with reciprocal rank fusion.' },
+    { phase: 'Rerank', from: 'app', to: 'rerank', label: 'rerank(query, 50 chunks)', ms: 40, detail: 'A cross-encoder reads the question and each chunk together and scores relevance more accurately than vector distance.' },
+    { from: 'rerank', to: 'app', label: 'top 5 chunks', tone: 'ok', ms: 10, state: { app: 'top 5 chunks' }, detail: 'Only the five best chunks are kept, to fit the context window and reduce cost and distraction.' },
+    { phase: 'Generate', from: 'app', to: 'llm', label: 'system + 5 chunks + question', ms: 300, state: { llm: 'generating' }, detail: 'The prompt tells the model to answer only from the provided sources and cite them by ID.' },
+    { from: 'llm', to: 'app', label: 'answer with [doc-12] citations', tone: 'ok', ms: 1500, state: { llm: null, app: 'citations verified' }, detail: 'The model returns a grounded answer. The service can check that every cited ID was in the context.' },
+    { from: 'app', to: 'user', label: 'streamed answer + source links', tone: 'ok', ms: 30, detail: 'Tokens stream to the browser, with links to the source documents so the user can verify.' },
   ]}
 />
 
@@ -274,6 +274,22 @@ Too small and chunks lose context; too large and the embedding becomes a blurry 
 <Callout type="analogy">
 Think of a huge **library where books are shelved by topic, not by title**. Books about similar things sit physically near each other (embeddings). To find what you need, you do not read every shelf; you follow signposts from the big hall to the right wing, then the right aisle, then the right shelf (HNSW layers). A librarian then reads the 50 books you pulled and hands you the best 5 (reranker), and you write your report only from those books (RAG).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="You store 10 million chunks as 1536-dimension float32 embeddings. Roughly how much memory do the raw vectors need, before any index overhead?"
+  options={['About 61 GB', 'About 6 GB', 'About 15 GB', 'About 600 GB']}
+  answer={0}
+  explain="10 million × 1536 × 4 bytes is about 61 GB. HNSW links add more on top, which is why quantization or disk-based indexes matter at this scale."
+/>
+
+<Quiz
+  q="You enable scalar quantization, storing each float32 dimension as int8. By what factor does vector memory shrink, and how is recall usually protected?"
+  options={['2×, with no recall loss at all', '4×, rescoring the top candidates with the original vectors', '8×, by doubling the number of dimensions', '32×, by switching to Euclidean distance']}
+  answer={1}
+  explain="int8 uses 1 byte instead of 4. The quantized index finds candidates fast, then full-precision vectors rerank a small oversampled set to recover most of the lost recall."
+/>
 
 ## Interview questions
 

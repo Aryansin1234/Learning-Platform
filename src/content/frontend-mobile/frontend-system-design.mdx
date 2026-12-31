@@ -1,0 +1,380 @@
+export const meta = {
+  title: 'Frontend System Design Framework',
+  summary: 'A repeatable way to design client-side systems in interviews and at work: the RADIO framework, how frontend rounds differ from backend rounds, and worked news feed and autocomplete designs.',
+  level: 'Core',
+  tags: ['RADIO', 'frontend interview', 'news feed', 'autocomplete', 'component architecture', 'API design', 'performance', 'accessibility'],
+  order: 1,
+};
+
+<Callout type="tldr">
+Frontend system design is about the **client**: how the UI is split into components, where state lives, what the API between client and server looks like, and how the app stays fast, accessible and resilient on real devices and networks. The **RADIO** framework (Requirements, Architecture, Data model, Interface, Optimizations) gives you a structure so you cover all of it in 45 minutes without drifting into database sharding.
+</Callout>
+
+## Definition
+
+**Frontend system design** is the practice of designing the client-side architecture of a product feature or app: components, state, data flow, network contracts, rendering, performance, accessibility and internationalisation. The backend is usually treated as a black box with an API you are allowed to shape.
+
+**RADIO** is a five-step framework, popularised by GreatFrontEnd, for structuring that design:
+
+1. **R**equirements: what the feature must do, for whom, on which devices, under which constraints.
+2. **A**rchitecture: the major components and how they talk (view, controller, client store, server).
+3. **D**ata model: the entities the client holds and where each piece of state lives.
+4. **I**nterface (API): the contracts between components and between client and server.
+5. **O**ptimizations: performance, accessibility, offline, security, i18n and other deep dives.
+
+```mermaid
+%% RADIO is a loop: optimizations often send you back to adjust the API or data model
+flowchart LR
+  R["Requirements (5–8 min)"] --> A["Architecture (8–10 min)"]
+  A --> D["Data model (5 min)"]
+  D --> I["Interface / API (8 min)"]
+  I --> O["Optimizations (15+ min)"]
+  O -. new constraint found .-> I
+  O -. state moved .-> D
+```
+
+## Why it matters
+
+- **Frontend rounds are now standard.** Meta, Google, Airbnb, Uber, Atlassian, Stripe and most product companies run a dedicated frontend system design round for senior UI roles (E5 / L5 and above).
+- **The client is a distributed system.** It talks to multiple services over a lossy network, caches data, handles concurrency (races between requests), and runs on devices whose CPU can be 5–10× slower than your laptop.
+- **Users feel frontend decisions directly.** A 100 ms slower interaction or a layout jump is visible; a 100 ms slower database query often is not.
+- **Without a framework you ramble.** Most failed rounds spend 30 minutes on component trees and never reach performance, accessibility or failure handling, which is where senior signal lives.
+
+## How it works
+
+<Steps items={[
+  { title: 'Requirements', detail: 'Clarify core user flows, scale (items, users, update rate), devices, offline needs, accessibility and i18n. Write them down and agree on what is out of scope.' },
+  { title: 'Architecture', detail: 'Draw the client: views, a client store or cache, a data layer, the server API. Say what renders where (server or browser).' },
+  { title: 'Data model', detail: 'List entities and their fields. Mark each as server state (cached copy) or client state (UI only) and say where it lives.' },
+  { title: 'Interface', detail: 'Define server endpoints with request and response shapes, pagination, errors. Define key component props and events.' },
+  { title: 'Optimizations', detail: 'Go deep on two or three areas the interviewer cares about: performance, network, UX states, a11y, offline, security.' },
+]} />
+
+### R: Requirements
+
+Split them into functional and non-functional, and ask about scale even on the frontend: a list of 50 items and a list of 50,000 items are different designs.
+
+| Type | Questions to ask | Example answers (news feed) |
+| --- | --- | --- |
+| Functional | What are the core flows? | Browse feed, like, comment, create a post with an image |
+| Scale | How many items, how often do they change? | Infinite feed, new posts every few seconds |
+| Devices | Desktop, mobile web, low-end Android? | All, with low-end Android as the baseline |
+| Network | Offline? Slow 3G? | Must survive flaky networks; read-only offline is a bonus |
+| Rendering | SEO needed? First load speed? | Feed is behind login, so SEO matters less than fast first paint |
+| Accessibility | Keyboard, screen readers? | WCAG 2.2 AA |
+| i18n | RTL, many locales? | Yes, including Arabic and Hebrew |
+
+### A: Architecture
+
+Describe the client as layers. Keep it framework-agnostic at first, then name tools.
+
+<Layers title="Typical client architecture" items={[
+  { title: 'View / components', detail: 'Presentational components render UI from props. Containers wire data to views.', tags: ['React', 'Vue', 'Svelte'] },
+  { title: 'Controller / hooks', detail: 'Handles user events, orchestrates fetching and mutations, owns UI state like open menus.', tags: ['custom hooks', 'signals'] },
+  { title: 'Client store / cache', detail: 'Normalized or query-keyed copy of server data, plus shared client state.', tags: ['TanStack Query', 'Apollo', 'Zustand'] },
+  { title: 'Data / network layer', detail: 'Fetch wrapper with retries, auth, deduplication, cancellation, WebSocket or SSE connection.', tags: ['fetch', 'AbortController', 'SSE'] },
+  { title: 'Server API', detail: 'REST, GraphQL or a backend-for-frontend that shapes data for this screen.', tags: ['BFF', 'GraphQL'] },
+]} />
+
+```mermaid
+%% News feed client architecture: data flows down, events flow up
+flowchart TB
+  subgraph Client
+    FeedPage["FeedPage (container)"] --> Composer["Composer"]
+    FeedPage --> FeedList["FeedList (virtualized)"]
+    FeedList --> PostCard["PostCard"]
+    PostCard --> Actions["LikeButton / CommentBox"]
+    FeedPage --> Store[("Client cache")]
+    Actions --> Store
+  end
+  Store <--> Net["Network layer"]
+  Net <--> API["Feed API / BFF"]
+  API -. SSE new posts .-> Net
+```
+
+### D: Data model
+
+Name entities, fields, and **who owns them**. Server state is a cache of something the server owns; client state exists only in the browser.
+
+```ts
+type User = { id: string; name: string; avatarUrl: string };
+
+type Post = {
+  id: string;
+  author: User;
+  createdAt: string;        // ISO 8601, formatted on the client per locale
+  text: string;
+  media: { url: string; width: number; height: number; blurhash?: string }[];
+  likeCount: number;
+  likedByMe: boolean;
+};
+
+type FeedState = {
+  postIds: string[];        // order of the feed
+  postsById: Record<string, Post>;  // normalized: one copy per post
+  nextCursor: string | null;
+  pendingNewCount: number;  // "12 new posts" pill
+};
+
+type ComposerState = { draft: string; attachments: File[]; status: 'idle' | 'uploading' | 'error' };
+```
+
+Note `width` and `height` on media: they let you reserve space and avoid layout shift. `ComposerState` is pure client state and can be persisted to `localStorage` so drafts survive a reload.
+
+### I: Interface (API)
+
+Define the server API the client needs. Prefer **cursor pagination** for feeds: offsets break when new items are inserted at the top.
+
+```http
+GET /api/feed?cursor=eyJpZCI6IjkxMiJ9&limit=20
+200 OK
+Cache-Control: private, max-age=0, must-revalidate
+
+{ "items": [ ...20 posts ], "nextCursor": "eyJpZCI6Ijg5MiJ9" }
+
+POST /api/posts/912/like
+Idempotency-Key: 4f1c9a2e-...
+204 No Content
+```
+
+Also define component interfaces for the reusable pieces, for example a `PostCard` taking a `post` and an `onLike` callback, and a `FeedList` taking `items`, `loadMore` and `renderItem`.
+
+### O: Optimizations
+
+Pick the deep dives that matter for this product and say why:
+
+- **Rendering**: SSR or streaming for first paint, CSR for interactions after login.
+- **Long lists**: virtualization (render only about 10–20 visible rows), `IntersectionObserver` sentinel for loading more.
+- **Network**: request deduplication, prefetch the next page, optimistic likes, retries with backoff.
+- **Images**: responsive `srcset`, AVIF/WebP, lazy loading below the fold, blur placeholders.
+- **UX states**: loading skeletons, empty state, error with retry, stale data indicator.
+- **Accessibility**: feed as a list of `article` elements, focus management when new posts load, announce updates via an ARIA live region, full keyboard support.
+- **Security**: escape user content (XSS), a strict Content Security Policy, `rel="noopener"` on outbound links.
+
+### Worked example: autocomplete (typeahead)
+
+Requirements: suggestions as you type, keyboard navigation, works on mobile, results under 100 ms perceived, highlight the matching part.
+
+<Walkthrough
+  title="Autocomplete: one keystroke from input to suggestions"
+  height={340}
+  nodes={[
+    { id: 'user', label: 'User', sub: 'types “rea”', x: 9, y: 50, kind: 'user' },
+    { id: 'ui', label: 'Search input', sub: 'combobox', x: 34, y: 20, kind: 'client' },
+    { id: 'cache', label: 'Results cache', sub: 'in-memory LRU', x: 34, y: 80, kind: 'cache' },
+    { id: 'edge', label: 'CDN / edge', sub: 'cacheable GET', x: 62, y: 50, kind: 'edge' },
+    { id: 'api', label: 'Suggest API', sub: 'BFF', x: 88, y: 20, kind: 'service' },
+    { id: 'index', label: 'Search index', sub: 'prefix trie', x: 88, y: 80, kind: 'db' },
+  ]}
+  steps={[
+    { phase: 'Input', from: 'user', to: 'ui', label: 'keydown “a”', ms: 1, detail: 'The input updates instantly. Typing must never wait on the network.' },
+    { from: 'ui', to: 'ui', label: 'debounce 150 ms', ms: 150, state: { ui: 'debounced' }, detail: 'Wait until the user pauses so we send one request instead of one per keystroke.' },
+    { phase: 'Fetch', from: 'ui', to: 'cache', label: 'get(“rea”)', tone: 'warn', ms: 1, state: { cache: 'miss: rea' }, detail: 'Check the client cache first. Backspacing to an earlier query is answered locally. This time it is a miss.' },
+    { from: 'ui', to: 'edge', label: 'GET /suggest?q=rea&limit=8', ms: 20, state: { ui: 'old request aborted' }, detail: 'The previous in-flight request is aborted with AbortController so a slow old response cannot overwrite a newer one.' },
+    { from: 'edge', to: 'api', label: 'cache miss → forward', ms: 25, detail: 'Popular prefixes are cached at the edge for a few minutes; rare ones go to the origin.' },
+    { from: 'api', to: 'index', label: 'prefix lookup “rea”', ms: 5, detail: 'The index returns top results ranked by popularity and personal history.' },
+    { phase: 'Render', from: 'api', to: 'ui', label: '200 [react, reach, read…]', tone: 'ok', ms: 45, detail: 'A small JSON payload: text plus highlight ranges, not full documents.' },
+    { from: 'ui', to: 'cache', label: 'set(“rea”, results)', ms: 1, state: { cache: 'rea: 8 results' }, detail: 'Store for reuse, with a short TTL and a size cap.' },
+    { from: 'ui', to: 'user', label: 'render listbox + announce', tone: 'ok', ms: 8, state: { ui: '8 suggestions shown' }, detail: 'Render the options with aria-activedescendant and announce “8 suggestions” for screen readers.' },
+  ]}
+/>
+
+The core client logic in a few lines:
+
+```ts
+let controller: AbortController | null = null;
+const cache = new Map<string, Suggestion[]>();
+
+async function fetchSuggestions(q: string): Promise<Suggestion[]> {
+  if (cache.has(q)) return cache.get(q)!;
+  controller?.abort();                  // drop stale in-flight request
+  controller = new AbortController();
+  const res = await fetch(`/suggest?q=${encodeURIComponent(q)}&limit=8`, { signal: controller.signal });
+  const data: Suggestion[] = await res.json();
+  cache.set(q, data);
+  return data;
+}
+
+const onInput = debounce((q: string) => fetchSuggestions(q).then(render).catch(ignoreAbort), 150);
+```
+
+Accessibility follows the WAI-ARIA **combobox** pattern: the input has `role="combobox"`, `aria-expanded` and `aria-controls`; the popup is a `role="listbox"`; arrow keys move `aria-activedescendant`; Enter selects; Escape closes.
+
+<KeyNumbers items={[
+  { value: '100 ms', label: 'Feels instant: target for keystroke-to-feedback' },
+  { value: '150–300 ms', label: 'Typical debounce window for typeahead' },
+  { value: '200 ms', label: 'Good INP threshold at the 75th percentile' },
+  { value: '~170 KB', label: 'Rough compressed JS budget for a fast mobile first load' },
+  { value: '45 min', label: 'Typical round; spend about a third on optimizations' },
+  { value: '5–10×', label: 'Slower CPU on a low-end Android vs a dev laptop' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'RADIO', def: 'Requirements, Architecture, Data model, Interface, Optimizations. A checklist for frontend design rounds.' },
+  { term: 'Server state', def: 'Data owned by the server that the client caches, like posts. Can go stale.' },
+  { term: 'Client state', def: 'Data that exists only in the UI, like an open modal or a draft.' },
+  { term: 'Normalization', def: 'Storing each entity once by id so an update shows everywhere it is rendered.' },
+  { term: 'Cursor pagination', def: 'Paging by an opaque pointer to the last item instead of an offset. Stable when items are inserted.' },
+  { term: 'Virtualization', def: 'Rendering only the rows in or near the viewport for long lists.' },
+  { term: 'Race condition', def: 'An older response arriving after a newer one and overwriting it. Fix with abort or request ids.' },
+  { term: 'BFF', def: 'Backend-for-frontend: a server layer that shapes APIs for one client.' },
+  { term: 'Optimistic update', def: 'Updating the UI before the server confirms, rolling back on failure.' },
+]} />
+
+## Advantages & trade-offs
+
+### Frontend round vs backend round
+
+<Compare items={[
+  { title: 'Frontend system design', tagline: 'Design the client and its contract', points: ['Components, state, rendering, API shape', 'Constraints: device CPU, bundle size, network, a11y', 'Deep dives: performance, UX states, offline, i18n', 'Backend is a black box you can request changes from'] },
+  { title: 'Backend system design', tagline: 'Design the servers and storage', points: ['Services, databases, queues, caches, sharding', 'Constraints: QPS, storage, consistency, availability', 'Deep dives: scaling, replication, failure modes', 'Client is mostly a source of requests'] },
+]} />
+
+<ProsCons
+  pros={[
+    'RADIO guarantees you reach optimizations, where senior signal is',
+    'Makes requirements explicit so you design for the right scale',
+    'Separating server and client state avoids most state-management mistakes',
+    'A clear API section shows you can negotiate contracts with backend teams',
+  ]}
+  cons={[
+    'Following it rigidly can feel scripted; adapt to the interviewer’s cues',
+    'Time boxes are easy to blow on requirements if you over-ask',
+    'Some prompts (a UI component library, a game) need less API and more component design',
+    'It does not tell you which deep dive matters most; that is your judgement',
+  ]}
+/>
+
+## Best practices
+
+- **Restate the problem and scope it** in the first five minutes. Write requirements where the interviewer can see them.
+- **Draw before you code.** A box diagram of components and data flow beats jumping into JSX.
+- **Name where every piece of state lives** and why: URL, server cache, component, global store or storage.
+- **Design the API you wish you had**, then mention a BFF if the real backend cannot provide it.
+- **Cover all UI states**: loading, empty, error, partial, offline, stale.
+- **Bring numbers**: debounce windows, page sizes, Core Web Vitals targets, bundle budgets.
+- **Mention accessibility and i18n unprompted**; they are often scored and often forgotten.
+- **Talk trade-offs out loud**: “SSR helps first paint but adds server cost and hydration work; for a logged-in feed I would stream SSR the shell and first page.”
+
+## Real-world examples
+
+<Callout type="example">
+- **Meta (Facebook) News Feed**: Relay with GraphQL fragments co-located with components, streamed server rendering, and a virtualized feed. Meta’s 2020 site rebuild published detailed write-ups on its code splitting and data fetching.
+- **Google Search autocomplete**: aggressive prefix caching, tiny JSON responses and results served from edge infrastructure to keep suggestions near-instant.
+- **Twitter / X Lite**: a progressive web app built for low-end devices and expensive data, with a service worker and data-saver mode.
+- **Airbnb**: server-driven UI on web and mobile, where the backend sends section descriptions that the client renders from a component registry.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **Server Components and streaming** (React 19, Next.js App Router) move part of the architecture back to the server, so “what renders where” is now a first-class design question.
+- **INP replaced FID** as a Core Web Vital in March 2024, so interviewers ask about main-thread work and long tasks, not only load time.
+- **AI features in the UI**: streaming token responses over SSE, cancellation, and partial rendering of model output are now common prompts (design a chat UI).
+- **Signals** (Solid, Preact, Angular, Vue’s reactivity, the TC39 proposal) offer fine-grained updates as an alternative to re-rendering component trees.
+- **Local-first** sync engines (Replicache, Zero, ElectricSQL, Linear’s sync) show up in collaborative-app designs.
+</Callout>
+
+<Timeline items={[
+  { when: '2010–13', title: 'MVC in the browser', detail: 'Backbone and AngularJS bring models and views to single-page apps.' },
+  { when: '2013–15', title: 'Components and Flux', detail: 'React introduces component trees and one-way data flow; Redux follows in 2015.' },
+  { when: '2015–20', title: 'GraphQL and data co-location', detail: 'Relay and Apollo let components declare the data they need.' },
+  { when: '2020–22', title: 'Server state libraries', detail: 'React Query and SWR separate server cache from client state.' },
+  { when: '2023–26', title: 'Server-first again', detail: 'React Server Components, streaming SSR, islands and edge rendering.' },
+]} />
+
+## Comparison with related concepts
+
+| | Frontend system design | Backend system design | Low-level design (LLD) | UI component design |
+| --- | --- | --- | --- | --- |
+| Scope | Client app or feature + API contract | Services, storage, infra | Classes and interfaces in one codebase | One reusable widget |
+| Main artefacts | Component diagram, state map, API spec | Architecture diagram, data flow, capacity math | Class diagram, patterns | Props API, states, a11y spec |
+| Key constraints | Device, network, bundle, a11y | QPS, latency, consistency | Extensibility, SOLID | Composability, theming |
+| Typical prompt | Design a news feed UI | Design the news feed backend | Design a parking lot | Design a date picker |
+
+## Analogy
+
+<Callout type="analogy">
+Designing a frontend is like designing the **front of a restaurant**. The kitchen (backend) is a black box that delivers dishes through a hatch (API). Your job is the dining room: table layout (components), what waiters remember about each table (state), the menu format (API contract), and how fast guests get served even when the kitchen is slow (optimizations). RADIO is the checklist the restaurant designer runs before opening night.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Right after this walkthrough, the user types `react` and then backspaces to `rea` within a minute. What should happen?"
+  options={['A new request for `rea` always goes to the origin', 'The CDN edge always answers, because the prefix is popular', 'The list is cleared until the user types again', 'The results come from the client results cache with no network request']}
+  answer={3}
+  explain="The earlier `rea` response was stored in the in-memory cache with a short TTL, so backspacing is answered locally and instantly."
+/>
+
+<Quiz
+  q="Why is the suggest endpoint designed as a cacheable GET with the query in the URL?"
+  options={['So popular prefixes can be served from the CDN edge for many users, cutting latency and origin load', 'Because GET requests are encrypted and POST requests are not', 'Because browsers can only abort GET requests', 'Because it is required for personalised ranking']}
+  answer={0}
+  explain="Shared prefixes like `rea` repeat across users. A GET keyed by the URL lets the edge cache them; heavily personalised results would need a different cache key or no edge cache."
+/>
+
+## Interview questions
+
+<QA q="Walk me through how you would approach a frontend system design question.">
+Use **RADIO**:
+
+1. **Requirements** (5–8 min): core flows, scale, devices, offline, SEO, a11y, i18n. Agree on scope.
+2. **Architecture**: draw components, client store, network layer, server. Say what renders on the server and what in the browser.
+3. **Data model**: entities and fields, and for each, server state or client state and where it lives.
+4. **Interface**: endpoints with request and response shapes, pagination, errors; key component props.
+5. **Optimizations**: go deep on two or three areas, such as performance, network resilience, accessibility.
+
+Keep time for step 5; that is where seniority shows.
+</QA>
+
+<QA q="How do frontend system design interviews differ from backend ones?">
+Backend rounds focus on throughput, storage, consistency and horizontal scaling. Frontend rounds treat the backend as a black box and focus on **component architecture, state ownership, rendering strategy, the client-server contract, and user-facing quality**: perceived performance, Core Web Vitals, accessibility, i18n, offline behaviour and failure states. Constraints are device CPU, memory, bundle size and flaky networks rather than QPS.
+</QA>
+
+<QA q="Design the client for an infinite-scrolling news feed. What are the key decisions?">
+
+- **Rendering**: stream SSR of the shell and first page for fast LCP, then client-side for later pages.
+- **Pagination**: cursor-based, 10–20 items per page, prefetch the next page when the user is about two screens away (an `IntersectionObserver` sentinel).
+- **List performance**: virtualize so only visible posts are in the DOM; reserve media space with known width and height to avoid CLS.
+- **State**: normalized cache of posts by id plus an ordered list of ids; optimistic likes.
+- **New content**: SSE or polling shows a “new posts” pill instead of shifting content under the reader.
+- **A11y**: posts as `article` elements in a feed region, keyboard navigation, live-region announcements.
+
+</QA>
+
+<QA q="How do you prevent race conditions in an autocomplete?">
+Two responses can return out of order: the reply for “re” arrives after the reply for “rea” and overwrites it. Fixes:
+
+- **Abort** the previous request with `AbortController` when a new one starts.
+- Or tag each request with an **incrementing id** and ignore responses whose id is not the latest.
+- Use a library that keys by query (TanStack Query) so each query’s result is stored separately and the UI shows the current key.
+
+Combine with a 150–300 ms **debounce** and a client-side cache so backspacing is instant.
+</QA>
+
+<QA q="Where should a given piece of state live?">
+Ask who owns it and who needs it:
+
+- **URL** (path, query string): anything that should survive reload or be shareable, like filters, tabs, search query.
+- **Server cache** (TanStack Query, Apollo): data the server owns.
+- **Local component state**: UI details one component needs, like whether a dropdown is open.
+- **Shared client store** (Context, Zustand, Redux): client-only state many distant components need, like theme or a multi-step form.
+- **Persistent storage** (`localStorage`, IndexedDB): drafts and offline data.
+
+Most bugs come from duplicating server state into a global store and letting copies drift.
+</QA>
+
+<QA q="What would you cover under optimizations if the interviewer gives you free rein?">
+Pick by product, then go deep: **performance** (code splitting, image strategy, virtualization, Core Web Vitals targets), **network** (caching, dedup, prefetch, retries, optimistic updates), **UX states** (skeletons, errors, offline), **accessibility** (semantics, focus, keyboard, live regions), **security** (XSS, CSP, CSRF), **i18n** (RTL, pluralization, date formats) and **observability** (RUM, error tracking). Name numbers, like LCP under 2.5 s and INP under 200 ms at p75.
+</QA>
+
+<QA q="Why prefer cursor pagination over offset pagination for a feed?">
+With offsets, if five new posts are inserted at the top between page 1 and page 2, `offset=20` now returns five posts the user already saw. A **cursor** encodes the position of the last item seen (often its id and timestamp), so the next page continues exactly where the user left off, regardless of inserts. Cursors are also cheaper for the database on deep pages. The trade-off: you cannot jump directly to page 37.
+</QA>
+
+<Callout type="key">
+Frontend system design = **designing the client as a system**. Use RADIO to stay structured, be explicit about where each piece of state lives and what the API looks like, and save at least a third of the time for optimizations: performance numbers, UX states, accessibility and failure handling.
+</Callout>

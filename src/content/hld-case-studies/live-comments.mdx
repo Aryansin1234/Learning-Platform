@@ -270,14 +270,14 @@ sequenceDiagram
     { id: 'viewers', label: 'Viewers', sub: 'WebSocket / SSE', x: 88, y: 78, kind: 'user' },
   ]}
   steps={[
-    { from: 'writer', to: 'svc', label: 'POST comment', detail: 'The app shows the comment instantly to its author, then sends it over HTTPS with an idempotency id. The gateway enforces a per-user rate limit.' },
-    { from: 'svc', to: 'svc', label: 'moderate + assign id', tone: 'warn', detail: 'Fast checks run inline: blocked words, banned user, spam heuristics. A time-ordered id is assigned. Heavier ML checks run asynchronously.' },
-    { from: 'svc', to: 'store', label: 'append', detail: 'The comment is written to the store partitioned by video and time bucket, and to the Redis recent list used by late joiners.' },
-    { from: 'svc', to: 'router', label: 'publish v123', detail: 'The comment is published to the router shard that owns v123, chosen by consistent hashing on the video id.' },
+    { phase: 'Write', from: 'writer', to: 'svc', label: 'POST comment', state: { writer: 'shown locally' }, detail: 'The app shows the comment instantly to its author, then sends it over HTTPS with an idempotency id. The gateway enforces a per-user rate limit.' },
+    { from: 'svc', to: 'svc', label: 'moderate + assign id', tone: 'warn', state: { svc: 'passed fast checks' }, detail: 'Fast checks run inline: blocked words, banned user, spam heuristics. A time-ordered id is assigned. Heavier ML checks run asynchronously.' },
+    { from: 'svc', to: 'store', label: 'append', state: { store: 'v123 recent +1' }, detail: 'The comment is written to the store partitioned by video and time bucket, and to the Redis recent list used by late joiners.' },
+    { phase: 'Route', from: 'svc', to: 'router', label: 'publish v123', detail: 'The comment is published to the router shard that owns v123, chosen by consistent hashing on the video id.' },
     { from: 'router', to: 'relay', label: 'forward per region', detail: 'The router knows which regions have viewers of v123 and sends the comment once to each regional relay.' },
-    { from: 'relay', to: 'relay', label: 'batch, sample, rank', tone: 'warn', detail: 'Every 250 ms the relay batches comments for v123. If there are more than the display budget, it ranks and keeps the best, always keeping broadcaster and moderator comments.' },
+    { phase: 'Deliver', from: 'relay', to: 'relay', label: 'batch, sample, rank', tone: 'warn', state: { relay: '250 ms batch ranked' }, detail: 'Every 250 ms the relay batches comments for v123. If there are more than the display budget, it ranks and keeps the best, always keeping broadcaster and moderator comments.' },
     { from: 'relay', to: 'edge', label: 'one frame per edge', detail: 'One network message goes to each edge that has subscribed to v123, not one per viewer.' },
-    { from: 'edge', to: 'viewers', label: 'push to local sockets', tone: 'ok', detail: 'The edge loops over its local connections watching v123 and writes the frame to each. Slow clients with full buffers get frames dropped rather than blocking others.' },
+    { from: 'edge', to: 'viewers', label: 'push to local sockets', tone: 'ok', state: { viewers: 'comment visible' }, detail: 'The edge loops over its local connections watching v123 and writes the frame to each. Slow clients with full buffers get frames dropped rather than blocking others.' },
   ]}
 />
 
@@ -369,6 +369,22 @@ sequenceDiagram
 <Callout type="analogy">
 Think of a **stadium announcement system**. A fan writes a message on a card and hands it to the press box (comment service). The press box does not walk to every seat; it sends the card to each section's speaker (edge server) that has fans in it, and each speaker reads it to its own section at once. When thousands of cards arrive per minute, the announcer reads only the best few (sampling), always reading cards from the team captain (broadcaster). Sections with no fans get no announcement.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A stream receives 5,000 comments per second. The relay ships a batch every 250 ms with a display budget of 10 comments. Roughly what share of comments does a viewer see?"
+  options={['About 80%', 'About 8%', 'Under 1%', 'All of them, just delayed']}
+  answer={2}
+  explain="Each 250 ms batch has about 1,250 comments but shows 10, under 1%. Nobody can read faster than that anyway, so ranking what survives matters more than delivering everything."
+/>
+
+<Quiz
+  q="Why does an edge server drop frames for a slow viewer instead of queueing them until the socket drains?"
+  options={['So one slow socket cannot grow memory without bound or delay writes to other viewers, and stale comments have little value', 'Because WebSockets cannot buffer', 'To force the client to reconnect to another edge', 'To save bandwidth on fast clients']}
+  answer={0}
+  explain="With 300K sockets per edge, unbounded per-client buffers are a memory bomb. Live comments are ephemeral, so dropping is the right backpressure policy."
+/>
 
 ## Interview questions
 

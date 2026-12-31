@@ -1,0 +1,365 @@
+export const meta = {
+  title: 'Rendering Strategies: CSR, SSR, SSG, ISR & RSC',
+  summary: 'Where and when HTML gets produced: client-side rendering, server rendering, static generation, incremental regeneration, React Server Components, islands, partial prerendering and edge rendering, and how to choose.',
+  level: 'Core',
+  tags: ['CSR', 'SSR', 'SSG', 'ISR', 'RSC', 'hydration', 'streaming', 'islands', 'Astro', 'Next.js', 'PPR', 'edge rendering'],
+  order: 2,
+};
+
+<Callout type="tldr">
+A rendering strategy answers two questions: **where** is HTML produced (browser, server, build machine, edge) and **when** (at build time, on each request, or on a schedule). CSR ships an empty page and builds it in the browser; SSR builds HTML per request; SSG builds it once at deploy; ISR rebuilds static pages in the background. Modern stacks mix them per route, or even per component, with **streaming SSR**, **React Server Components**, **islands** and **partial prerendering**.
+</Callout>
+
+## Definition
+
+**Rendering** on the web means turning data and templates into HTML the browser can display, and then making that HTML interactive with JavaScript.
+
+| Strategy | HTML produced | When | Interactivity |
+| --- | --- | --- | --- |
+| **CSR** (client-side rendering) | In the browser by JS | After JS downloads and runs | Immediate once rendered |
+| **SSR** (server-side rendering) | On the server | Every request | After **hydration** |
+| **SSG** (static site generation) | On the build machine | At deploy | After hydration (if any JS) |
+| **ISR** (incremental static regeneration) | On the server, cached | First request, then revalidated on a timer or on demand | After hydration |
+| **RSC** (React Server Components) | Server components render on the server only; client components render in both | Build or request | Only client components hydrate |
+| **Islands** | Static HTML with isolated interactive widgets | Build or request | Each island hydrates independently |
+
+**Hydration** is the step where client-side JavaScript attaches event listeners and state to server-rendered HTML, so the page becomes interactive without re-creating the DOM.
+
+## Why it matters
+
+- **First load speed.** CSR shows nothing useful until the JS bundle downloads, parses and runs. On a mid-range phone, 500 KB of JS can take 2–4 seconds of CPU before anything renders.
+- **SEO and sharing.** Crawlers and link-preview bots handle server HTML best. Google renders JS, but in a delayed second wave; many social and AI crawlers do not run JS at all.
+- **Cost.** SSG pages are served from a CDN for almost nothing; SSR uses compute on every request.
+- **Freshness.** A static page is only as fresh as its last build. Personalized or real-time pages need request-time rendering.
+- **Interactivity.** Server HTML that is visible but not yet hydrated looks clickable but ignores clicks; this uncanny valley hurts INP.
+
+## How it works
+
+### The four classic strategies
+
+```mermaid
+%% Same page, four strategies: when the user sees content vs when it becomes interactive
+sequenceDiagram
+  autonumber
+  participant B as Browser
+  participant C as CDN
+  participant S as Server
+  Note over B,S: CSR
+  B->>C: GET /
+  C-->>B: empty shell + bundle.js
+  Note over B: download, parse, run JS, fetch data, render
+  Note over B,S: SSR
+  B->>S: GET /
+  Note over S: fetch data, render HTML
+  S-->>B: full HTML + JS
+  Note over B: paint, then hydrate
+  Note over B,S: SSG and ISR
+  B->>C: GET /
+  C-->>B: prebuilt HTML (cache hit)
+  C-)S: revalidate in background if stale (ISR)
+```
+
+**CSR.** The server returns a minimal HTML file with a root `div` and a script tag. React, Vue or Angular renders everything in the browser. Great for apps behind a login where SEO does not matter and users stay a long time (dashboards, editors, Figma-like tools). Vite plus React Router is a typical setup.
+
+**SSR.** For each request the server fetches data, renders components to HTML, and sends it along with the JS. The browser paints immediately, then hydrates. Next.js, Nuxt, SvelteKit, Remix (now React Router v7 framework mode), Angular SSR and Qwik City all do this.
+
+**SSG.** Pages are rendered once during `build` and uploaded to a CDN. Ideal for docs, blogs and marketing pages. Astro, Next.js `output: 'export'`, Hugo, Eleventy and Docusaurus generate static sites. The cost: build time grows with page count, and content is stale until the next build.
+
+**ISR.** A hybrid: pages are static and cached, but each has a revalidation rule. After the timer expires, the next request still gets the cached page while the server regenerates it in the background (stale-while-revalidate). On-demand revalidation lets a CMS webhook purge one page.
+
+```ts
+// Next.js App Router: ISR on a timer, plus on-demand revalidation by tag
+export const revalidate = 300; // seconds
+
+export default async function Product({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const product = await fetch(`https://api.shop.dev/products/${id}`, {
+    next: { tags: [`product:${id}`] },
+  }).then((r) => r.json());
+  return <ProductView product={product} />;
+}
+
+// In a webhook route handler: revalidateTag(`product:${id}`)
+```
+
+### Hydration and its cost
+
+Hydration re-runs your component code in the browser to rebuild the virtual tree, matches it to the existing DOM and attaches listeners. That means the browser pays for the HTML **and** the JS that produced it. Problems:
+
+- **Hydration mismatch**: if server and client render differently (dates, `Math.random`, `window` checks), React warns and may re-render.
+- **Uncanny valley**: content is visible but unresponsive until hydration finishes.
+- **All-or-nothing** (before React 18): the whole page hydrated in one long task.
+
+Fixes, roughly in historical order: **selective hydration** (React 18 hydrates each `Suspense` boundary separately and prioritizes the one the user clicks), **islands** (hydrate only interactive widgets), **Server Components** (never send JS for non-interactive parts) and **resumability** (Qwik serializes state into HTML so nothing re-runs at all).
+
+### Streaming SSR
+
+Instead of waiting for all data before sending any HTML, the server flushes the shell right away and streams the rest as each data source resolves. In React this is `renderToReadableStream` with `Suspense` boundaries: each boundary first renders a fallback, and the real content arrives later in the same HTTP response as an HTML chunk plus a tiny inline script that swaps it into place.
+
+```mermaid
+%% Streaming SSR: one response, several flushes
+flowchart LR
+  A["t=0 ms request"] --> B["t=40 ms flush head + shell + skeletons"]
+  B --> C["t=180 ms stream product details"]
+  C --> D["t=420 ms stream reviews"]
+  D --> E["t=450 ms close response"]
+  B -. browser paints and loads JS .-> F["hydrate boundaries as they arrive"]
+```
+
+Benefits: faster TTFB and FCP, slow data sources no longer block the whole page, and the browser starts downloading CSS and JS earlier.
+
+### React Server Components
+
+RSC splits components into two kinds:
+
+<Compare items={[
+  { title: 'Server Components (default)', tagline: 'Run only on the server', points: ['Can be async and read databases, files or secrets directly', 'Their code is never sent to the browser: zero bundle cost', 'Cannot use state, effects or browser APIs', 'Output is a serialized tree (the RSC payload), not just HTML'] },
+  { title: 'Client Components', tagline: 'Marked with the `use client` directive', points: ['Run on the server for SSR and again in the browser', 'Can use `useState`, effects, event handlers, browser APIs', 'Their code ships in the bundle and hydrates', 'Receive serializable props from server components'] },
+]} />
+
+```tsx
+// app/product/[id]/page.tsx: a Server Component
+import { db } from '@/lib/db';
+import AddToCart from './add-to-cart'; // 'use client' inside
+
+export default async function Page({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const product = await db.product.findUnique({ where: { id } });
+  return (
+    <article>
+      <h1>{product.name}</h1>
+      <Markdown source={product.description} /> {/* heavy lib stays on the server */}
+      <AddToCart productId={id} price={product.price} />
+    </article>
+  );
+}
+```
+
+Server Actions (functions marked `use server`) let client components call server code for mutations without writing an API route. RSC is stable in React 19 (December 2024) and used by Next.js App Router, with support landing in React Router and Waku; Vite gained an official RSC plugin in 2025.
+
+### Islands architecture
+
+Coined by Etsy’s Katie Sylor-Miller and popularised by Jason Miller (2020), and implemented by **Astro** and Fresh. The page is static HTML; only the interactive pieces (a carousel, a search box) are hydrated, each independently and on its own trigger.
+
+```astro
+---
+import Header from '../components/Header.astro';   // static, zero JS
+import Search from '../components/Search.tsx';
+import Comments from '../components/Comments.svelte';
+---
+<Header />
+<Search client:load />            {/* hydrate immediately */}
+<Comments client:visible />       {/* hydrate when scrolled into view */}
+```
+
+Directives include `client:load`, `client:idle`, `client:visible`, `client:media` and `client:only`. Astro also supports **server islands** (`server:defer`) that render personalized fragments after the cached page loads.
+
+### Partial prerendering and edge rendering
+
+**Partial prerendering (PPR)** in Next.js serves a static shell from the CDN instantly and streams dynamic holes (cart count, recommendations) from the server in the same response. It combines SSG speed with SSR freshness per component. It became the basis of Next.js 16’s **Cache Components** model (2025), where you opt into caching with a `use cache` directive.
+
+<Walkthrough
+  title="A product page with partial prerendering at the edge"
+  height={340}
+  nodes={[
+    { id: 'browser', label: 'Browser', sub: 'mid-range phone', x: 9, y: 50, kind: 'client' },
+    { id: 'cdn', label: 'CDN edge', sub: 'static shell cached', x: 36, y: 20, kind: 'edge' },
+    { id: 'server', label: 'App server', sub: 'Next.js, RSC', x: 62, y: 52, kind: 'service' },
+    { id: 'catalog', label: 'Catalog API', sub: 'cached 5 min', x: 88, y: 20, kind: 'cache' },
+    { id: 'reco', label: 'Recommendations', sub: 'personalized', x: 88, y: 84, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Static shell', from: 'browser', to: 'cdn', label: 'GET /product/42', ms: 20, detail: 'The request hits the nearest edge location, typically 10–30 ms away.' },
+    { from: 'cdn', to: 'browser', label: 'flush static shell (HTML)', tone: 'ok', ms: 20, state: { browser: 'shell painted' }, detail: 'The prerendered shell with header, layout and skeletons is sent immediately. The browser paints and starts fetching CSS and JS.' },
+    { phase: 'Dynamic render', from: 'cdn', to: 'server', label: 'resume dynamic render', ms: 15, detail: 'The same response stays open while the server renders the dynamic holes.' },
+    { from: 'server', to: 'catalog', label: 'getProduct(42)', ms: 30, state: { catalog: 'cache hit' }, detail: 'A Server Component awaits product data, which is itself cached for five minutes.' },
+    { from: 'server', to: 'reco', label: 'getRecs(user=7)', tone: 'warn', ms: 300, detail: 'Personalized data depends on cookies, so it can never be prerendered. It is the slowest call at 300 ms.' },
+    { phase: 'Streaming', from: 'server', to: 'browser', label: 'stream product HTML chunk', tone: 'ok', ms: 30, state: { browser: 'product visible' }, detail: 'The product details stream in first and replace their skeleton.' },
+    { from: 'server', to: 'browser', label: 'stream recs chunk + RSC payload', tone: 'ok', ms: 30, state: { browser: 'recs visible' }, detail: 'Recommendations arrive last. Only the Add to cart client component ships JS.' },
+    { phase: 'Hydration', from: 'browser', to: 'browser', label: 'selective hydration', ms: 80, state: { browser: 'interactive' }, detail: 'Client components hydrate per Suspense boundary; whatever the user taps first is hydrated first.' },
+  ]}
+/>
+
+**Edge rendering** runs SSR in V8 isolates at CDN locations (Cloudflare Workers, Vercel Edge Functions, Netlify Edge, Deno Deploy). Cold starts are near zero and the server is close to the user, but if your database lives in one region, each query crosses the world, so edge SSR shines only when data is also at the edge (KV stores, replicated databases like Turso, D1 or a global cache). Vercel itself moved back toward regional Node.js functions near the data in 2024–25 for this reason.
+
+### Choosing a strategy
+
+<Steps items={[
+  { title: 'Is the page the same for every user?', detail: 'Yes: SSG, or ISR if content changes. No: continue.' },
+  { title: 'Does it need SEO or fast first paint?', detail: 'No (internal tool, logged-in editor): CSR is fine. Yes: continue.' },
+  { title: 'Is most of it static with a few personalized bits?', detail: 'Use PPR or server islands: static shell plus streamed dynamic holes.' },
+  { title: 'Is it mostly content with a few widgets?', detail: 'Islands (Astro) or RSC with small client components.' },
+  { title: 'Is it highly dynamic and interactive?', detail: 'Streaming SSR with RSC for the shell and data, client components for interactions.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '~0 KB', label: 'JS shipped for a Server Component or Astro static component' },
+  { value: '10–30 ms', label: 'Typical latency to a nearby CDN edge' },
+  { value: '2–4 s', label: 'CPU time to parse and run ~500 KB JS on a mid-range phone' },
+  { value: '200 ms', label: 'Target TTFB for server-rendered HTML' },
+  { value: '2.5 s', label: 'Good LCP threshold at p75' },
+  { value: '2024', label: 'React 19 makes Server Components stable' },
+]} />
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Hydration', def: 'Attaching JS behaviour and state to server-rendered HTML.' },
+  { term: 'Selective hydration', def: 'Hydrating each Suspense boundary independently, prioritising user input.' },
+  { term: 'Streaming SSR', def: 'Sending HTML in chunks as data resolves instead of all at once.' },
+  { term: 'RSC payload', def: 'The serialized component tree that Server Components produce, used to update the client without full HTML.' },
+  { term: 'Island', def: 'An isolated interactive component on an otherwise static page.' },
+  { term: 'Resumability', def: 'Qwik’s approach: serialize state so the client resumes without re-running components.' },
+  { term: 'PPR', def: 'Partial prerendering: static shell plus streamed dynamic holes in one response.' },
+  { term: 'Revalidation', def: 'Regenerating cached static output on a timer or on demand.' },
+  { term: 'TTFB', def: 'Time to first byte: how long until the first byte of the response arrives.' },
+]} />
+
+## Advantages & trade-offs
+
+| | CSR | SSR | SSG | ISR | RSC + streaming | Islands |
+| --- | --- | --- | --- | --- | --- | --- |
+| First paint | Slow | Fast | Fastest | Fastest | Fast | Fastest |
+| JS shipped | All | All | All (if hydrated) | All | Only client parts | Only islands |
+| Freshness | Live | Live | Build time | Seconds to minutes | Live or cached | Build or request |
+| Server cost | None | Per request | None | Low | Per request (cacheable) | Low |
+| SEO | Weak | Strong | Strong | Strong | Strong | Strong |
+| Complexity | Low | Medium | Low | Medium | High | Low to medium |
+
+<ProsCons
+  pros={[
+    'Server rendering improves LCP, SEO and link previews',
+    'Static and ISR pages are nearly free to serve from a CDN',
+    'RSC and islands cut client JS, which improves INP on slow devices',
+    'Streaming hides slow data sources behind skeletons instead of blank pages',
+  ]}
+  cons={[
+    'Hydration doubles work: HTML plus the JS that made it',
+    'SSR adds servers to run, scale and monitor; edge SSR far from data can be slower',
+    'RSC adds a new mental model, serialization boundaries and caching rules',
+    'Mixing strategies per route makes caching and debugging harder',
+  ]}
+/>
+
+## Best practices
+
+- **Choose per route, not per app.** Marketing pages SSG, product pages ISR or PPR, dashboard CSR or RSC.
+- **Keep client components at the leaves.** Push `use client` down so most of the tree stays on the server.
+- **Wrap slow data in `Suspense`** so it streams instead of blocking the shell.
+- **Avoid hydration mismatches**: no `Date.now()` or random values during render, and gate browser-only code behind effects.
+- **Render near your data.** Prefer a regional server next to the database over an edge function that makes many cross-region calls.
+- **Cache deliberately**: set `Cache-Control` and revalidation per route and know which pages are personalized.
+- **Measure** LCP, INP and TTFB in the field after changing strategy; lab scores can mislead.
+
+## Real-world examples
+
+<Callout type="example">
+- **Vercel and Next.js**: nextjs.org and vercel.com use PPR and Cache Components; Next.js App Router is the main production RSC implementation.
+- **Cloudflare developer docs**: thousands of pages built with Astro Starlight; static HTML with a few islands such as search.
+- **Shopify Hydrogen**: storefronts built on React Router with streaming SSR and edge deployment on Oxygen.
+- **Figma, Google Docs, Linear**: heavily interactive apps that are essentially CSR after login, optimized with code splitting and local data.
+- **Netflix**: the logged-out landing page is server-rendered and famously dropped client-side React there, cutting load time by about 50%.
+- **Airbnb**: SSR for public listing and search pages to win SEO and first paint, then client-side navigation.
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+- **React 19** (Dec 2024) made Server Components, Server Actions and the `use` hook stable; **React Compiler 1.0** (Oct 2025) auto-memoizes client components.
+- **Next.js 16** (Oct 2025) made Turbopack the default bundler and introduced **Cache Components**, built on partial prerendering and the `use cache` directive.
+- **React Router v7** merged Remix into React Router, offering SSR, SSG and SPA modes from one framework, with RSC support arriving.
+- **Astro 5** added server islands and the Content Layer; Cloudflare acquired the Astro team in 2026.
+- **Signals-based frameworks** (Solid, Svelte 5 runes, Angular’s zoneless mode with incremental hydration) reduce hydration and re-render cost.
+</Callout>
+
+<Timeline items={[
+  { when: '1995–2010', title: 'Server templates', detail: 'PHP, JSP, Rails: every page rendered on the server.' },
+  { when: '2010–15', title: 'Single-page apps', detail: 'Backbone, AngularJS, React: CSR becomes the default.' },
+  { when: '2016–19', title: 'Universal SSR and SSG', detail: 'Next.js, Nuxt and Gatsby bring server rendering back with hydration.' },
+  { when: '2020', title: 'ISR and islands', detail: 'Next.js 9.5 ships ISR; the islands architecture is named.' },
+  { when: '2022–24', title: 'Streaming and RSC', detail: 'React 18 streaming SSR, Next.js App Router, React 19 stable RSC.' },
+  { when: '2025–26', title: 'Mix per component', detail: 'PPR, Cache Components, server islands and incremental hydration.' },
+]} />
+
+## Comparison with related concepts
+
+| | Rendering strategy | Caching strategy | Bundling and code splitting |
+| --- | --- | --- | --- |
+| Question it answers | Where and when HTML is produced | How long output is reused | How JS is packaged and loaded |
+| Main levers | CSR, SSR, SSG, ISR, RSC, islands | `Cache-Control`, CDN TTLs, revalidation | Route chunks, dynamic `import()`, tree shaking |
+| Main metric | LCP, TTFB | Cache hit ratio, freshness | Bundle size, INP |
+
+They interact: ISR is a rendering strategy implemented with caching, and RSC is a rendering strategy that changes what gets bundled.
+
+## Analogy
+
+<Callout type="analogy">
+Think of a bakery. **CSR** sells a bag of flour and a recipe: the customer bakes at home. **SSR** bakes each loaf to order. **SSG** bakes everything at dawn and shelves it. **ISR** shelves loaves but quietly bakes a fresh batch when one gets old. **Islands** and **RSC** sell a finished cake where only the candles need lighting by the customer. **PPR** hands you the boxed cake instantly while the personalised icing is piped as you wait.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why can the recommendations section never be part of the prerendered static shell on this page?"
+  options={['It is too large to store at the CDN', 'It depends on the user’s cookies, so its content differs on every request', 'CDNs are not able to cache HTML', 'Server Components cannot fetch data during prerendering']}
+  answer={1}
+  explain="Anything that reads request-specific data such as cookies or headers is dynamic by definition, so it must be rendered per request and streamed into a hole."
+/>
+
+<Quiz
+  q="A developer wraps the product details and the recommendations in a single Suspense boundary. What is the effect?"
+  options={['Nothing changes, since both stream independently anyway', 'Recommendations load faster because they share a request', 'Product details now wait for the slow 300 ms recommendations call, because a boundary reveals only when everything inside it has resolved', 'The page falls back to client-side rendering']}
+  answer={2}
+  explain="Suspense boundaries are the unit of streaming. Separate boundaries let fast content appear first; one shared boundary is as slow as its slowest child."
+/>
+
+## Interview questions
+
+<QA q="Explain CSR, SSR, SSG and ISR and when you would use each.">
+
+- **CSR**: browser builds the page from JS. Use for logged-in, highly interactive apps where SEO does not matter.
+- **SSR**: server renders HTML per request. Use for personalized or frequently changing pages that need SEO and fast first paint.
+- **SSG**: HTML built at deploy, served from a CDN. Use for docs, blogs, marketing pages.
+- **ISR**: static pages regenerated on a timer or on demand. Use for large catalogs (e-commerce products) that change occasionally.
+
+Most real apps mix them per route.
+</QA>
+
+<QA q="What is hydration and why is it expensive?">
+Hydration runs component code in the browser to attach event handlers and state to HTML the server already rendered. The browser pays for downloading, parsing and executing the same component code that produced the HTML, then walks the DOM to match it. Until it finishes, the page looks interactive but ignores input, hurting INP. Mitigations: selective hydration with `Suspense`, islands, Server Components (no JS for non-interactive parts), lazy hydration on visibility, and resumability (Qwik).
+</QA>
+
+<QA q="How do React Server Components differ from SSR?">
+SSR is a **rendering technique**: render components to HTML on the server, then hydrate all of them on the client. RSC is a **component type**: Server Components run only on the server, can access data directly, and **never ship their code to the browser** or hydrate. Their output is a serialized tree that can be fetched during navigation without full page reloads. RSC is usually combined with SSR: SSR produces the initial HTML, RSC decides which components need client JS at all.
+</QA>
+
+<QA q="What is streaming SSR and what problem does it solve?">
+Classic SSR waits for every data fetch before sending any HTML, so the slowest query sets the TTFB. Streaming SSR flushes the shell immediately and sends each `Suspense` boundary’s content as its data resolves, in the same HTTP response. Users see layout and skeletons in tens of milliseconds, the browser starts loading assets early, and slow widgets no longer block fast ones.
+</QA>
+
+<QA q="When is edge rendering a bad idea?">
+When the data is not at the edge. If an edge function in Sydney must make five sequential queries to a database in Virginia, each round trip is about 200 ms and the page is slower than a regional server next to the database. Edge rendering works best for personalization from cookies or headers, A/B tests, geolocation and data held in globally replicated stores. Also watch runtime limits: edge runtimes lack some Node.js APIs and have CPU and memory caps.
+</QA>
+
+<QA q="How would you choose a rendering strategy for an e-commerce site?">
+
+- **Home and category pages**: ISR or PPR, revalidated every few minutes or on CMS webhooks.
+- **Product pages**: static shell (ISR or PPR) with dynamic holes for price, stock and personalized recommendations streamed in.
+- **Search results**: SSR with streaming, since queries are unbounded; cache popular queries at the CDN.
+- **Cart and checkout**: SSR or CSR behind session cookies; never cache publicly.
+- **Account dashboard**: CSR or RSC; SEO irrelevant.
+
+Measure LCP and INP per template after rollout.
+</QA>
+
+<QA q="What is the islands architecture and how does it compare to RSC?">
+Islands render a page as static HTML and hydrate only marked interactive components, each independently and with its own trigger (on load, idle, visible). RSC similarly avoids JS for non-interactive parts, but it is a React-wide model with a serialized component tree, server actions and client-side navigation that re-fetches server components. Islands are simpler and framework-agnostic (Astro can mix React, Svelte and Vue islands) and suit content-heavy sites; RSC suits app-like sites with rich navigation.
+</QA>
+
+<QA q="What causes hydration mismatches and how do you fix them?">
+The server and client render different output: timestamps or `Math.random()` during render, reading `window` or `localStorage` during render, locale or timezone differences, invalid HTML nesting the browser auto-corrects (a `div` inside a `p`), or browser extensions modifying the DOM. Fix by rendering deterministic output, moving browser-only logic into effects, passing the server time or locale as props, and using `suppressHydrationWarning` only for unavoidable cases like a timestamp.
+</QA>
+
+<Callout type="key">
+Rendering strategy = **where and when HTML is made**. Default to static and cached, stream what is dynamic, and ship JS only for components that are truly interactive. In interviews, pick per route, justify with LCP, INP, SEO, freshness and cost, and mention hydration cost and data locality.
+</Callout>

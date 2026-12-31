@@ -380,14 +380,14 @@ Node upgrade strategies:
     { id: 'lb', label: 'Load balancer', sub: 'ready endpoints only', x: 88, y: 20, kind: 'lb' },
   ]}
   steps={[
-    { from: 'op', to: 'cp', label: 'upgrade control plane one minor', detail: 'Deprecated APIs were removed from manifests beforehand. Existing kubelets keep working because they are within the supported version skew.' },
-    { from: 'op', to: 'new', label: 'create new pool at target version', detail: 'Same labels and taints as the old pool, spread across three zones. Capacity is added before any pod moves.' },
-    { from: 'op', to: 'old', label: 'cordon all old nodes', tone: 'warn', detail: 'Cordoning stops new pods landing on old nodes, but running pods are untouched.' },
-    { from: 'old', to: 'pdb', label: 'drain node 1: evict checkout pod', detail: 'The eviction API checks the PDB. Two of three checkout pods remain ready, so one eviction is allowed.' },
+    { phase: 'Prepare', from: 'op', to: 'cp', label: 'upgrade control plane one minor', state: { cp: 'upgraded' }, detail: 'Deprecated APIs were removed from manifests beforehand. Existing kubelets keep working because they are within the supported version skew.' },
+    { from: 'op', to: 'new', label: 'create new pool at target version', state: { new: 'ready, 3 zones' }, detail: 'Same labels and taints as the old pool, spread across three zones. Capacity is added before any pod moves.' },
+    { from: 'op', to: 'old', label: 'cordon all old nodes', tone: 'warn', state: { old: 'cordoned' }, detail: 'Cordoning stops new pods landing on old nodes, but running pods are untouched.' },
+    { phase: 'Drain', from: 'old', to: 'pdb', label: 'drain node 1: evict checkout pod', state: { pdb: 'disruptions left: 0' }, detail: 'The eviction API checks the PDB. Two of three checkout pods remain ready, so one eviction is allowed.' },
     { from: 'old', to: 'pdb', label: 'second eviction refused', tone: 'bad', detail: 'Another checkout pod is on node 1 too. The PDB would be violated, so the drain waits instead of dropping capacity.' },
-    { from: 'new', to: 'lb', label: 'replacement pod ready', tone: 'ok', detail: 'The new pod passes readiness on the new pool and is added to endpoints. The PDB budget frees up and the drain continues.' },
+    { from: 'new', to: 'lb', label: 'replacement pod ready', tone: 'ok', state: { pdb: 'disruptions left: 1' }, detail: 'The new pod passes readiness on the new pool and is added to endpoints. The PDB budget frees up and the drain continues.' },
     { from: 'old', to: 'old', label: 'preStop, SIGTERM, drain requests', detail: 'Evicted pods stop receiving traffic, finish in-flight requests within the grace period and exit cleanly.' },
-    { from: 'op', to: 'old', label: 'delete empty old pool', tone: 'ok', detail: 'After all nodes drain and error rates stayed flat, the old pool is deleted. Rollback until now was uncordoning it.' },
+    { phase: 'Cleanup', from: 'op', to: 'old', label: 'delete empty old pool', tone: 'ok', state: { old: 'deleted' }, detail: 'After all nodes drain and error rates stayed flat, the old pool is deleted. Rollback until now was uncordoning it.' },
   ]}
 />
 
@@ -506,6 +506,22 @@ sequenceDiagram
 <Callout type="analogy">
 A production cluster is like **running an airport**. Requests are reserved gates: the scheduler will not send a plane to a gate that is already booked. Limits are the weight limit on the runway: exceed memory and you are towed off (OOM kill). Autoscaling is opening more gates (HPA) and building more terminal space (node autoscaler). A PodDisruptionBudget is the rule that only one gate per airline closes for maintenance at a time. Topology spread is making sure an airline's flights use several terminals, so one terminal fire does not ground them all. Network policies are security checkpoints between terminals, and upgrades are renovating terminals one at a time while flights keep running.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A Deployment has 2 replicas and a PDB with minAvailable 2. What happens when you drain a node running one of them?"
+  options={['The pod is evicted and recreated elsewhere', 'The PDB is ignored during drains', 'Every eviction is refused, so the drain hangs until someone scales up or changes the PDB', 'Both pods are evicted together']}
+  answer={2}
+  explain="With minAvailable equal to the replica count, zero disruptions are ever allowed. Leave headroom, for example maxUnavailable 1 with at least 2 or 3 replicas."
+/>
+
+<Quiz
+  q="Why is the control plane upgraded before the node pools?"
+  options={['Kubelets may be older than the API server within the supported skew, but never newer', 'Node pools cannot be upgraded first for billing reasons', 'etcd must be upgraded together with the nodes', 'Order does not matter in practice']}
+  answer={0}
+  explain="The version skew policy allows kubelets to lag the API server by a few minor versions, never to lead it. Upgrading the control plane first keeps every step supported."
+/>
 
 ## Interview questions
 

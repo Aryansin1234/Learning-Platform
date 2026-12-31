@@ -162,15 +162,15 @@ Here is the whole path end to end, with an Amazon SQS queue whose redrive policy
     { id: 'dlq', label: 'Dead letter queue', sub: 'orders-dlq', x: 89, y: 80, kind: 'queue' },
   ]}
   steps={[
-    { from: 'user', to: 'api', label: 'POST /orders', detail: 'The customer clicks Place order. The service must save the order and announce it, without risking one happening without the other.' },
-    { from: 'api', to: 'db', label: 'BEGIN; INSERT orders, outbox; COMMIT', detail: 'The order row and an OrderPlaced outbox row are written in one local transaction. Either both exist or neither does.' },
+    { phase: 'Write', from: 'user', to: 'api', label: 'POST /orders', detail: 'The customer clicks Place order. The service must save the order and announce it, without risking one happening without the other.' },
+    { from: 'api', to: 'db', label: 'BEGIN; INSERT orders, outbox; COMMIT', state: { db: 'order + outbox row' }, detail: 'The order row and an OrderPlaced outbox row are written in one local transaction. Either both exist or neither does.' },
     { from: 'api', to: 'user', label: '201 Created', tone: 'ok', detail: 'The user gets an answer right away. Payment happens asynchronously.' },
-    { from: 'relay', to: 'db', label: 'SELECT unsent FROM outbox', detail: 'The relay picks up new outbox rows. With CDC (Debezium) it would read the database log instead of polling.' },
-    { from: 'relay', to: 'queue', label: 'SendMessage OrderPlaced id=evt_91', detail: 'The relay publishes the event, then marks the outbox row as sent. If it crashes in between, it sends again later, so consumers must dedupe by id.' },
-    { from: 'queue', to: 'worker', label: 'ReceiveMessage (receive count 1)', detail: 'The worker receives the message. SQS hides it from other consumers for the visibility timeout.' },
+    { phase: 'Relay', from: 'relay', to: 'db', label: 'SELECT unsent FROM outbox', detail: 'The relay picks up new outbox rows. With CDC (Debezium) it would read the database log instead of polling.' },
+    { from: 'relay', to: 'queue', label: 'SendMessage OrderPlaced id=evt_91', state: { queue: 'evt_91 queued', db: 'outbox row sent' }, detail: 'The relay publishes the event, then marks the outbox row as sent. If it crashes in between, it sends again later, so consumers must dedupe by id.' },
+    { phase: 'Retries', from: 'queue', to: 'worker', label: 'ReceiveMessage (receive count 1)', state: { queue: 'evt_91 in flight' }, detail: 'The worker receives the message. SQS hides it from other consumers for the visibility timeout.' },
     { from: 'worker', to: 'worker', label: 'charge card: 503 from gateway', tone: 'bad', detail: 'The payment provider is down. The worker does not delete the message, so it is not acknowledged.' },
-    { from: 'queue', to: 'worker', label: 'redeliver (receive count 2, 3)', tone: 'warn', detail: 'After each visibility timeout the message becomes visible again and is retried. Both retries fail the same way.' },
-    { from: 'queue', to: 'dlq', label: 'receive count > 3: move to DLQ', tone: 'bad', detail: 'The redrive policy moves the message to orders-dlq instead of retrying forever, so it stops blocking the main queue.' },
+    { from: 'queue', to: 'worker', label: 'redeliver (receive count 2, 3)', tone: 'warn', state: { queue: 'receive count 3' }, detail: 'After each visibility timeout the message becomes visible again and is retried. Both retries fail the same way.' },
+    { phase: 'Dead letter', from: 'queue', to: 'dlq', label: 'receive count > 3: move to DLQ', tone: 'bad', state: { queue: null, dlq: 'evt_91' }, detail: 'The redrive policy moves the message to orders-dlq instead of retrying forever, so it stops blocking the main queue.' },
     { from: 'dlq', to: 'dlq', label: 'alarm: DLQ depth > 0', tone: 'warn', detail: 'An alert fires. After the provider recovers, an engineer redrives the message back to the main queue and it is processed once, thanks to the idempotent consumer.' },
   ]}
 />
@@ -258,6 +258,22 @@ Here is the whole path end to end, with an Amazon SQS queue whose redrive policy
 <Callout type="analogy">
 A **post office**: you drop a letter (message) in the box and walk away. The post office (broker) stores and routes it. The recipient (consumer) picks it up when ready. A signed delivery receipt is the ack, and undeliverable letters go to the dead letter office, which is literally where the DLQ name comes from.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The SQS visibility timeout is 30 s, but charging a card sometimes takes 45 s. What happens to those slow messages?"
+  options={['They are lost when the timeout expires', 'SQS notices the worker is busy and waits', 'They become visible again after 30 s, so another worker may process the same order at the same time', 'They go straight to the dead letter queue']}
+  answer={2}
+  explain="Visibility is a lease, not a lock. Set the timeout above the worst-case processing time, or extend it with ChangeMessageVisibility while working, and keep the consumer idempotent."
+/>
+
+<Quiz
+  q="Why use an outbox table instead of publishing to the queue from the request handler right after the database commit?"
+  options={['Queues cannot be called from HTTP handlers', 'A crash between commit and publish would lose the event, and publishing before commit could announce an order that then rolls back', 'The outbox makes messages arrive in a strict global order', 'It removes the need for idempotent consumers']}
+  answer={1}
+  explain="The database and the broker cannot share one transaction. Writing the event in the same local transaction makes it durable, and the relay delivers it at least once."
+/>
 
 ## Interview questions
 

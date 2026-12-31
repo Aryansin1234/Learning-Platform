@@ -327,15 +327,15 @@ Durability turns approval from a blocking call into a state:
     { id: 'rev', label: 'Reviewer', sub: 'support lead', x: 94, y: 86, kind: 'user' },
   ]}
   steps={[
-    { from: 'client', to: 'api', label: 'POST /runs refund dispute', detail: 'The API creates a run row, enqueues its ID and returns 202 with the run ID immediately. No HTTP request stays open for the run.' },
-    { from: 'q', to: 'w1', label: 'lease run r-77, step 0', detail: 'Worker 1 receives the message with a 5 minute visibility timeout and heartbeats while it works.' },
-    { from: 'w1', to: 'store', label: 'checkpoint steps 1 to 3', tone: 'ok', detail: 'Each model reply and tool result is saved with a version number. The run has read the order, the payment and the policy.' },
-    { from: 'w1', to: 'w1', label: 'pod evicted during step 4', tone: 'bad', detail: 'A node drain kills Worker 1 mid model call. Heartbeats stop. Nothing after step 3 was saved.' },
-    { from: 'q', to: 'w2', label: 'message visible again', detail: 'The lease expires and Worker 2 picks up the same run. It loads checkpoint version 3 and redoes only step 4, the model call.' },
-    { from: 'w2', to: 'store', label: 'interrupt: approve 180 EUR refund', tone: 'warn', detail: 'Policy says refunds above 100 EUR need a human. The proposed tool call and arguments are saved and the run goes to Interrupted. Worker 2 moves on to other runs.' },
-    { from: 'rev', to: 'api', label: 'approve after 3 hours', detail: 'The reviewer sees the exact refund call. The decision is audited and a resume message is enqueued.' },
-    { from: 'w2', to: 'pay', label: 'refund, key r-77:5:call_2', tone: 'ok', detail: 'Preconditions are re-checked first. The idempotency key is derived from run, step and call, so even if this step is retried the customer is refunded once.' },
-    { from: 'w2', to: 'client', label: 'run completed', tone: 'ok', detail: 'The final message and a summary of actions are pushed to the client and stored with the run for audit and evals.' },
+    { phase: 'Start', from: 'client', to: 'api', label: 'POST /runs refund dispute', detail: 'The API creates a run row, enqueues its ID and returns 202 with the run ID immediately. No HTTP request stays open for the run.' },
+    { from: 'q', to: 'w1', label: 'lease run r-77, step 0', state: { w1: 'lease r-77' }, detail: 'Worker 1 receives the message with a 5 minute visibility timeout and heartbeats while it works.' },
+    { from: 'w1', to: 'store', label: 'checkpoint steps 1 to 3', tone: 'ok', state: { store: 'checkpoint v3' }, detail: 'Each model reply and tool result is saved with a version number. The run has read the order, the payment and the policy.' },
+    { phase: 'Failure', from: 'w1', to: 'w1', label: 'pod evicted during step 4', tone: 'bad', state: { w1: 'dead' }, detail: 'A node drain kills Worker 1 mid model call. Heartbeats stop. Nothing after step 3 was saved.' },
+    { from: 'q', to: 'w2', label: 'message visible again', state: { w2: 'resumed from v3' }, detail: 'The lease expires and Worker 2 picks up the same run. It loads checkpoint version 3 and redoes only step 4, the model call.' },
+    { phase: 'Approval', from: 'w2', to: 'store', label: 'interrupt: approve 180 EUR refund', tone: 'warn', state: { store: 'interrupted', rev: 'approval pending' }, detail: 'Policy says refunds above 100 EUR need a human. The proposed tool call and arguments are saved and the run goes to Interrupted. Worker 2 moves on to other runs.' },
+    { from: 'rev', to: 'api', label: 'approve after 3 hours', state: { rev: 'approved' }, detail: 'The reviewer sees the exact refund call. The decision is audited and a resume message is enqueued.' },
+    { phase: 'Finish', from: 'w2', to: 'pay', label: 'refund, key r-77:5:call_2', tone: 'ok', state: { pay: 'refunded once' }, detail: 'Preconditions are re-checked first. The idempotency key is derived from run, step and call, so even if this step is retried the customer is refunded once.' },
+    { from: 'w2', to: 'client', label: 'run completed', tone: 'ok', state: { client: 'completed', store: 'completed' }, detail: 'The final message and a summary of actions are pushed to the client and stored with the run for audit and evals.' },
   ]}
 />
 
@@ -505,6 +505,22 @@ How the pieces divide responsibility:
 <Callout type="analogy">
 A durable agent is like a **video game with autosave**. Every time you clear a room, the game saves. If the power goes out, you reload and continue from the last room, not from the title screen, and the boss you already beat stays beaten. Idempotency is the rule that **picking up the same treasure twice does not give you two**. A human-in-the-loop interrupt is pausing the game to ask a friend whether to open the door: you can leave the console off for a week, and when you come back it resumes at exactly that door.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the Runs API return 202 with a run ID instead of holding the HTTP request open until the agent finishes?"
+  options={['A 202 response is cheaper to serialise', 'HTTP does not allow responses that take longer than 60 seconds', 'Runs can last minutes to days and outlive any connection, pod or deploy, so clients follow progress by run ID via polling or SSE', 'It avoids authenticating the client twice']}
+  answer={2}
+  explain="Decoupling submission from execution lets the run survive disconnects and worker restarts. The run ID is the handle for status, results and cancellation."
+/>
+
+<Quiz
+  q="A refund was approved three hours after the run paused. Why re-check preconditions before calling the refund API?"
+  options={['The world may have changed meanwhile, for example the order was already refunded or cancelled', 'Approvals legally expire after one hour', 'It warms the provider prompt cache', 'The model has to re-plan the whole run from scratch']}
+  answer={0}
+  explain="An approval is for the state at the time it was requested. Validating again just before the side effect prevents acting on stale assumptions."
+/>
 
 ## Interview questions
 

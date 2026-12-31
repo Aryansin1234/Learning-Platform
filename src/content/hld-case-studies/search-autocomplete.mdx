@@ -169,16 +169,16 @@ flowchart LR
     { id: 'trie', label: 'Trie shard s-z', sub: 'in memory, v1230', x: 84, y: 18, kind: 'db' },
   ]}
   steps={[
-    { from: 'web', to: 'cdn', label: 'GET /v1/suggest?q=sy&lang=en', detail: 'The user paused after typing sy. The browser checked its own cache first and missed, so it calls the API over a warm HTTP/2 connection.' },
-    { from: 'cdn', to: 'web', label: '200 HIT age=120', tone: 'ok', detail: 'Short prefixes are extremely common, so the edge already has this answer. Round trip is about 15 ms.' },
-    { from: 'web', to: 'web', label: 'keystroke s, debounce 30 ms', detail: 'The user types another s. The client waits briefly to see if more characters follow, then checks local cache for sys and misses.' },
-    { from: 'web', to: 'cdn', label: 'GET /v1/suggest?q=sys&lang=en', detail: 'The new prefix is requested. Earlier in-flight requests for older prefixes are cancelled so stale results never overwrite fresh ones.' },
-    { from: 'cdn', to: 'api', label: 'MISS, forward to origin', tone: 'warn', detail: 'This edge has not seen sys with these parameters within the TTL, so it forwards to the nearest region.' },
-    { from: 'api', to: 'redis', label: 'GET sugg:en:IN:sys', detail: 'A shared regional cache absorbs misses from many edge locations.' },
-    { from: 'redis', to: 'api', label: 'nil', tone: 'warn', detail: 'Also a miss. The API asks the shard router which trie shard owns prefixes starting with s.' },
-    { from: 'api', to: 'trie', label: 'TopK(sys, k=10)', detail: 'The shard walks three nodes from the root and reads the precomputed top-10 list. No subtree scan, about 50 microseconds.' },
-    { from: 'trie', to: 'api', label: '10 ids -> texts, 2 ms', tone: 'ok', detail: 'The API maps ids to text, removes anything on the latest blocklist, and stores the result in Redis with a TTL.' },
-    { from: 'api', to: 'web', label: '200 Cache-Control: max-age=300', tone: 'ok', detail: 'The response goes back through the edge, which caches it for the next user. The browser caches it too, so backspacing to sys is instant.' },
+    { phase: 'Edge hit', from: 'web', to: 'cdn', label: 'GET /v1/suggest?q=sy&lang=en', ms: 7.5, state: { web: 'local miss: sy' }, detail: 'The user paused after typing sy. The browser checked its own cache first and missed, so it calls the API over a warm HTTP/2 connection.' },
+    { from: 'cdn', to: 'web', label: '200 HIT age=120', tone: 'ok', ms: 7.5, state: { web: 'sy cached' }, detail: 'Short prefixes are extremely common, so the edge already has this answer. Round trip is about 15 ms.' },
+    { phase: 'Edge miss', from: 'web', to: 'web', label: 'keystroke s, debounce 30 ms', ms: 30, detail: 'The user types another s. The client waits briefly to see if more characters follow, then checks local cache for sys and misses.' },
+    { from: 'web', to: 'cdn', label: 'GET /v1/suggest?q=sys&lang=en', ms: 7.5, detail: 'The new prefix is requested. Earlier in-flight requests for older prefixes are cancelled so stale results never overwrite fresh ones.' },
+    { from: 'cdn', to: 'api', label: 'MISS, forward to origin', tone: 'warn', ms: 20, detail: 'This edge has not seen sys with these parameters within the TTL, so it forwards to the nearest region.' },
+    { phase: 'Origin', from: 'api', to: 'redis', label: 'GET sugg:en:IN:sys', ms: 0.5, detail: 'A shared regional cache absorbs misses from many edge locations.' },
+    { from: 'redis', to: 'api', label: 'nil', tone: 'warn', ms: 0.5, detail: 'Also a miss. The API asks the shard router which trie shard owns prefixes starting with s.' },
+    { from: 'api', to: 'trie', label: 'TopK(sys, k=10)', ms: 1, detail: 'The shard walks three nodes from the root and reads the precomputed top-10 list. No subtree scan, about 50 microseconds.' },
+    { from: 'trie', to: 'api', label: '10 ids -> texts, 2 ms', tone: 'ok', ms: 1, state: { redis: 'sugg:en:IN:sys set' }, detail: 'The API maps ids to text, removes anything on the latest blocklist, and stores the result in Redis with a TTL.' },
+    { from: 'api', to: 'web', label: '200 Cache-Control: max-age=300', tone: 'ok', ms: 28, state: { cdn: 'sys cached 300 s', web: 'sy, sys cached' }, detail: 'The response goes back through the edge, which caches it for the next user. The browser caches it too, so backspacing to sys is instant.' },
   ]}
 />
 
@@ -265,16 +265,16 @@ Rebuilding a 100 GB trie on every search would be impossible, and unnecessary: p
     { id: 'shard', label: 'Trie shard s-z', sub: '3 replicas', x: 91, y: 50, kind: 'service' },
   ]}
   steps={[
-    { from: 'kafka', to: 'spark', label: 'read 7 days of query_log', detail: 'Kafka sinks every search into object storage in hourly files. The Spark job reads the last week for each locale.' },
+    { phase: 'Aggregate', from: 'kafka', to: 'spark', label: 'read 7 days of query_log', detail: 'Kafka sinks every search into object storage in hourly files. The Spark job reads the last week for each locale.' },
     { from: 'spark', to: 'spark', label: 'normalize, dedupe, GROUP BY query', detail: 'Queries are lowercased and cleaned, bot traffic and repeated searches from one user are removed, and counts get time decay.' },
-    { from: 'spark', to: 'spark', label: 'filter: count >= 50, blocklist', detail: 'Rare queries are dropped (privacy and noise) and unsafe ones are removed before they ever reach a trie.' },
+    { from: 'spark', to: 'spark', label: 'filter: count >= 50, blocklist', state: { spark: '80M queries kept' }, detail: 'Rare queries are dropped (privacy and noise) and unsafe ones are removed before they ever reach a trie.' },
     { from: 'spark', to: 'bld', label: '80M (query, score) rows', detail: 'The output is a scored dictionary, partitioned by prefix range so each builder handles one shard.' },
-    { from: 'bld', to: 'bld', label: 'insert all, post-order top-k', detail: 'The builder inserts every query, then computes top-10 lists bottom-up and writes a compact, memory-mappable file.' },
-    { from: 'bld', to: 's3', label: 'PUT trie/v1230/en/shard-s-z.bin', detail: 'The snapshot is versioned and checksummed. Old versions are kept for rollback.' },
-    { from: 'bld', to: 'zk', label: 'SET /autocomplete/en/version v1230', detail: 'After validation checks pass (size, sample lookups, no blocked terms), the builder publishes the new version.' },
+    { phase: 'Build', from: 'bld', to: 'bld', label: 'insert all, post-order top-k', detail: 'The builder inserts every query, then computes top-10 lists bottom-up and writes a compact, memory-mappable file.' },
+    { from: 'bld', to: 's3', label: 'PUT trie/v1230/en/shard-s-z.bin', state: { s3: 'v1230 stored' }, detail: 'The snapshot is versioned and checksummed. Old versions are kept for rollback.' },
+    { phase: 'Rollout', from: 'bld', to: 'zk', label: 'SET /autocomplete/en/version v1230', state: { zk: 'version v1230' }, detail: 'After validation checks pass (size, sample lookups, no blocked terms), the builder publishes the new version.' },
     { from: 'zk', to: 'shard', label: 'watch fired: v1230', detail: 'Each shard replica is notified. Replicas update one at a time so capacity never drops much.' },
-    { from: 'shard', to: 's3', label: 'GET shard-s-z.bin', detail: 'The replica downloads the file next to the live one and memory-maps it.' },
-    { from: 'shard', to: 'shard', label: 'warm up, swap pointer', tone: 'ok', detail: 'After warming hot paths, an atomic reference swap makes the new trie live. In-flight lookups finish on the old one, which is then freed.' },
+    { from: 'shard', to: 's3', label: 'GET shard-s-z.bin', state: { shard: 'v1230 mapped, idle' }, detail: 'The replica downloads the file next to the live one and memory-maps it.' },
+    { from: 'shard', to: 'shard', label: 'warm up, swap pointer', tone: 'ok', state: { shard: 'live: v1230' }, detail: 'After warming hot paths, an atomic reference swap makes the new trie live. In-flight lookups finish on the old one, which is then freed.' },
   ]}
 />
 
@@ -402,6 +402,22 @@ Prefix popularity follows a power law, so a cache of the hottest few million pre
 <Callout type="analogy">
 A **library card catalogue with sticky notes**. Drawers are labelled by the first letters (trie nodes, shards by prefix range). On each drawer, the librarian has stuck a note listing the ten most requested books starting with those letters (precomputed top-k), so you never have to flip through every card. Each night the librarian counts the day's requests and rewrites the notes (batch rebuild), while a whiteboard by the door lists today's sudden favourites (trending overlay). Photocopies of the most asked-for notes sit at every branch (CDN cache).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the client cancel in-flight requests for older prefixes when the user keeps typing?"
+  options={['So a slow response for sy cannot arrive after, and overwrite, the results for sys', 'To stay under the CDN request quota', 'Because HTTP/2 allows only one stream per origin', 'To stop the trie shard from computing top-k twice']}
+  answer={0}
+  explain="Responses can return out of order. Cancelling or ignoring stale requests guarantees the dropdown always matches the current text."
+/>
+
+<Quiz
+  q="There are 10 billion searches per day and, after debouncing, each produces about 4 suggest requests. With peak at 3x average, roughly what peak QPS must the suggest tier plus CDN handle?"
+  options={['About 140,000', 'About 460,000', 'About 1.4 million', 'About 14 million']}
+  answer={2}
+  explain="40 billion requests / 86,400 s is about 460K per second on average, and 3x gives about 1.4M. CDN and browser caches absorb most of it before the trie."
+/>
 
 ## Interview questions
 

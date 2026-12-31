@@ -120,16 +120,16 @@ sequenceDiagram
     { id: 'origin', label: 'Origin API', sub: 'us-east-1', x: 84, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'user', to: 'worker', label: 'GET /api/feed · Bearer eyJhbGci...', detail: 'Anycast routes the request to the Singapore PoP, where the Worker runs in an isolate that is usually already warm.' },
-    { from: 'worker', to: 'worker', label: 'crypto.subtle.verify ES256 + exp', detail: 'The Worker verifies the token signature with a cached public key using WebCrypto, then checks expiry and audience. No network call.' },
-    { from: 'worker', to: 'kv', label: 'KV get feed:user:42', detail: 'Look up a cached copy of this user’s feed. Hot keys are served from the local PoP cache.' },
-    { from: 'kv', to: 'worker', label: 'null (miss)', tone: 'warn', detail: 'Nothing cached, or the entry expired. Only now does the request need the origin.' },
-    { from: 'worker', to: 'origin', label: 'GET /feed?user=42 · X-User-Id: 42', detail: 'The Worker calls the regional API with the verified user ID, travelling over the provider’s backbone.' },
-    { from: 'origin', to: 'worker', label: '200 OK · application/json', detail: 'This is the one slow leg: a full round trip from Singapore to Virginia.' },
-    { from: 'worker', to: 'kv', label: 'KV put feed:user:42 ttl=60', detail: 'Written in the background with ctx.waitUntil, so the user does not wait. Requests in the next 60 s are served at the edge.' },
-    { from: 'worker', to: 'user', label: '200 OK · application/json', tone: 'ok', detail: 'Response returned from the PoP. On a KV hit the whole request would have finished in a few ms.' },
-    { from: 'user', to: 'worker', label: 'GET /api/feed · expired token', detail: 'Later, a request arrives with an expired or forged token.' },
-    { from: 'worker', to: 'user', label: '401 Unauthorized', tone: 'bad', detail: 'Rejected at the edge. The origin never spends a cycle on it, which also blunts credential-stuffing floods.' },
+    { phase: 'Edge auth', from: 'user', to: 'worker', label: 'GET /api/feed · Bearer eyJhbGci...', ms: 10, detail: 'Anycast routes the request to the Singapore PoP, where the Worker runs in an isolate that is usually already warm.' },
+    { from: 'worker', to: 'worker', label: 'crypto.subtle.verify ES256 + exp', ms: 1, state: { worker: 'user 42 verified' }, detail: 'The Worker verifies the token signature with a cached public key using WebCrypto, then checks expiry and audience. No network call.' },
+    { phase: 'KV miss', from: 'worker', to: 'kv', label: 'KV get feed:user:42', ms: 2, detail: 'Look up a cached copy of this user’s feed. Hot keys are served from the local PoP cache.' },
+    { from: 'kv', to: 'worker', label: 'null (miss)', tone: 'warn', ms: 2, detail: 'Nothing cached, or the entry expired. Only now does the request need the origin.' },
+    { phase: 'Origin fetch', from: 'worker', to: 'origin', label: 'GET /feed?user=42 · X-User-Id: 42', ms: 110, detail: 'The Worker calls the regional API with the verified user ID, travelling over the provider’s backbone.' },
+    { from: 'origin', to: 'worker', label: '200 OK · application/json', ms: 110, detail: 'This is the one slow leg: a full round trip from Singapore to Virginia.' },
+    { from: 'worker', to: 'kv', label: 'KV put feed:user:42 ttl=60', ms: 0, state: { kv: 'feed:user:42, 60 s' }, detail: 'Written in the background with ctx.waitUntil, so the user does not wait. Requests in the next 60 s are served at the edge.' },
+    { from: 'worker', to: 'user', label: '200 OK · application/json', tone: 'ok', ms: 10, state: { user: 'feed in ~245 ms' }, detail: 'Response returned from the PoP. On a KV hit the whole request would have finished in a few ms.' },
+    { phase: 'Rejected', from: 'user', to: 'worker', label: 'GET /api/feed · expired token', ms: 10, detail: 'Later, a request arrives with an expired or forged token.' },
+    { from: 'worker', to: 'user', label: '401 Unauthorized', tone: 'bad', ms: 10, state: { user: '401 from the edge' }, detail: 'Rejected at the edge. The origin never spends a cycle on it, which also blunts credential-stuffing floods.' },
   ]}
 />
 
@@ -213,6 +213,22 @@ sequenceDiagram
 <Callout type="analogy">
 A **chain of local bank branches**. Tellers in every town (edge functions) can check your ID, answer common questions and hand out brochures (cached data) immediately. For a large transfer they still phone **head office** (the region), because only head office holds the authoritative ledger. Opening more branches makes ID checks faster, but not transfers.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In the walkthrough the Worker writes the feed to KV inside `ctx.waitUntil`. What does that achieve?"
+  options={['The write becomes strongly consistent across all PoPs', 'The write is retried until every PoP confirms it', 'The value can no longer be overwritten', 'The response is sent right away while the write completes in the background']}
+  answer={3}
+  explain="waitUntil keeps the isolate alive after the response for background work. The user does not pay for the KV write, but it is still eventually consistent."
+/>
+
+<Quiz
+  q="You need a per-room counter that users in many countries increment, and every reader must see the latest value. Which edge primitive fits best?"
+  options={['Workers KV, read from the nearest PoP', 'A single-instance coordination object such as a Durable Object that owns the counter', 'The CDN HTTP cache with a 1 s TTL', 'A global variable inside each isolate']}
+  answer={1}
+  explain="KV and caches are replicated and eventually consistent, and isolate memory is per PoP and short-lived. Strong consistency needs one owner that serialises updates, at the cost of a trip to where it lives."
+/>
 
 ## Interview questions
 

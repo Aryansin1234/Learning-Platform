@@ -171,14 +171,14 @@ flowchart LR
     { id: 'surge', label: 'Surge + ETA', sub: 'Flink consumers', x: 54, y: 86, kind: 'worker' },
   ]}
   steps={[
-    { from: 'drv', to: 'gw', label: 'LOC lat,lng,heading seq=1042', detail: 'Every 4 seconds the app sends a small frame on its already-open WebSocket. No new TLS handshake per update.' },
+    { phase: 'Ingest', from: 'drv', to: 'gw', label: 'LOC lat,lng,heading seq=1042', detail: 'Every 4 seconds the app sends a small frame on its already-open WebSocket. No new TLS handshake per update.' },
     { from: 'gw', to: 'loc', label: 'gRPC UpdateLocation(d_881)', detail: 'The gateway routes by city to the location shard that owns this area.' },
-    { from: 'loc', to: 'loc', label: 'latLngToCell(9) = 8960145b...', detail: 'The service converts the point to an H3 cell id and drops out-of-order pings by comparing seq numbers.' },
-    { from: 'loc', to: 'geo', label: 'SREM old cell, SADD new cell', detail: 'Only when the driver crosses a cell boundary does the cell membership change. Otherwise only the position field is overwritten.' },
-    { from: 'loc', to: 'geo', label: 'HSET drv:d_881 lat lng ts', detail: 'The latest position and a timestamp are written with a short TTL, so a driver whose phone dies disappears from matching on its own.' },
-    { from: 'loc', to: 'kafka', label: 'produce key=d_881', detail: 'The ping is appended to Kafka, keyed by driver so all updates for one driver stay in order on one partition.' },
+    { from: 'loc', to: 'loc', label: 'latLngToCell(9) = 8960145b...', state: { loc: 'cell 8960145b…' }, detail: 'The service converts the point to an H3 cell id and drops out-of-order pings by comparing seq numbers.' },
+    { phase: 'Index', from: 'loc', to: 'geo', label: 'SREM old cell, SADD new cell', state: { geo: 'd_881 in new cell' }, detail: 'Only when the driver crosses a cell boundary does the cell membership change. Otherwise only the position field is overwritten.' },
+    { from: 'loc', to: 'geo', label: 'HSET drv:d_881 lat lng ts', state: { geo: 'd_881 pos · short TTL' }, detail: 'The latest position and a timestamp are written with a short TTL, so a driver whose phone dies disappears from matching on its own.' },
+    { phase: 'Downstream', from: 'loc', to: 'kafka', label: 'produce key=d_881', state: { kafka: 'd_881 seq 1042' }, detail: 'The ping is appended to Kafka, keyed by driver so all updates for one driver stay in order on one partition.' },
     { from: 'kafka', to: 'surge', label: 'consume batch (500 msgs)', detail: 'Surge and ETA pipelines count supply per cell and learn live road speeds. They never block ingestion.' },
-    { from: 'gw', to: 'drv', label: 'ACK seq=1042', tone: 'ok', detail: 'A tiny ack lets the app know it can drop its local buffer. If the network blipped, the app resends the latest point only.' },
+    { from: 'gw', to: 'drv', label: 'ACK seq=1042', tone: 'ok', state: { drv: 'buffer cleared' }, detail: 'A tiny ack lets the app know it can drop its local buffer. If the network blipped, the app resends the latest point only.' },
   ]}
 />
 
@@ -229,16 +229,16 @@ flowchart LR
     { id: 'drv', label: 'Driver app', sub: 'd_881', x: 36, y: 82, kind: 'client' },
   ]}
   steps={[
-    { from: 'rider', to: 'trip', label: 'POST /v1/trips fareId=fe_93k', detail: 'The rider confirms the upfront price. The trip is stored as REQUESTED with the idempotency key, then moved to MATCHING.' },
+    { phase: 'Request', from: 'rider', to: 'trip', label: 'POST /v1/trips fareId=fe_93k', state: { trip: 't_77 MATCHING' }, detail: 'The rider confirms the upfront price. The trip is stored as REQUESTED with the idempotency key, then moved to MATCHING.' },
     { from: 'trip', to: 'disp', label: 'Match(t_77, cell, UBERX)', detail: 'The trip service hands the trip to dispatch for the pickup cell and the product requested.' },
-    { from: 'disp', to: 'geo', label: 'gridDisk(cell, 2) available', detail: 'Dispatch reads the driver sets for 19 hexagons around the pickup and filters to available UberX drivers with a fresh ping.' },
-    { from: 'geo', to: 'disp', label: '14 candidates', detail: 'Positions and headings come back from memory in a few milliseconds.' },
+    { phase: 'Matching', from: 'disp', to: 'geo', label: 'gridDisk(cell, 2) available', detail: 'Dispatch reads the driver sets for 19 hexagons around the pickup and filters to available UberX drivers with a fresh ping.' },
+    { from: 'geo', to: 'disp', label: '14 candidates', state: { disp: '14 candidates' }, detail: 'Positions and headings come back from memory in a few milliseconds.' },
     { from: 'disp', to: 'disp', label: 'rank by ETA, rating, heading', detail: 'The ETA service gives real road times. d_881 is 3 minutes away and already heading toward the rider, so it wins.' },
-    { from: 'disp', to: 'lock', label: 'SET lock:d_881 t_77 NX PX 20000', detail: 'An atomic set-if-absent reserves the driver. If another dispatcher already holds the lock, this fails and dispatch tries the next candidate.' },
-    { from: 'disp', to: 'drv', label: 'OFFER t_77 (15 s to accept)', detail: 'The offer is pushed over the driver’s open connection with pickup location and estimated earnings.' },
-    { from: 'drv', to: 'trip', label: 'POST /v1/trips/t_77/accept', tone: 'ok', detail: 'The trip service updates the row with compare-and-set: only if state is MATCHING and version matches. A second accept would get 409.' },
-    { from: 'trip', to: 'rider', label: 'WS DRIVER_ASSIGNED eta=180s', tone: 'ok', detail: 'The rider sees the driver, car and live position. The driver is marked on-trip in the geo index so no one else is offered them.' },
-    { from: 'drv', to: 'trip', label: 'POST /v1/trips/t_77/start', detail: 'At pickup the driver starts the trip. The state moves ARRIVING to IN_PROGRESS and the meter (route trace) begins.' },
+    { from: 'disp', to: 'lock', label: 'SET lock:d_881 t_77 NX PX 20000', state: { lock: 'd_881 → t_77 (20 s)' }, detail: 'An atomic set-if-absent reserves the driver. If another dispatcher already holds the lock, this fails and dispatch tries the next candidate.' },
+    { phase: 'Accept', from: 'disp', to: 'drv', label: 'OFFER t_77 (15 s to accept)', detail: 'The offer is pushed over the driver’s open connection with pickup location and estimated earnings.' },
+    { from: 'drv', to: 'trip', label: 'POST /v1/trips/t_77/accept', tone: 'ok', state: { trip: 'd_881 assigned' }, detail: 'The trip service updates the row with compare-and-set: only if state is MATCHING and version matches. A second accept would get 409.' },
+    { from: 'trip', to: 'rider', label: 'WS DRIVER_ASSIGNED eta=180s', tone: 'ok', state: { geo: 'd_881 on-trip' }, detail: 'The rider sees the driver, car and live position. The driver is marked on-trip in the geo index so no one else is offered them.' },
+    { phase: 'Trip start', from: 'drv', to: 'trip', label: 'POST /v1/trips/t_77/start', state: { trip: 't_77 IN_PROGRESS' }, detail: 'At pickup the driver starts the trip. The state moves ARRIVING to IN_PROGRESS and the meter (route trace) begins.' },
   ]}
 />
 
@@ -401,6 +401,22 @@ Layers of protection:
 <Callout type="analogy">
 A **taxi radio dispatcher** with a wall map divided into honeycomb cells. Drivers call in their position every few seconds and the dispatcher moves their pin. When a customer calls, the dispatcher looks at the cell and the rings around it, picks the closest driver by actual driving time, and puts a **"reserved" clip** on that pin before calling them, so a second dispatcher at the next desk cannot send the same driver elsewhere. A colleague in the corner counts callers and free drivers per cell and raises prices where the queue is long.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Each driver position in the geo index is written with a short TTL. What does that protect against?"
+  options={['Redis running out of memory during rush hour', 'Two dispatchers locking the same driver', 'A driver whose phone died or lost signal still being offered rides', 'Out-of-order pings overwriting newer ones']}
+  answer={2}
+  explain="Without fresh pings the entry simply expires, so dead or disconnected drivers drop out of matching without any explicit cleanup job."
+/>
+
+<Quiz
+  q="A city has 20,000 online drivers, each pinging every 4 seconds. About what write rate does its location shard absorb?"
+  options={['About 500 per second', 'About 5,000 per second', 'About 20,000 per second', 'About 80,000 per second']}
+  answer={1}
+  explain="20,000 / 4 s is 5,000 updates per second, easily handled in memory by one shard with replicas, which is why sharding by city works."
+/>
 
 ## Interview questions
 

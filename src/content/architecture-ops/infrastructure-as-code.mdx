@@ -118,16 +118,16 @@ The usual workflow: plans run on every pull request, a human reviews the plan, a
     { id: 'lock', label: 'DynamoDB', sub: 'terraform-locks', x: 84, y: 86, kind: 'db' },
   ]}
   steps={[
-    { from: 'dev', to: 'gh', label: 'git push + open PR #42', detail: 'The change adds a read replica and a security group rule. Nobody touches the console.' },
-    { from: 'gh', to: 'ci', label: 'pull_request event', detail: 'The workflow assumes a read-only AWS role through OIDC (no long-lived keys), then runs terraform init, fmt, validate and plan.' },
+    { phase: 'Plan', from: 'dev', to: 'gh', label: 'git push + open PR #42', detail: 'The change adds a read replica and a security group rule. Nobody touches the console.' },
+    { from: 'gh', to: 'ci', label: 'pull_request event', state: { ci: 'read-only role' }, detail: 'The workflow assumes a read-only AWS role through OIDC (no long-lived keys), then runs terraform init, fmt, validate and plan.' },
     { from: 'ci', to: 'aws', label: 'refresh: Describe* / Get* calls', detail: 'Plan reads current state from S3 and asks the real APIs what exists, so it can also spot drift.' },
-    { from: 'ci', to: 'gh', label: 'comment: Plan: 2 to add, 1 to change', detail: 'The plan and policy results (OPA or Checkov) are posted on the PR so reviewers see exactly what will change.' },
-    { from: 'dev', to: 'gh', label: 'approve + merge to main', tone: 'ok', detail: 'A second engineer reviews the code and the plan. Branch protection requires the checks to pass.' },
-    { from: 'gh', to: 'ci', label: 'push main: terraform apply', detail: 'The apply job runs with a write role, often behind an environment approval gate.' },
-    { from: 'ci', to: 'lock', label: 'PutItem LockID (if not exists)', tone: 'warn', detail: 'A conditional write takes the state lock. If another apply holds it, this one fails instead of corrupting state.' },
-    { from: 'ci', to: 'aws', label: 'CreateDBInstanceReadReplica …', detail: 'Terraform walks the dependency graph and calls the APIs in order, in parallel where resources are independent.' },
-    { from: 'ci', to: 's3', label: 'PutObject terraform.tfstate', tone: 'ok', detail: 'The new state with the replica ID is written back. S3 versioning keeps earlier versions for recovery.' },
-    { from: 'ci', to: 'lock', label: 'DeleteItem LockID', tone: 'ok', detail: 'The lock is released and the next apply can run.' },
+    { from: 'ci', to: 'gh', label: 'comment: Plan: 2 to add, 1 to change', state: { gh: 'plan: +2 ~1' }, detail: 'The plan and policy results (OPA or Checkov) are posted on the PR so reviewers see exactly what will change.' },
+    { phase: 'Review', from: 'dev', to: 'gh', label: 'approve + merge to main', tone: 'ok', state: { gh: 'merged to main' }, detail: 'A second engineer reviews the code and the plan. Branch protection requires the checks to pass.' },
+    { phase: 'Apply', from: 'gh', to: 'ci', label: 'push main: terraform apply', state: { ci: 'write role' }, detail: 'The apply job runs with a write role, often behind an environment approval gate.' },
+    { from: 'ci', to: 'lock', label: 'PutItem LockID (if not exists)', tone: 'warn', state: { lock: 'locked by CI' }, detail: 'A conditional write takes the state lock. If another apply holds it, this one fails instead of corrupting state.' },
+    { from: 'ci', to: 'aws', label: 'CreateDBInstanceReadReplica …', state: { aws: 'replica creating' }, detail: 'Terraform walks the dependency graph and calls the APIs in order, in parallel where resources are independent.' },
+    { from: 'ci', to: 's3', label: 'PutObject terraform.tfstate', tone: 'ok', state: { s3: 'new state version' }, detail: 'The new state with the replica ID is written back. S3 versioning keeps earlier versions for recovery.' },
+    { from: 'ci', to: 'lock', label: 'DeleteItem LockID', tone: 'ok', state: { lock: null }, detail: 'The lock is released and the next apply can run.' },
   ]}
 />
 
@@ -272,6 +272,22 @@ deny contains msg if {
 <Callout type="analogy">
 IaC is an **architect's blueprint** instead of instructions shouted at builders. The blueprint lives in the archive (Git), changes need sign-off (PR review), the site manager compares it with the building and lists what to change (plan), and only one crew can work on the site at a time (state lock). If someone knocks down a wall without updating the blueprint, that is drift.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A security group was created by hand in the console and now must be managed by Terraform. What is the right approach?"
+  options={['Delete it and let Terraform recreate it', 'Import it into state, then write matching config until plan shows no changes', 'Add its ID to .gitignore', 'Copy its ID into a variable and reference it']}
+  answer={1}
+  explain="An import block or `terraform import` adopts the existing resource without downtime. Deleting and recreating would break whatever is attached to it."
+/>
+
+<Quiz
+  q="Why does the PR plan job use a read-only role while the apply job on main uses a separate write role?"
+  options={['Read-only roles make API calls faster', 'Terraform requires two different roles', 'It removes the need for state locking', 'Code from an unreviewed PR branch cannot change infrastructure, even if it is malicious']}
+  answer={3}
+  explain="Plan runs code that nobody has approved yet. Limiting it to read access means only reviewed, merged code can ever get write credentials."
+/>
 
 ## Interview questions
 

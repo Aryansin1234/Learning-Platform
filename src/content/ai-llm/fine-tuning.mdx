@@ -165,14 +165,14 @@ The student can match the teacher on that **narrow task** at a fraction of the c
     { id: 'serve', label: 'Inference server', sub: 'base + adapters', x: 90, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'logs', to: 'teacher', label: '20k real ticket texts', detail: 'Inputs are sampled from real traffic so the training distribution matches production. Personal data is removed first.' },
+    { phase: 'Data', from: 'logs', to: 'teacher', label: '20k real ticket texts', state: { logs: '20k sampled' }, detail: 'Inputs are sampled from real traffic so the training distribution matches production. Personal data is removed first.' },
     { from: 'teacher', to: 'judge', label: 'labels + rationales', detail: 'The large model produces outputs using the best prompt found so far. This is expensive once but not per request.' },
-    { from: 'judge', to: 'judge', label: 'drop 15 percent', tone: 'warn', detail: 'Schema validation, rule checks and an LLM judge remove bad outputs. Humans review a random sample to estimate label quality.' },
-    { from: 'judge', to: 'train', label: 'train and held-out split', detail: 'A held-out set that was never trained on is kept for evaluation, split by customer to avoid leakage.' },
-    { from: 'train', to: 'train', label: 'LoRA r=16, 2 epochs', detail: 'Only the small adapter matrices are trained, so a single GPU suffices for a small model.' },
-    { from: 'train', to: 'reg', label: 'adapter + eval report', tone: 'ok', detail: 'The adapter is versioned with its data snapshot, base model, config and scores on the task and on a general regression suite.' },
-    { from: 'reg', to: 'serve', label: 'load adapter v7', detail: 'The server keeps the base model in memory and loads the adapter, so many tasks share one GPU.' },
-    { from: 'serve', to: 'serve', label: 'shadow then canary', tone: 'ok', detail: 'The student first runs in shadow mode next to the teacher, then takes a small slice of traffic before full rollout.' },
+    { from: 'judge', to: 'judge', label: 'drop 15 percent', tone: 'warn', state: { judge: 'kept 17k of 20k' }, detail: 'Schema validation, rule checks and an LLM judge remove bad outputs. Humans review a random sample to estimate label quality.' },
+    { phase: 'Training', from: 'judge', to: 'train', label: 'train and held-out split', detail: 'A held-out set that was never trained on is kept for evaluation, split by customer to avoid leakage.' },
+    { from: 'train', to: 'train', label: 'LoRA r=16, 2 epochs', state: { train: 'r=16, epoch 2/2' }, detail: 'Only the small adapter matrices are trained, so a single GPU suffices for a small model.' },
+    { from: 'train', to: 'reg', label: 'adapter + eval report', tone: 'ok', state: { reg: 'adapter v7 + evals' }, detail: 'The adapter is versioned with its data snapshot, base model, config and scores on the task and on a general regression suite.' },
+    { phase: 'Rollout', from: 'reg', to: 'serve', label: 'load adapter v7', state: { serve: 'base + v7 loaded' }, detail: 'The server keeps the base model in memory and loads the adapter, so many tasks share one GPU.' },
+    { from: 'serve', to: 'serve', label: 'shadow then canary', tone: 'ok', state: { serve: 'v7 canary' }, detail: 'The student first runs in shadow mode next to the teacher, then takes a small slice of traffic before full rollout.' },
   ]}
 />
 
@@ -349,6 +349,22 @@ sequenceDiagram
 <Callout type="analogy">
 Hiring a smart generalist. **Prompting** is giving them a clear brief each morning. **RAG** is giving them access to the company wiki so they can look things up. **Fine-tuning** is sending them on a training course so certain habits become second nature. **Distillation** is having your senior expert train a junior who then handles that one job quickly and cheaply. You would not send someone on a course to memorise this week's price list.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="You apply LoRA with rank 16 to a single 4096 x 4096 projection matrix. How many trainable parameters does that matrix get?"
+  options={['About 16.7 million', 'About 65 thousand', 'About 131 thousand', 'About 1 million']}
+  answer={2}
+  explain="LoRA trains two low-rank matrices, 4096 x 16 and 16 x 4096, so 2 x 4096 x 16 = 131,072 parameters instead of 16.7 million for the full matrix, under 1 percent."
+/>
+
+<Quiz
+  q="A team fine-tunes with one chat template but serves the adapter through an engine that applies a different template. What is the most likely result?"
+  options={['Better generalisation from format diversity', 'No effect, since LoRA only changes attention weights', 'Faster inference because prompts are shorter', 'Degraded, erratic outputs because inference formatting differs from training']}
+  answer={3}
+  explain="The model learned the task conditioned on specific special tokens and role markers. A template mismatch is a classic silent cause of a fine-tune that scores well offline and fails in production."
+/>
 
 ## Interview questions
 

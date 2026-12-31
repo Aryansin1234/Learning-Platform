@@ -114,15 +114,15 @@ Step through a full cache-aside cycle: a miss that fills the cache, a hit on the
     { id: 'db', label: 'PostgreSQL', sub: 'primary', x: 64, y: 80, kind: 'db' },
   ]}
   steps={[
-    { from: 'app', to: 'cache', label: 'GET product:42', detail: 'A request for product 42 arrives. The app always asks the cache first.' },
-    { from: 'cache', to: 'app', label: '(nil) miss', tone: 'warn', detail: 'The key is not in Redis yet, either because nobody asked for it or because it expired or was deleted.' },
-    { from: 'app', to: 'db', label: 'SELECT * FROM products WHERE id=42', detail: 'The app falls back to the database, the source of truth.' },
-    { from: 'db', to: 'app', label: '1 row (price 499)', detail: 'The database returns the row. This is the slow path, often several milliseconds.' },
-    { from: 'app', to: 'cache', label: 'SET product:42 json EX 600', detail: 'The app stores the serialized row with a 10 minute TTL, then answers the user.' },
-    { from: 'app', to: 'cache', label: 'GET product:42', detail: 'The next request for the same product checks the cache again.' },
-    { from: 'cache', to: 'app', label: 'cached JSON (hit)', tone: 'ok', detail: 'Hit. The database is not touched and the read takes well under a millisecond inside the data centre.' },
-    { from: 'app', to: 'db', label: 'UPDATE products SET price=449 ...', detail: 'An admin changes the price. The write always goes to the database first.' },
-    { from: 'app', to: 'cache', label: 'DEL product:42', tone: 'warn', detail: 'After the commit, the app deletes the key instead of updating it. The next read misses and reloads the fresh row, which avoids racing writers leaving an old value behind.' },
+    { phase: 'Cache miss', from: 'app', to: 'cache', label: 'GET product:42', ms: 0.3, detail: 'A request for product 42 arrives. The app always asks the cache first.' },
+    { from: 'cache', to: 'app', label: '(nil) miss', tone: 'warn', ms: 0.3, detail: 'The key is not in Redis yet, either because nobody asked for it or because it expired or was deleted.' },
+    { from: 'app', to: 'db', label: 'SELECT * FROM products WHERE id=42', ms: 3, detail: 'The app falls back to the database, the source of truth.' },
+    { from: 'db', to: 'app', label: '1 row (price 499)', ms: 2, state: { db: 'price 499' }, detail: 'The database returns the row. This is the slow path, often several milliseconds.' },
+    { from: 'app', to: 'cache', label: 'SET product:42 json EX 600', ms: 0.3, state: { cache: 'product:42 · TTL 600 s' }, detail: 'The app stores the serialized row with a 10 minute TTL, then answers the user.' },
+    { phase: 'Cache hit', from: 'app', to: 'cache', label: 'GET product:42', ms: 0.3, detail: 'The next request for the same product checks the cache again.' },
+    { from: 'cache', to: 'app', label: 'cached JSON (hit)', tone: 'ok', ms: 0.3, state: { app: 'served from cache' }, detail: 'Hit. The database is not touched and the read takes well under a millisecond inside the data centre.' },
+    { phase: 'Invalidate', from: 'app', to: 'db', label: 'UPDATE products SET price=449 ...', ms: 4, state: { db: 'price 449', app: null }, detail: 'An admin changes the price. The write always goes to the database first.' },
+    { from: 'app', to: 'cache', label: 'DEL product:42', tone: 'warn', ms: 0.3, state: { cache: 'product:42 deleted' }, detail: 'After the commit, the app deletes the key instead of updating it. The next read misses and reloads the fresh row, which avoids racing writers leaving an old value behind.' },
   ]}
 />
 
@@ -267,6 +267,22 @@ After a restart or a new deployment, the cache is empty and the DB takes the ful
 <Callout type="analogy">
 A **shortcut notebook**. Instead of searching the whole library (database) every time someone asks a common question, you write the answer in a small notebook on your desk (cache). It is fast, but it only has room for so many pages (eviction), and if the library's book is updated, your notebook can be wrong until you fix it (invalidation).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Every request checks the cache first. A cache lookup takes 0.5 ms, a database query 10 ms, and the hit ratio is 90%. What is the average read latency?"
+  options={['0.5 ms', '5.25 ms', '9.5 ms', '1.5 ms']}
+  answer={3}
+  explain="Hits cost 0.5 ms and misses cost 0.5 + 10 ms. 0.9 × 0.5 + 0.1 × 10.5 = 1.5 ms. Raising the hit ratio to 99% would bring it to about 0.6 ms."
+/>
+
+<Quiz
+  q="A Redis instance used as a cache reaches `maxmemory` while its policy is `noeviction`. What happens to the next SET?"
+  options={['It fails with an OOM error, while reads keep working', 'The least recently used key is evicted', 'Redis swaps older keys to disk', 'Redis restarts with an empty dataset']}
+  answer={0}
+  explain="noeviction refuses writes that need more memory. For a cache you normally pick allkeys-lru or allkeys-lfu so old entries make room."
+/>
 
 ## Interview questions
 

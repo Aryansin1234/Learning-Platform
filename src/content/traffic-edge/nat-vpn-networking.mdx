@@ -105,15 +105,15 @@ sequenceDiagram
     { id: 'api', label: 'api.partner.com', sub: '203.0.113.50:443', x: 89, y: 50, kind: 'external' },
   ]}
   steps={[
-    { from: 'ec2', to: 'ec2', label: 'route 0.0.0.0/0 → nat-0c3d', detail: 'The destination is outside 10.0.0.0/16, so the private subnet’s route table sends the packet to the NAT gateway. The security group allows outbound 443.' },
+    { phase: 'Outbound', from: 'ec2', to: 'ec2', label: 'route 0.0.0.0/0 → nat-0c3d', detail: 'The destination is outside 10.0.0.0/16, so the private subnet’s route table sends the packet to the NAT gateway. The security group allows outbound 443.' },
     { from: 'ec2', to: 'nat', label: 'SYN 10.0.2.15:49152 → 203.0.113.50:443', detail: 'The instance has no public IP. The packet leaves with its private source address.' },
-    { from: 'nat', to: 'nat', label: 'SNAT → 10.0.1.20:31337', detail: 'The NAT gateway rewrites the source to its own address and a free port, and records the mapping in its translation table.' },
+    { from: 'nat', to: 'nat', label: 'SNAT → 10.0.1.20:31337', state: { nat: ':31337 → 10.0.2.15' }, detail: 'The NAT gateway rewrites the source to its own address and a free port, and records the mapping in its translation table.' },
     { from: 'nat', to: 'igw', label: 'src 10.0.1.20:31337', detail: 'The public subnet’s route table sends 0.0.0.0/0 to the internet gateway.' },
-    { from: 'igw', to: 'api', label: 'src 198.51.100.20:31337', detail: 'The internet gateway does 1:1 NAT from the NAT gateway’s private IP to its Elastic IP. The API only ever sees 198.51.100.20.' },
-    { from: 'api', to: 'igw', label: 'SYN-ACK → 198.51.100.20:31337', detail: 'The partner replies to the public address. This is also the IP they would put on an allowlist.' },
+    { from: 'igw', to: 'api', label: 'src 198.51.100.20:31337', state: { api: 'sees 198.51.100.20' }, detail: 'The internet gateway does 1:1 NAT from the NAT gateway’s private IP to its Elastic IP. The API only ever sees 198.51.100.20.' },
+    { phase: 'Return path', from: 'api', to: 'igw', label: 'SYN-ACK → 198.51.100.20:31337', detail: 'The partner replies to the public address. This is also the IP they would put on an allowlist.' },
     { from: 'igw', to: 'nat', label: 'dst → 10.0.1.20:31337', detail: 'The internet gateway reverses its 1:1 mapping.' },
-    { from: 'nat', to: 'ec2', label: 'dst → 10.0.2.15:49152', tone: 'ok', detail: 'The table entry for port 31337 maps back to the instance. The connection is established and HTTPS proceeds over it.' },
-    { from: 'api', to: 'igw', label: 'new SYN → 198.51.100.20:22', tone: 'bad', detail: 'An unsolicited inbound connection reaches the IGW and is passed to the NAT gateway, which has no matching table entry and drops it, so private hosts cannot be reached from outside.' },
+    { from: 'nat', to: 'ec2', label: 'dst → 10.0.2.15:49152', tone: 'ok', state: { ec2: 'TCP established' }, detail: 'The table entry for port 31337 maps back to the instance. The connection is established and HTTPS proceeds over it.' },
+    { phase: 'Inbound blocked', from: 'api', to: 'igw', label: 'new SYN → 198.51.100.20:22', tone: 'bad', state: { nat: 'port 22: dropped' }, detail: 'An unsolicited inbound connection reaches the IGW and is passed to the NAT gateway, which has no matching table entry and drops it, so private hosts cannot be reached from outside.' },
   ]}
 />
 
@@ -223,6 +223,22 @@ Products: Google BeyondCorp (now part of Chrome Enterprise), Cloudflare Access, 
 <Callout type="analogy">
 A **company office building**. The VPC is the building, subnets are floors, the route table is the signage. The reception desk with the company's one phone number is NAT: employees make outbound calls that all show the main number, and the switchboard remembers who called whom so replies reach the right desk, but strangers cannot dial an internal extension directly. A VPN is a private tunnel from a branch office; zero trust is a badge reader on every single door instead of one at the entrance.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why must a NAT gateway live in a public subnet rather than in the private subnet whose instances use it?"
+  options={['A public subnet has more free IP addresses', 'Its own outbound traffic needs a route to the internet gateway, which only public subnets have', 'It is cheaper to run in a public subnet', 'Managed services cannot be placed in private subnets']}
+  answer={1}
+  explain="Private subnets route 0.0.0.0/0 to the NAT gateway, and the NAT gateway forwards to the internet gateway. If it sat in a private subnet, it would have no path out."
+/>
+
+<Quiz
+  q="Two VPCs both use 10.0.0.0/16 and a team wants them to talk directly with VPC peering. What is the problem?"
+  options={['Peering only works between different AWS accounts', 'Peering is limited to 1 Gbit/s', 'Peering needs a VPN tunnel underneath', 'Peering requires non-overlapping CIDRs, so you need re-addressing, NAT or PrivateLink instead']}
+  answer={3}
+  explain="Routes cannot point the same prefix at two places. PrivateLink sidesteps this because it exposes one service through an endpoint IP inside the consumer VPC."
+/>
 
 ## Interview questions
 

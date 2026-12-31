@@ -282,15 +282,15 @@ The hardest case: moving from one database to another (a self-managed MySQL to a
     { id: 'cmp', label: 'Comparator', sub: 'mismatch log', x: 72, y: 84, kind: 'worker' },
   ]}
   steps={[
-    { from: 'old', to: 'new', label: 'snapshot copy at binlog position P', detail: 'A consistent snapshot is bulk loaded into the new database. Its binlog position is recorded so streaming can start exactly there.' },
-    { from: 'old', to: 'cdc', label: 'stream changes from P', detail: 'The CDC connector reads every committed change in order. Nothing in the application changes yet.' },
+    { phase: 'Backfill', from: 'old', to: 'new', label: 'snapshot copy at binlog position P', state: { new: 'snapshot @ P' }, detail: 'A consistent snapshot is bulk loaded into the new database. Its binlog position is recorded so streaming can start exactly there.' },
+    { phase: 'Sync', from: 'old', to: 'cdc', label: 'stream changes from P', state: { cdc: 'reading from P' }, detail: 'The CDC connector reads every committed change in order. Nothing in the application changes yet.' },
     { from: 'cdc', to: 'q', label: 'publish change events by key', detail: 'Events are partitioned by primary key so updates to the same row stay ordered.' },
-    { from: 'q', to: 'new', label: 'apply changes, lag under 1s', tone: 'ok', detail: 'A sink writer applies events idempotently. The new database now tracks the old one continuously.' },
-    { from: 'app', to: 'old', label: 'read order 991, return to user', detail: 'User traffic is still served from the old database. Nothing the user sees depends on the new one.' },
+    { from: 'q', to: 'new', label: 'apply changes, lag under 1s', tone: 'ok', state: { new: 'in sync, lag < 1 s' }, detail: 'A sink writer applies events idempotently. The new database now tracks the old one continuously.' },
+    { phase: 'Verify', from: 'app', to: 'old', label: 'read order 991, return to user', detail: 'User traffic is still served from the old database. Nothing the user sees depends on the new one.' },
     { from: 'app', to: 'new', label: 'shadow read order 991, 5% sample', detail: 'For a sample of requests the service also reads the new database, off the request path, and passes both results to the comparator.' },
-    { from: 'cmp', to: 'cmp', label: '0.4% mismatch: timezone on created_at', tone: 'bad', detail: 'The comparator finds a systematic difference: the new schema stores timestamps without timezone. The mapping is fixed and affected rows re-copied.' },
-    { from: 'app', to: 'new', label: 'reads 100% new, writes flipped', tone: 'warn', detail: 'After weeks with zero mismatches, reads move over by percentage, then a short write freeze lets CDC catch up and the primary flips.' },
-    { from: 'new', to: 'old', label: 'reverse CDC keeps old DB as fallback', tone: 'ok', detail: 'Changes now flow back to the old database. If something goes wrong, flipping back loses no data. The old one is retired only after a long soak.' },
+    { from: 'cmp', to: 'cmp', label: '0.4% mismatch: timezone on created_at', tone: 'bad', state: { cmp: '0.4% mismatch' }, detail: 'The comparator finds a systematic difference: the new schema stores timestamps without timezone. The mapping is fixed and affected rows re-copied.' },
+    { phase: 'Cutover', from: 'app', to: 'new', label: 'reads 100% new, writes flipped', tone: 'warn', state: { cmp: '0 mismatches', new: 'source of truth' }, detail: 'After weeks with zero mismatches, reads move over by percentage, then a short write freeze lets CDC catch up and the primary flips.' },
+    { from: 'new', to: 'old', label: 'reverse CDC keeps old DB as fallback', tone: 'ok', state: { old: 'fallback replica' }, detail: 'Changes now flow back to the old database. If something goes wrong, flipping back loses no data. The old one is retired only after a long soak.' },
   ]}
 />
 
@@ -399,6 +399,22 @@ Guidelines:
 <Callout type="analogy">
 A zero-downtime migration is like **moving a shop to a new building next door while staying open**. You first rent and fit out the new building (expand). For a while every delivery goes to both buildings (dual write), and staff carry the old stock across a box at a time without blocking the aisles (batched backfill). You send some customers to the new shop and check they find what they need (shadow reads, switch reads). Only once everyone shops there happily do you hand back the keys to the old building (contract). Handing back the keys first is the mistake you cannot undo.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The snapshot was taken at binlog position P, but the CDC connector was started from a later position P+1000. What happens?"
+  options={['Nothing, CDC replays from the snapshot automatically', 'Duplicate rows appear, but no data is missing', 'The connector refuses to start', 'Changes committed between P and P+1000 are silently missing from the new database']}
+  answer={3}
+  explain="Snapshot and stream must meet exactly. Starting early is safe if the sink is idempotent, starting late loses changes that only a full comparison will reveal."
+/>
+
+<Quiz
+  q="Why must the sink writer apply CDC events idempotently?"
+  options={['Connectors deliver at least once, so restarts replay events and applying one twice must give the same result', 'Kafka guarantees exactly-once delivery into any database', 'Idempotent events are smaller', 'It only matters for deletes']}
+  answer={0}
+  explain="After a crash the connector resumes from its last committed offset and re-sends some events. Upserts keyed by primary key, with version checks, make replays harmless."
+/>
 
 ## Interview questions
 

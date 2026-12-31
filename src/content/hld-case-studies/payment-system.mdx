@@ -328,15 +328,15 @@ The dangerous case is not a decline. It is **not knowing** whether a charge happ
     { id: 'wh', label: 'Webhook receiver', sub: 'signed events', x: 82, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'co', to: 'api', label: 'POST /payments key=ord_1-pay-1', detail: 'Checkout asks for a charge of 2971.44 INR. The API claims the idempotency key with an INSERT that only one request can win.' },
-    { from: 'api', to: 'db', label: 'INSERT pay_7 CREATED + key', detail: 'The payment row and the claimed key are written in one transaction. This is the first recovery point.' },
-    { from: 'orch', to: 'psp', label: 'confirm intent key=pay_7-attempt-1', detail: 'The orchestrator calls the PSP with its own idempotency key derived from the payment and attempt IDs.' },
-    { from: 'psp', to: 'orch', label: 'timeout after 10 s', tone: 'bad', detail: 'No response. The charge may or may not have happened at the PSP. Assuming failure and retrying with a new key could charge twice.' },
-    { from: 'orch', to: 'db', label: 'pay_7 status=UNKNOWN', tone: 'warn', detail: 'The payment is marked unknown, not failed. A resolver job is scheduled, and checkout is told the payment is processing.' },
-    { from: 'co', to: 'api', label: 'retry POST key=ord_1-pay-1', detail: 'Checkout times out too and retries with the same key. The API finds the key in progress and returns the current status instead of starting a new payment.' },
+    { phase: 'Create', from: 'co', to: 'api', label: 'POST /payments key=ord_1-pay-1', detail: 'Checkout asks for a charge of 2971.44 INR. The API claims the idempotency key with an INSERT that only one request can win.' },
+    { from: 'api', to: 'db', label: 'INSERT pay_7 CREATED + key', state: { db: 'pay_7 CREATED' }, detail: 'The payment row and the claimed key are written in one transaction. This is the first recovery point.' },
+    { phase: 'Timeout', from: 'orch', to: 'psp', label: 'confirm intent key=pay_7-attempt-1', detail: 'The orchestrator calls the PSP with its own idempotency key derived from the payment and attempt IDs.' },
+    { from: 'psp', to: 'orch', label: 'timeout after 10 s', tone: 'bad', state: { orch: 'outcome unknown' }, detail: 'No response. The charge may or may not have happened at the PSP. Assuming failure and retrying with a new key could charge twice.' },
+    { from: 'orch', to: 'db', label: 'pay_7 status=UNKNOWN', tone: 'warn', state: { db: 'pay_7 UNKNOWN' }, detail: 'The payment is marked unknown, not failed. A resolver job is scheduled, and checkout is told the payment is processing.' },
+    { phase: 'Resolve', from: 'co', to: 'api', label: 'retry POST key=ord_1-pay-1', state: { api: 'key in progress' }, detail: 'Checkout times out too and retries with the same key. The API finds the key in progress and returns the current status instead of starting a new payment.' },
     { from: 'orch', to: 'psp', label: 'retry confirm key=pay_7-attempt-1', detail: 'The resolver retries the same PSP call with the same key. The PSP recognises it and returns the original result rather than charging again.' },
-    { from: 'psp', to: 'wh', label: 'webhook evt_1 succeeded', tone: 'ok', detail: 'Independently, the PSP sends a signed webhook. The receiver verifies the signature, inserts evt_1 with a unique constraint and returns 200.' },
-    { from: 'wh', to: 'orch', label: 'UNKNOWN to AUTHORIZED', tone: 'ok', detail: 'Whichever arrives first, the retry result or the webhook, wins the conditional update. The second one affects zero rows. Exactly one authorization is recorded.' },
+    { from: 'psp', to: 'wh', label: 'webhook evt_1 succeeded', tone: 'ok', state: { wh: 'evt_1 recorded' }, detail: 'Independently, the PSP sends a signed webhook. The receiver verifies the signature, inserts evt_1 with a unique constraint and returns 200.' },
+    { from: 'wh', to: 'orch', label: 'UNKNOWN to AUTHORIZED', tone: 'ok', state: { orch: null, db: 'pay_7 AUTHORIZED' }, detail: 'Whichever arrives first, the retry result or the webhook, wins the conditional update. The second one affects zero rows. Exactly one authorization is recorded.' },
   ]}
 />
 
@@ -526,6 +526,22 @@ Payments are mostly writes and must read the truth, so caching is narrow:
 <Callout type="analogy">
 A **careful bank teller with a numbered receipt book**. Every customer request comes with a ticket number (idempotency key); if the same ticket is shown twice, the teller hands back a copy of the first receipt instead of paying again. Each transaction is written in ink in two columns that must balance (double-entry ledger) and is never erased, only corrected with a new line. When the phone line to head office drops mid-transfer, the teller does not guess; they mark it "pending check" and call back with the same reference (unknown outcome, retry with the same key). At closing time, the teller's book is compared with head office's statement line by line (reconciliation).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The resolver retry and the PSP webhook both report success for pay_7 at nearly the same moment. How does the system record exactly one authorization?"
+  options={['A distributed lock around the orchestrator', 'The webhook is always ignored when a retry is in flight', 'A conditional update that only moves the row from UNKNOWN to AUTHORIZED, so the second writer matches zero rows', 'The PSP refuses to send a webhook after a retry']}
+  answer={2}
+  explain="State transitions are compare-and-set on the current status. Whichever path arrives second sees the row already moved and becomes a no-op."
+/>
+
+<Quiz
+  q="Why should amounts like 2971.44 INR be stored as integer minor units (297144 paise) rather than floating point numbers?"
+  options={['Integers use less disk', 'Binary floating point cannot represent most decimal fractions exactly, so sums and comparisons drift', 'PSPs reject decimal points', 'Floats cannot be indexed']}
+  answer={1}
+  explain="0.1 has no exact binary representation, so ledgers built on floats fail to balance. Integer minor units, or a fixed-point decimal type, keep every sum exact."
+/>
 
 ## Interview questions
 

@@ -292,13 +292,13 @@ Scale-to-zero makes sense only when a multi-minute first response is acceptable 
     { id: 'router', label: 'Router', sub: 'inference aware', x: 30, y: 85, kind: 'lb' },
   ]}
   steps={[
-    { from: 'prom', to: 'keda', label: 'waiting requests above target', detail: 'Queue depth crosses the threshold for a sustained window. Scaling on a short spike would thrash expensive GPUs.' },
-    { from: 'keda', to: 'pod', label: 'replicas 4 to 5', detail: 'A new pod is created but stays Pending if no free GPU node exists.' },
-    { from: 'keda', to: 'node', label: 'cluster autoscaler adds a node', tone: 'warn', detail: 'Provisioning a GPU VM and joining the cluster often takes several minutes, and may fail if the region has no capacity. Warm spare nodes avoid this step.' },
-    { from: 'node', to: 'pod', label: 'pull pre-cached image', detail: 'Engine images are many GB. Pre-pulling them onto node images or using a local registry mirror saves minutes.' },
-    { from: 'obj', to: 'pod', label: 'stream 70 GB of FP8 weights', detail: 'From local NVMe this takes tens of seconds. From remote object storage it depends on bandwidth, which is why weights are cached per node or streamed directly into GPU memory.' },
-    { from: 'pod', to: 'pod', label: 'warm-up and CUDA graph capture', detail: 'The engine profiles memory, allocates the KV pool and captures graphs. The startup probe allows for this, the readiness probe only passes after.' },
-    { from: 'pod', to: 'router', label: 'ready, join pool', tone: 'ok', detail: 'The router starts sending traffic gradually, since the new replica has an empty prefix cache.' },
+    { phase: 'Trigger', from: 'prom', to: 'keda', label: 'waiting requests above target', state: { prom: 'queue above target' }, detail: 'Queue depth crosses the threshold for a sustained window. Scaling on a short spike would thrash expensive GPUs.' },
+    { from: 'keda', to: 'pod', label: 'replicas 4 to 5', state: { keda: 'replicas: 5', pod: 'Pending' }, detail: 'A new pod is created but stays Pending if no free GPU node exists.' },
+    { phase: 'Provision', from: 'keda', to: 'node', label: 'cluster autoscaler adds a node', tone: 'warn', state: { node: '+1 GPU node' }, detail: 'Provisioning a GPU VM and joining the cluster often takes several minutes, and may fail if the region has no capacity. Warm spare nodes avoid this step.' },
+    { from: 'node', to: 'pod', label: 'pull pre-cached image', state: { pod: 'image ready' }, detail: 'Engine images are many GB. Pre-pulling them onto node images or using a local registry mirror saves minutes.' },
+    { phase: 'Startup', from: 'obj', to: 'pod', label: 'stream 70 GB of FP8 weights', state: { pod: 'weights loaded' }, detail: 'From local NVMe this takes tens of seconds. From remote object storage it depends on bandwidth, which is why weights are cached per node or streamed directly into GPU memory.' },
+    { from: 'pod', to: 'pod', label: 'warm-up and CUDA graph capture', state: { pod: 'KV pool + graphs' }, detail: 'The engine profiles memory, allocates the KV pool and captures graphs. The startup probe allows for this, the readiness probe only passes after.' },
+    { phase: 'Serve', from: 'pod', to: 'router', label: 'ready, join pool', tone: 'ok', state: { pod: 'Ready, cold cache', router: '5 replicas' }, detail: 'The router starts sending traffic gradually, since the new replica has an empty prefix cache.' },
   ]}
 />
 
@@ -523,6 +523,22 @@ More on GPU node pools, operators and cluster practices in [Kubernetes in Produc
 <Callout type="analogy">
 Self-hosting is **owning a delivery fleet instead of using a courier**. The courier charges per parcel and is cheaper until you ship a lot every day. Owning vans makes each parcel cheap, but only if the vans are full: a parked van still costs lease, insurance and a driver. You also need a depot (cluster), maintenance schedule (upgrades), dispatch (router and autoscaler), and a plan for peak season (warm spares or hiring couriers again for overflow).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Many chats share a long system prompt and multi-turn history. Why put an inference-aware router in front of replicas instead of plain round robin?"
+  options={['It sends requests to replicas likely to hold their prefix in KV cache and with short queues, cutting TTFT', 'It encrypts traffic between pods', 'It is required for tensor parallelism to work', 'It lets every replica share a single KV cache']}
+  answer={0}
+  explain="Round robin scatters a conversation across replicas, so each recomputes the prefix. Prefix-affinity and load-aware routing raise cache hits and avoid sending work to a replica that is already saturated."
+/>
+
+<Quiz
+  q="A tenant’s data must stay in the EU, and the EU region has no free GPUs during a spike. What should the platform do?"
+  options={['Fail over to the US region, since latency is acceptable', 'Drop the tenant’s requests without notice', 'Queue, shed lower-priority work or fall back to a smaller model inside the EU, never crossing the residency boundary', 'Disable logging and send the requests to any region']}
+  answer={2}
+  explain="Residency is a hard constraint, so routing decisions happen per tenant at the gateway. Capacity fallbacks must stay within the allowed regions, which is why per-region headroom and graceful degradation are planned in advance."
+/>
 
 ## Interview questions
 

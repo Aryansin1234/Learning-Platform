@@ -396,14 +396,14 @@ sequenceDiagram
     { id: 'adj', label: 'Adjuster', sub: 'workbench', x: 94, y: 50, kind: 'user' },
   ]}
   steps={[
-    { from: 'ph', to: 'ing', label: 'FNOL + invoice + 6 photos', detail: 'The policyholder reports a burst pipe and uploads a plumber invoice and photos. Files are hashed, stored encrypted and classified.' },
-    { from: 'ing', to: 'facts', label: 'invoice_total 1842.50', detail: 'OCR and schema-guided extraction produce facts with page and bounding box. Validators confirm line items sum to the total and the invoice date is after the loss date.' },
-    { from: 'agent', to: 'core', label: 'get_policy asOf loss date', detail: 'The agent reads the policy in force on the loss date: wording version 3, excess 130.00, no water endorsement exclusions.' },
-    { from: 'agent', to: 'gate', label: 'propose payment 1712.50', detail: 'The agent cites clause 4.2, computes the amount in code and proposes a reserve and a payment. Nothing is executed.' },
-    { from: 'gate', to: 'adj', label: 'draft in queue', detail: 'The adjuster sees the draft, highlighted sources and cited clauses. One photo shows long-term staining.' },
-    { from: 'adj', to: 'gate', label: 'reject: gradual leak?', tone: 'warn', detail: 'The adjuster rejects with a reason and requests a plumber report on the cause. The rejection and reason are stored as an eval label.' },
-    { from: 'ph', to: 'ing', label: 'plumber report uploaded', detail: 'New evidence arrives. The old draft is marked superseded and the durable run resumes with the new document.' },
-    { from: 'gate', to: 'core', label: 'execute act_9 key act_9', tone: 'ok', detail: 'The report confirms a sudden failure. The adjuster approves the new draft. The gate re-checks authority and claim state, then executes once with an idempotency key.' },
+    { phase: 'Intake', from: 'ph', to: 'ing', label: 'FNOL + invoice + 6 photos', state: { ing: '8 files classified' }, detail: 'The policyholder reports a burst pipe and uploads a plumber invoice and photos. Files are hashed, stored encrypted and classified.' },
+    { from: 'ing', to: 'facts', label: 'invoice_total 1842.50', state: { facts: 'invoice 1842.50 ✓' }, detail: 'OCR and schema-guided extraction produce facts with page and bounding box. Validators confirm line items sum to the total and the invoice date is after the loss date.' },
+    { phase: 'Drafting', from: 'agent', to: 'core', label: 'get_policy asOf loss date', detail: 'The agent reads the policy in force on the loss date: wording version 3, excess 130.00, no water endorsement exclusions.' },
+    { from: 'agent', to: 'gate', label: 'propose payment 1712.50', state: { gate: 'draft pending' }, detail: 'The agent cites clause 4.2, computes the amount in code and proposes a reserve and a payment. Nothing is executed.' },
+    { phase: 'Review', from: 'gate', to: 'adj', label: 'draft in queue', detail: 'The adjuster sees the draft, highlighted sources and cited clauses. One photo shows long-term staining.' },
+    { from: 'adj', to: 'gate', label: 'reject: gradual leak?', tone: 'warn', state: { gate: 'draft rejected' }, detail: 'The adjuster rejects with a reason and requests a plumber report on the cause. The rejection and reason are stored as an eval label.' },
+    { phase: 'Re-run', from: 'ph', to: 'ing', label: 'plumber report uploaded', state: { gate: 'old draft superseded' }, detail: 'New evidence arrives. The old draft is marked superseded and the durable run resumes with the new document.' },
+    { from: 'gate', to: 'core', label: 'execute act_9 key act_9', tone: 'ok', state: { gate: 'executed once', core: 'payment act_9' }, detail: 'The report confirms a sudden failure. The adjuster approves the new draft. The gate re-checks authority and claim state, then executes once with an idempotency key.' },
   ]}
 />
 
@@ -541,6 +541,22 @@ See [Enterprise AI solutions](#/forward-deployed/enterprise-ai-solutions) for ho
 <Callout type="analogy">
 The system is a **very good claims assistant who prepares the file**. It reads every document, sticks a note on each number pointing to where it came from, pulls the right page of the policy, runs the fraud check, writes a draft letter and fills in the payment form. Then it puts the file on the adjuster's desk and waits. It is not allowed to sign the cheque, and the cheque book is locked in a drawer that only opens with an adjuster's signature.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Three weeks into the pilot, one adjuster approves complex water-damage drafts in about 5 seconds each. What is the right response?"
+  options={['Treat it as proof the drafts are accurate and raise autonomy for that adjuster', 'Flag it as possible rubber-stamping, sample those approvals for audit and force review on low-confidence drafts', 'Remove the approval step for that adjuster since it adds no value', 'Ignore it, because approval rate is the main success metric']}
+  answer={1}
+  explain="Very fast approvals of complex claims suggest the human check has become a formality. Speed metrics must be paired with audits and safety signals."
+/>
+
+<Quiz
+  q="Why does the design compute settlement amounts in deterministic code instead of asking the LLM to do the arithmetic?"
+  options={['Regulators forbid LLMs from seeing monetary amounts', 'LLMs cannot read invoice totals from OCR output', 'Code is cheaper per token than the model', 'LLM arithmetic is unreliable and hard to audit, while code gives reproducible, testable amounts']}
+  answer={3}
+  explain="The model cites clauses and proposes, but amounts such as invoice minus excess must be exact and explainable, so they come from tested code."
+/>
 
 ## Interview questions
 

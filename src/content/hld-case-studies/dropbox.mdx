@@ -341,15 +341,15 @@ sequenceDiagram
     { id: 'phone', label: 'Phone', sub: 'sync client', x: 91, y: 30, kind: 'client' },
   ]}
   steps={[
-    { from: 'laptop', to: 'laptop', label: 'chunk + SHA-256 q3.xlsx', detail: 'The file watcher notices the save. The client splits the 10 MB file into three blocks and hashes each. Only the last block actually changed.' },
-    { from: 'laptop', to: 'blk', label: 'check [9f2c, 41ab, d07e]', detail: 'The client asks which of these blocks the server is missing. Two already exist from the previous version, so they will not be sent again.' },
+    { phase: 'Upload', from: 'laptop', to: 'laptop', label: 'chunk + SHA-256 q3.xlsx', detail: 'The file watcher notices the save. The client splits the 10 MB file into three blocks and hashes each. Only the last block actually changed.' },
+    { from: 'laptop', to: 'blk', label: 'check [9f2c, 41ab, d07e]', state: { blk: 'missing: d07e' }, detail: 'The client asks which of these blocks the server is missing. Two already exist from the previous version, so they will not be sent again.' },
     { from: 'laptop', to: 'blk', label: 'PUT block d07e', detail: 'Only the changed block is uploaded, compressed. The block service verifies the hash matches the bytes before accepting it.' },
-    { from: 'blk', to: 'obj', label: 'store d07e, erasure coded', tone: 'ok', detail: 'The block is written durably across zones and recorded in the block index. It is immutable from now on.' },
-    { from: 'laptop', to: 'meta', label: 'commit parentRev=r_881', detail: 'The client commits the new blocklist for /Reports/q3.xlsx, stating the revision it edited from.' },
-    { from: 'meta', to: 'mdb', label: 'append journal 554301, rev r_902', tone: 'ok', detail: 'In one transaction on the ns_12 shard: check that latest_rev is still r_881 and all blocks exist, append the journal entry and update the latest-file row.' },
-    { from: 'meta', to: 'notif', label: 'ns_12 changed', detail: 'A change event tells the notification service that namespace ns_12 has a new journal entry.' },
-    { from: 'notif', to: 'phone', label: 'long poll returns: ns_12', detail: 'The phone had a long poll open with its cursor. It returns immediately with the changed namespace, carrying no file data.' },
-    { from: 'phone', to: 'meta', label: 'list ns_12 since 554300', tone: 'ok', detail: 'The phone pulls the journal from its cursor, sees the new blocklist, downloads only the block it lacks (or nothing, if the file is on-demand), and updates its cursor.' },
+    { from: 'blk', to: 'obj', label: 'store d07e, erasure coded', tone: 'ok', state: { blk: null, obj: 'has d07e' }, detail: 'The block is written durably across zones and recorded in the block index. It is immutable from now on.' },
+    { phase: 'Commit', from: 'laptop', to: 'meta', label: 'commit parentRev=r_881', detail: 'The client commits the new blocklist for /Reports/q3.xlsx, stating the revision it edited from.' },
+    { from: 'meta', to: 'mdb', label: 'append journal 554301, rev r_902', tone: 'ok', state: { mdb: 'latest r_902' }, detail: 'In one transaction on the ns_12 shard: check that latest_rev is still r_881 and all blocks exist, append the journal entry and update the latest-file row.' },
+    { phase: 'Notify', from: 'meta', to: 'notif', label: 'ns_12 changed', detail: 'A change event tells the notification service that namespace ns_12 has a new journal entry.' },
+    { from: 'notif', to: 'phone', label: 'long poll returns: ns_12', state: { phone: 'stale · cursor 554300' }, detail: 'The phone had a long poll open with its cursor. It returns immediately with the changed namespace, carrying no file data.' },
+    { from: 'phone', to: 'meta', label: 'list ns_12 since 554300', tone: 'ok', state: { phone: 'cursor 554301' }, detail: 'The phone pulls the journal from its cursor, sees the new blocklist, downloads only the block it lacks (or nothing, if the file is on-demand), and updates its cursor.' },
   ]}
 />
 
@@ -491,6 +491,22 @@ This is **optimistic concurrency control**: no locks, a version check at commit 
 <Callout type="analogy">
 A **library of identical pages**. Every book (file) is cut into pages (blocks), and each page is filed under a fingerprint of its text. If two books share a page, the library keeps one copy. A book itself is just an index card listing page fingerprints in order (blocklist), kept in a card catalogue with a numbered ledger of every change (journal). When you revise a book, you bring only the new pages and a new index card. Branch libraries (your other devices) get a short phone call saying "shelf 12 changed" (notification) and then read the ledger from where they left off. If two people revised the same book from the same edition, the library keeps both index cards and labels one "conflicted copy".
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="500 million users store 10 GB each on average, and deduplication saves about 30%. Roughly how much unique data sits in the block store before redundancy?"
+  options={['About 350 PB', 'About 3.5 EB', 'About 5 EB', 'About 35 EB']}
+  answer={1}
+  explain="500M × 10 GB is 5 EB logical. Saving 30% leaves about 3.5 EB, and erasure coding then adds roughly 1.3 to 1.5x on top."
+/>
+
+<Quiz
+  q="Why must the block service check that uploaded bytes really hash to the block id the client claims?"
+  options={['To pick the right compression codec', 'To decide which erasure coding scheme to use', 'To detect duplicates across users', 'Otherwise a client could upload wrong bytes under a popular hash and corrupt every file that references it']}
+  answer={3}
+  explain="In a content-addressed store the hash is the identity. Trusting the client would let one bad or malicious upload poison shared, deduplicated blocks."
+/>
 
 ## Interview questions
 

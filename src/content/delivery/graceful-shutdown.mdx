@@ -216,14 +216,14 @@ stateDiagram-v2
     { id: 'q', label: 'Job queue', sub: 'in-flight messages', x: 85, y: 16, kind: 'queue' },
   ]}
   steps={[
-    { from: 'api', to: 'kubelet', label: 'delete pod A', detail: 'Pod B passed readiness, so the rolling update deletes pod A. Both the kubelet and the endpoint controller see this at roughly the same time.' },
-    { from: 'kubelet', to: 'old', label: 'preStop: sleep 10s', detail: 'Pod A keeps serving normally. SIGTERM has not been sent yet. This sleep covers the endpoint propagation race.' },
+    { phase: 'Termination', from: 'api', to: 'kubelet', label: 'delete pod A', state: { old: 'Terminating' }, detail: 'Pod B passed readiness, so the rolling update deletes pod A. Both the kubelet and the endpoint controller see this at roughly the same time.' },
+    { from: 'kubelet', to: 'old', label: 'preStop: sleep 10s', state: { old: 'preStop, still serving' }, detail: 'Pod A keeps serving normally. SIGTERM has not been sent yet. This sleep covers the endpoint propagation race.' },
     { from: 'api', to: 'ing', label: 'endpoints: remove pod A', tone: 'warn', detail: 'The ingress reprograms its upstream list a few seconds later. Any request it sends to pod A in this window still succeeds because pod A is alive.' },
-    { from: 'ing', to: 'new', label: 'new requests go to pod B', tone: 'ok', detail: 'After propagation, no new requests reach pod A.' },
-    { from: 'kubelet', to: 'old', label: 'SIGTERM', detail: 'The app fails readiness, closes its listener, and starts draining. Idle keep-alive connections are closed, busy ones get Connection: close.' },
-    { from: 'old', to: 'q', label: 'stop pulling, nack 2 jobs', detail: 'The worker loop inside pod A stops fetching. Two jobs that would not finish in time are released so another worker picks them up immediately.' },
-    { from: 'old', to: 'old', label: 'in-flight requests finish', tone: 'ok', detail: 'The last slow request completes 4 seconds later. Logs and metrics are flushed, database pools closed.' },
-    { from: 'old', to: 'kubelet', label: 'exit 0 at 15s of 45s', tone: 'ok', detail: 'The process exits well inside the grace period, so SIGKILL is never needed. Zero requests were dropped.' },
+    { from: 'ing', to: 'new', label: 'new requests go to pod B', tone: 'ok', state: { ing: 'upstream: pod B only' }, detail: 'After propagation, no new requests reach pod A.' },
+    { phase: 'Drain', from: 'kubelet', to: 'old', label: 'SIGTERM', state: { old: 'draining' }, detail: 'The app fails readiness, closes its listener, and starts draining. Idle keep-alive connections are closed, busy ones get Connection: close.' },
+    { from: 'old', to: 'q', label: 'stop pulling, nack 2 jobs', state: { q: '2 jobs requeued' }, detail: 'The worker loop inside pod A stops fetching. Two jobs that would not finish in time are released so another worker picks them up immediately.' },
+    { from: 'old', to: 'old', label: 'in-flight requests finish', tone: 'ok', state: { old: '0 in flight' }, detail: 'The last slow request completes 4 seconds later. Logs and metrics are flushed, database pools closed.' },
+    { phase: 'Exit', from: 'old', to: 'kubelet', label: 'exit 0 at 15s of 45s', tone: 'ok', state: { old: 'exited at 15 s' }, detail: 'The process exits well inside the grace period, so SIGKILL is never needed. Zero requests were dropped.' },
   ]}
 />
 
@@ -468,6 +468,22 @@ The `keepAliveTimeout` line addresses a classic bug: if the Node server closes i
 <Callout type="analogy">
 Graceful shutdown is a **restaurant closing for the night**. First the host stops seating new guests and flips the sign (readiness fails, endpoints removed). But the sign takes a minute to be noticed, so the door stays unlocked briefly (preStop sleep). Diners already eating finish their meals (draining in-flight requests); people lingering over coffee are politely asked to settle up (closing idle keep-alive and WebSocket connections). Orders in the kitchen that cannot be cooked in time are handed to the sister restaurant down the road (nacking queue messages). Only then does the staff lock up. A **hard shutdown** is the fire alarm: everyone leaves mid-meal, and the system must cope anyway.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="terminationGracePeriodSeconds is 30, preStop sleeps 20 s and the app needs 15 s to drain after SIGTERM. What happens?"
+  options={['Everything finishes, because preStop time does not count toward the grace period', 'The app gets only about 10 s after SIGTERM and is SIGKILLed with requests still in flight', 'Kubernetes extends the grace period automatically', 'SIGTERM is sent before preStop runs']}
+  answer={1}
+  explain="The grace period starts when deletion begins and includes preStop. Size it as preStop plus worst-case drain plus a margin, here at least 40 s."
+/>
+
+<Quiz
+  q="After SIGTERM, an HTTP/1.1 server closes its listener but keeps idle keep-alive connections open, then exits. What can go wrong?"
+  options={['Nothing, idle connections carry no requests', 'The kubelet refuses to kill the pod', 'Health checks keep passing forever', 'A client can send a new request on an idle connection just as the server closes it, causing a reset']}
+  answer={3}
+  explain="Clients reuse pooled connections. The server should send `Connection: close` or a GOAWAY and close idle connections cleanly during drain, and clients should retry idempotent requests."
+/>
 
 ## Interview questions
 

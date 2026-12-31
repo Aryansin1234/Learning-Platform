@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, PauseIcon, PlayIcon, ResetIcon } from '../Icons.jsx';
+import { ArrowLeft, ArrowRight, CollapseIcon, ExpandIcon, PauseIcon, PlayIcon, ResetIcon } from '../Icons.jsx';
 import { NODE_GLYPHS } from '../glyphs.jsx';
 
 /*
@@ -15,6 +15,12 @@ import { NODE_GLYPHS } from '../glyphs.jsx';
 
   x / y are percentages of the canvas. kind: user | client | edge | lb | service | worker | cache | db | queue | external
   A step with from === to is local work on that node.
+
+  Optional step fields:
+    phase: 'Write path'            starts a named phase (detail card, scrubber, step list)
+    ms: 12                         hop latency; a running clock appears when any step has it
+    state: { cache: 'user:42' }    tag shown under a node from this step on (null clears it)
+  Optional node field: note (shown on hover)
 */
 
 const W = 800;
@@ -36,6 +42,11 @@ const KIND = {
 };
 
 const GLYPH = NODE_GLYPHS;
+
+const fmtMs = (v) => (v >= 1000 ? `${+(v / 1000).toFixed(2)} s` : `${+v.toFixed(v < 10 ? 1 : 0)} ms`);
+
+// Longer explanations stay on screen longer during autoplay.
+const dwell = (s, speed) => Math.min(5600, Math.max(2400, 1600 + (s?.detail?.length || 0) * 22)) / speed;
 
 function clip(cx, cy, tx, ty, pad = 2) {
   // Where the ray from the node centre toward (tx,ty) leaves the node box.
@@ -64,13 +75,26 @@ function Glyph({ kind, x, y, size = 14 }) {
   );
 }
 
-function NodeShape({ n, x, y, state, pulse }) {
+function NodeNote({ x, y, text, fresh }) {
+  const w = Math.min(NW + 30, text.length * 6.4 + 16);
+  return (
+    <g className={`wt-note ${fresh ? 'is-fresh' : ''}`}>
+      <rect x={x - w / 2} y={y - 9} width={w} height="18" rx="9" />
+      <text x={x} y={y + 0.5} textAnchor="middle" dominantBaseline="middle">
+        {text}
+      </text>
+    </g>
+  );
+}
+
+function NodeShape({ n, x, y, state, pulse, note, noteFresh, noteAbove, onPick }) {
   const k = KIND[n.kind] || KIND.service;
   const left = x - NW / 2;
   const top = y - NH / 2;
   const round = n.kind === 'client' || n.kind === 'user' ? 26 : n.kind === 'lb' || n.kind === 'edge' ? 16 : 9;
   return (
-    <g className={`wt-node is-${state}`} style={{ '--kc': k.c }}>
+    <g className={`wt-node is-${state}`} style={{ '--kc': k.c }} onClick={onPick}>
+      <title>{`${n.label} (${k.tag})${n.note ? `: ${n.note}` : ''}. Click to jump to its next step.`}</title>
       {pulse && <rect key={pulse} x={left} y={top} width={NW} height={NH} rx={round} className="wt-pulse" />}
       <rect x={left} y={top} width={NW} height={NH} rx={round} className="wt-box" />
       {n.kind === 'db' && <path d={`M${left + 10} ${top + 9} h${NW - 20}`} className="wt-box-line" />}
@@ -90,6 +114,7 @@ function NodeShape({ n, x, y, state, pulse }) {
           {n.sub}
         </text>
       )}
+      {note && <NodeNote key={note} x={x} y={noteAbove ? top - 13 : top + NH + 13} text={note} fresh={noteFresh} />}
     </g>
   );
 }
@@ -111,14 +136,18 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [showAll, setShowAll] = useState(false);
+  const [fresh, setFresh] = useState(true);
+  const [full, setFull] = useState(false);
   const rootRef = useRef(null);
   const listRef = useRef(null);
+  const scrollRef = useRef(null);
   const H = height;
+  const canFull = typeof document !== 'undefined' && document.fullscreenEnabled;
 
   // keep the current step visible inside the scrolling list (without moving the page)
   useEffect(() => {
     const list = listRef.current;
-    const row = list?.children[i];
+    const row = list?.querySelector(`[data-idx="${i}"]`);
     if (!showAll || !row) return;
     const top = row.offsetTop - list.offsetTop;
     if (top < list.scrollTop + 8 || top + row.offsetHeight > list.scrollTop + list.clientHeight - 8) {
@@ -126,8 +155,42 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
     }
   }, [i, showAll]);
 
+  // stop autoplay when the walkthrough scrolls out of view
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const io = new IntersectionObserver(([e]) => !e.isIntersecting && setPlaying(false), { threshold: 0.1 });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const onChange = () => setFull(document.fullscreenElement === rootRef.current);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
   const pos = useMemo(() => Object.fromEntries(nodes.map((n) => [n.id, [(n.x / 100) * W, (n.y / 100) * H]])), [nodes, H]);
   const byId = useMemo(() => Object.fromEntries(nodes.map((n) => [n.id, n])), [nodes]);
+
+  const phases = useMemo(() => {
+    let cur = null;
+    return steps.map((s) => (cur = s.phase || cur));
+  }, [steps]);
+  const hasClock = steps.some((s) => typeof s.ms === 'number');
+  const totalMs = hasClock ? steps.reduce((a, s) => a + (s.ms || 0), 0) : 0;
+  const elapsed = hasClock ? steps.slice(0, i + 1).reduce((a, s) => a + (s.ms || 0), 0) : 0;
+
+  const notes = useMemo(() => {
+    const m = {};
+    steps.slice(0, i + 1).forEach((s) => {
+      Object.entries(s.state || {}).forEach(([id, v]) => {
+        if (v == null || v === '') delete m[id];
+        else m[id] = String(v);
+      });
+    });
+    return m;
+  }, [steps, i]);
 
   useEffect(() => {
     if (!playing) return undefined;
@@ -135,17 +198,31 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
       setPlaying(false);
       return undefined;
     }
-    const t = setTimeout(() => setI((v) => v + 1), 2600 / speed);
+    const t = setTimeout(() => setI((v) => v + 1), dwell(steps[i], speed));
     return () => clearTimeout(t);
-  }, [playing, i, steps.length, speed]);
+  }, [playing, i, steps, speed]);
 
   const go = useCallback(
     (n) => {
       setPlaying(false);
+      setFresh(false);
       setI(Math.max(0, Math.min(steps.length - 1, n)));
     },
     [steps.length]
   );
+
+  const jumpToNode = (id) => {
+    for (let k = 1; k <= steps.length; k++) {
+      const idx = (i + k) % steps.length;
+      if (steps[idx].from === id || steps[idx].to === id) return go(idx);
+    }
+    return undefined;
+  };
+
+  const toggleFull = () => {
+    if (document.fullscreenElement) document.exitFullscreen?.();
+    else rootRef.current?.requestFullscreen?.().catch(() => {});
+  };
 
   const onKey = (e) => {
     if (e.target.closest('button') && (e.key === ' ' || e.key === 'Enter')) return;
@@ -155,13 +232,22 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       go(i - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      go(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      go(steps.length - 1);
     } else if (e.key === ' ') {
       e.preventDefault();
       togglePlay();
+    } else if (e.key === 'f' && canFull) {
+      toggleFull();
     }
   };
 
   const togglePlay = () => {
+    setFresh(false);
     if (i >= steps.length - 1) setI(0);
     setPlaying((p) => !p);
   };
@@ -193,12 +279,29 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
 
   const g = step && geometry(step);
   const dur = `${1.5 / speed}s`;
+  const focusX = g ? (g.self ? g.x : g.mx) : null;
+
+  // On narrow screens the canvas scrolls sideways; keep the active hop in view.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || focusX == null || el.scrollWidth <= el.clientWidth + 4) return;
+    const px = ((focusX + 16) / (W + 32)) * el.scrollWidth;
+    el.scrollTo({ left: px - el.clientWidth / 2, behavior: 'smooth' });
+  }, [focusX]);
 
   return (
-    <figure className="walkthrough" ref={rootRef} tabIndex={0} onKeyDown={onKey} aria-label={`${title}. Use left and right arrow keys to step.`}>
+    <figure
+      className={`walkthrough ${playing ? 'is-playing' : ''} ${full ? 'is-full' : ''}`}
+      ref={rootRef}
+      tabIndex={0}
+      onKeyDown={onKey}
+      aria-label={`${title}. Use left and right arrow keys to step.`}
+    >
       <header className="wt-head">
         <div className="wt-titles">
-          <span className="widget-kicker">Walkthrough · {steps.length} steps</span>
+          <span className="widget-kicker">
+            Walkthrough · {steps.length} steps{hasClock ? ` · ${fmtMs(totalMs)} end to end` : ''}
+          </span>
           <h4 className="widget-title">{title}</h4>
         </div>
         <div className="wt-controls">
@@ -208,7 +311,7 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
           <button className="btn btn-sm" onClick={() => go(i - 1)} disabled={i === 0} aria-label="Previous step" title="Previous (←)">
             <ArrowLeft width={14} height={14} />
           </button>
-          <button className="btn btn-sm btn-primary wt-play" onClick={togglePlay} title="Play / pause (space)">
+          <button className={`btn btn-sm btn-primary wt-play ${fresh ? 'is-fresh' : ''}`} onClick={togglePlay} title="Play / pause (space)">
             {playing ? <PauseIcon width={14} height={14} /> : <PlayIcon width={14} height={14} />}
             {playing ? 'Pause' : i >= steps.length - 1 ? 'Replay' : i === 0 ? 'Play' : 'Resume'}
           </button>
@@ -218,10 +321,16 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
           <button className="btn btn-sm btn-ghost wt-speed" onClick={() => setSpeed((s) => SPEEDS[(SPEEDS.indexOf(s) + 1) % SPEEDS.length])} title="Playback speed">
             {speed}×
           </button>
+          {canFull && (
+            <button className="btn btn-sm btn-ghost" onClick={toggleFull} aria-label={full ? 'Exit full screen' : 'Full screen'} title="Full screen (f)">
+              {full ? <CollapseIcon width={14} height={14} /> : <ExpandIcon width={14} height={14} />}
+            </button>
+          )}
         </div>
       </header>
 
       <div className="wt-canvas">
+        <div className="wt-scroll" ref={scrollRef}>
         <svg viewBox={`-16 -16 ${W + 32} ${H + 32}`} role="img" aria-label={title}>
           <defs>
             <marker id="wt-head-past" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -271,6 +380,10 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
               y={pos[n.id][1]}
               state={active.has(n.id) ? 'active' : touched.has(n.id) ? 'touched' : 'idle'}
               pulse={step && step.to === n.id ? `${i}-${n.id}` : null}
+              note={notes[n.id]}
+              noteFresh={!!step?.state && n.id in step.state}
+              noteAbove={n.y > 78}
+              onPick={() => jumpToNode(n.id)}
             />
           ))}
 
@@ -278,9 +391,24 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
             <g key={`a${i}-${speed}`} className={`wt-current tone-${step.tone || 'none'}`}>
               <path d={g.d} className="wt-edge-glow" />
               <path d={g.d} className="wt-edge is-active" pathLength="1" markerEnd={`url(#wt-head-${step.tone || 'none'})`} />
-              <circle r="6.5" className="wt-packet">
-                <animateMotion dur={dur} begin="0.35s" repeatCount="indefinite" path={g.d} keyPoints="0;1" keyTimes="0;1" calcMode="spline" keySplines="0.4 0 0.2 1" />
-              </circle>
+              {[
+                [3, 'wt-trail is-2', 0.12],
+                [4.5, 'wt-trail', 0.06],
+                [6.5, 'wt-packet', 0],
+              ].map(([r, cls, lag]) => (
+                <circle key={cls} r={r} className={cls}>
+                  <animateMotion
+                    dur={dur}
+                    begin={`${0.35 + lag}s`}
+                    repeatCount="indefinite"
+                    path={g.d}
+                    keyPoints="0;1"
+                    keyTimes="0;1"
+                    calcMode="spline"
+                    keySplines="0.4 0 0.2 1"
+                  />
+                </circle>
+              ))}
               <Chip x={g.mx} y={g.my} text={step.label} tone={step.tone} strong />
             </g>
           )}
@@ -291,6 +419,10 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
             </g>
           )}
         </svg>
+        </div>
+        {playing && i < steps.length - 1 && (
+          <span className="wt-timer" key={`${i}-${speed}`} style={{ animationDuration: `${dwell(step, speed)}ms` }} aria-hidden="true" />
+        )}
       </div>
 
       {step && (
@@ -300,6 +432,7 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
             <small className="mono">of {steps.length}</small>
           </div>
           <div className="wt-detail-body">
+            {phases[i] && <span className="wt-phase">{phases[i]}</span>}
             <div className="wt-route">
               <span className="wt-route-node" style={{ '--kc': (KIND[byId[step.from]?.kind] || KIND.service).c }}>
                 {byId[step.from]?.label || step.from}
@@ -312,10 +445,26 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
                   </span>
                 </>
               )}
-              {step.tone && <span className={`wt-tone tone-${step.tone}`}>{step.tone === 'ok' ? 'success' : step.tone === 'bad' ? 'failure' : 'caution'}</span>}
+              <span className="wt-tags">
+                {hasClock && (
+                  <span className="wt-clock mono" title="Hop latency · elapsed time">
+                    {step.ms ? `+${fmtMs(step.ms)} · ` : ''}t = {fmtMs(elapsed)}
+                  </span>
+                )}
+                {step.tone && <span className={`wt-tone tone-${step.tone}`}>{step.tone === 'ok' ? 'success' : step.tone === 'bad' ? 'failure' : 'caution'}</span>}
+              </span>
             </div>
             <code className="wt-msg">{step.label}</code>
             {step.detail && <p>{step.detail}</p>}
+            {step.state && (
+              <div className="wt-changes">
+                {Object.entries(step.state).map(([id, v]) => (
+                  <span key={id} className={v == null || v === '' ? 'is-cleared' : ''}>
+                    <b>{byId[id]?.label || id}</b> {v == null || v === '' ? 'cleared' : String(v)}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -326,8 +475,8 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
             key={idx}
             role="tab"
             aria-selected={idx === i}
-            title={`${idx + 1}. ${s.label}`}
-            className={`${idx === i ? 'is-on' : idx < i ? 'is-past' : ''} tone-${s.tone || 'none'}`}
+            title={`${idx + 1}. ${s.phase ? `${s.phase}: ` : ''}${s.label}`}
+            className={`${idx === i ? 'is-on' : idx < i ? 'is-past' : ''} tone-${s.tone || 'none'} ${s.phase && idx > 0 ? 'is-phase-start' : ''}`}
             onClick={() => go(idx)}
           >
             <span>{idx + 1}</span>
@@ -344,8 +493,8 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
         {steps.map((s, idx) => {
           const from = byId[s.from]?.label || s.from;
           const to = byId[s.to]?.label || s.to;
-          return (
-            <li key={idx} className={`${idx === i ? 'is-on' : ''} tone-${s.tone || 'none'}`}>
+          const row = (
+            <li key={idx} data-idx={idx} className={`${idx === i ? 'is-on' : ''} tone-${s.tone || 'none'}`}>
               <button onClick={() => go(idx)} tabIndex={showAll ? 0 : -1}>
                 <span className="wt-list-num mono">{idx + 1}</span>
                 <span className="wt-list-main">
@@ -356,6 +505,9 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
               </button>
             </li>
           );
+          return s.phase
+            ? [<li key={`ph${idx}`} className="wt-list-phase" aria-hidden="true">{s.phase}</li>, row]
+            : row;
         })}
       </ol>
       </div>

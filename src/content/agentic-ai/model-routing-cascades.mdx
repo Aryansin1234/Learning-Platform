@@ -243,14 +243,14 @@ Once the large-model agent has run in production for a while, its traces are a t
     { id: 'small', label: 'Student model', sub: 'tier 1', x: 88, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'agent', to: 'traces', label: '2M steps over 30 days', detail: 'Every step logs role, input state, tool call, tool result, verifier verdict and the final task outcome. Without outcome labels there is nothing to distil.' },
-    { from: 'traces', to: 'filter', label: 'successful trajectories only', detail: 'Keep trajectories that completed and were not reverted by the user. Drop steps the verifier flagged and collapse retry loops.' },
-    { from: 'filter', to: 'filter', label: 'stratify by role and tool', tone: 'warn', detail: 'One tool may be 60 percent of steps. Cap examples per tool so rare actions such as refunds stay represented.' },
-    { from: 'filter', to: 'train', label: '80k executor examples', detail: 'Each example is the state the model saw and the action it took. Loss is masked on tool outputs.' },
+    { phase: 'Collect', from: 'agent', to: 'traces', label: '2M steps over 30 days', state: { traces: '2M labelled steps' }, detail: 'Every step logs role, input state, tool call, tool result, verifier verdict and the final task outcome. Without outcome labels there is nothing to distil.' },
+    { phase: 'Curate', from: 'traces', to: 'filter', label: 'successful trajectories only', detail: 'Keep trajectories that completed and were not reverted by the user. Drop steps the verifier flagged and collapse retry loops.' },
+    { from: 'filter', to: 'filter', label: 'stratify by role and tool', tone: 'warn', state: { filter: 'capped per tool' }, detail: 'One tool may be 60 percent of steps. Cap examples per tool so rare actions such as refunds stay represented.' },
+    { phase: 'Train', from: 'filter', to: 'train', label: '80k executor examples', state: { train: '80k examples' }, detail: 'Each example is the state the model saw and the action it took. Loss is masked on tool outputs.' },
     { from: 'train', to: 'eval', label: 'student adapter v1', detail: 'Offline: per-step action accuracy against the teacher and task success on replayed environments.' },
-    { from: 'eval', to: 'eval', label: 'sweep thresholds', detail: 'Plot escalation rate against false accept rate. Choose the threshold that meets the false accept budget.' },
-    { from: 'eval', to: 'small', label: 'deploy as tier 1 in shadow', tone: 'ok', detail: 'The student runs alongside the teacher. Agreement and would-be false accepts are measured on live traffic before any user sees its output.' },
-    { from: 'small', to: 'agent', label: 'canary: 70 percent handled by student', tone: 'ok', detail: 'The student handles most executor steps, the teacher only the escalations. Exploration traffic keeps feeding fresh labels.' },
+    { from: 'eval', to: 'eval', label: 'sweep thresholds', state: { eval: 'threshold chosen' }, detail: 'Plot escalation rate against false accept rate. Choose the threshold that meets the false accept budget.' },
+    { phase: 'Rollout', from: 'eval', to: 'small', label: 'deploy as tier 1 in shadow', tone: 'ok', state: { small: 'shadow' }, detail: 'The student runs alongside the teacher. Agreement and would-be false accepts are measured on live traffic before any user sees its output.' },
+    { from: 'small', to: 'agent', label: 'canary: 70 percent handled by student', tone: 'ok', state: { small: 'canary, 70% of steps' }, detail: 'The student handles most executor steps, the teacher only the escalations. Exploration traffic keeps feeding fresh labels.' },
   ]}
 />
 
@@ -386,6 +386,22 @@ Monitor per role and per tool: escalation rate, false accept rate on the explora
 <Callout type="analogy">
 A **hospital triage desk**. A nurse (router) decides who sees a junior doctor and who sees a specialist. Junior doctors handle most cases, but every diagnosis is checked against test results (verification), and anything unclear is referred up (cascade). Over time the specialists teach the juniors from real case files (distillation), and the triage rules are reviewed when a new kind of patient starts arriving (drift).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your router reaches 92 percent quality at 40 percent of the always-large cost. Sending a random 40 percent of traffic to the large model also reaches 92 percent. What does this tell you?"
+  options={['The router is excellent and ready to ship', 'The router adds no value over random mixing', 'The small model is broken', 'The eval set is too large to be useful']}
+  answer={1}
+  explain="Random mixing traces a straight line between the two models. A router earns its keep only if its quality-cost curve sits above that line."
+/>
+
+<Quiz
+  q="When building a distillation set from agent traces, why cap the number of examples per tool?"
+  options={['It shortens training time', 'It allows a lower LoRA rank', 'It keeps rare but important actions such as refunds represented instead of letting one dominant tool swamp the data', 'It removes personal data from the traces']}
+  answer={2}
+  explain="An unbalanced set teaches the student the common case well and the rare, often high-stakes actions poorly, which shows up as escalations or wrong actions in production."
+/>
 
 ## Interview questions
 

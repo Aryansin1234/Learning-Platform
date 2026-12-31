@@ -123,13 +123,13 @@ sequenceDiagram
     { id: 'plat', label: 'Platform', sub: 'shared feature', x: 70, y: 80, kind: 'external' },
   ]}
   steps={[
-    { from: 'user', to: 'fde', label: 'tables in scanned PDFs are ignored', detail: 'During shadowing the FDE sees handlers retyping table data from scanned medical bills. The platform parser skips tables entirely.' },
-    { from: 'fde', to: 'repo', label: 'custom table extractor, 2 days', tone: 'warn', detail: 'The FDE ships a targeted extractor inside the deployment repo, behind a flag, with an eval set of 50 bills. It unblocks the customer now but it is a snowflake.' },
-    { from: 'fde', to: 'field', label: 'pattern posted with eval set', detail: 'The FDE writes up the problem, the hack and the evaluation data in the shared field channel instead of keeping it local.' },
-    { from: 'field', to: 'fde', label: 'two more customers hit this', tone: 'ok', detail: 'Other FDEs report the same gap. Three independent occurrences is a strong signal that this belongs in the product.' },
-    { from: 'fde', to: 'prod', label: 'request: 3 customers, evals, code', detail: 'The request includes concrete examples, the value at each customer, a working reference implementation and the eval set. That makes it cheap for product to say yes.' },
-    { from: 'prod', to: 'plat', label: 'general table parser shipped', tone: 'ok', detail: 'Product generalises the idea, tests it across document types and ships it as a platform feature with a flag.' },
-    { from: 'fde', to: 'repo', label: 'delete custom extractor', tone: 'ok', detail: 'The FDE migrates the customer to the platform feature, re-runs the eval set to confirm parity and deletes the bespoke code. Maintenance cost drops to zero.' },
+    { phase: 'Field fix', from: 'user', to: 'fde', label: 'tables in scanned PDFs are ignored', detail: 'During shadowing the FDE sees handlers retyping table data from scanned medical bills. The platform parser skips tables entirely.' },
+    { from: 'fde', to: 'repo', label: 'custom table extractor, 2 days', tone: 'warn', state: { repo: 'custom extractor (flag)' }, detail: 'The FDE ships a targeted extractor inside the deployment repo, behind a flag, with an eval set of 50 bills. It unblocks the customer now but it is a snowflake.' },
+    { phase: 'Signal', from: 'fde', to: 'field', label: 'pattern posted with eval set', detail: 'The FDE writes up the problem, the hack and the evaluation data in the shared field channel instead of keeping it local.' },
+    { from: 'field', to: 'fde', label: 'two more customers hit this', tone: 'ok', state: { field: '3 customers affected' }, detail: 'Other FDEs report the same gap. Three independent occurrences is a strong signal that this belongs in the product.' },
+    { phase: 'Productize', from: 'fde', to: 'prod', label: 'request: 3 customers, evals, code', state: { prod: 'request + evals' }, detail: 'The request includes concrete examples, the value at each customer, a working reference implementation and the eval set. That makes it cheap for product to say yes.' },
+    { from: 'prod', to: 'plat', label: 'general table parser shipped', tone: 'ok', state: { plat: 'table parser shipped' }, detail: 'Product generalises the idea, tests it across document types and ships it as a platform feature with a flag.' },
+    { from: 'fde', to: 'repo', label: 'delete custom extractor', tone: 'ok', state: { repo: 'custom code deleted' }, detail: 'The FDE migrates the customer to the platform feature, re-runs the eval set to confirm parity and deletes the bespoke code. Maintenance cost drops to zero.' },
   ]}
 />
 
@@ -309,6 +309,22 @@ If the customer's team never learns to own the system, the FDE becomes permanent
 <Callout type="analogy">
 A product engineer builds a high-quality **modular kitchen system** in a factory. An FDE is the **fitter who installs it in a real house**: the walls are not straight, the plumbing is in the wrong place, the owner actually wants a kitchen island, and the building inspector arrives on Thursday. The fitter cuts, adapts and connects until the family is cooking in it. A good fitter also calls the factory and says "every old house has crooked walls, please ship adjustable panels", so the next installation is easier.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Which platform request from the field is most likely to be accepted by the product team?"
+  options={['A chat message saying customers want table parsing', 'A ticket marked urgent by the account executive', 'Concrete examples from three customers, the value at each, a reference implementation and an eval set', 'A request to merge the FDE’s deployment repo into the main product']}
+  answer={2}
+  explain="Evidence of repeated demand plus working code and evals makes the decision cheap and low risk for product."
+/>
+
+<Quiz
+  q="After the general table parser ships, why should the FDE migrate the customer and delete the custom extractor?"
+  options={['The customer contract requires removing all custom code', 'Bespoke code keeps costing maintenance and drifts from the platform; re-running the eval proves parity so it can safely go', 'Platform features cannot run alongside custom code', 'To hide the earlier workaround from the customer']}
+  answer={1}
+  explain="Every snowflake left behind is ongoing cost. The eval set turns the migration into a measured, low-risk change."
+/>
 
 ## Interview questions
 

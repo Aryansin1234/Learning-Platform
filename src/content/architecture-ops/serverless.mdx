@@ -68,16 +68,16 @@ An image upload pipeline built entirely from managed services. The upload bucket
     { id: 'sns', label: 'SNS', sub: 'image-ready topic', x: 84, y: 86, kind: 'queue' },
   ]}
   steps={[
-    { from: 'user', to: 's3', label: 'PUT uploads/42.jpg', detail: 'The app uploads straight to S3 with a presigned URL from the API, so the file never passes through a server you run.' },
-    { from: 's3', to: 'fn', label: 'ObjectCreated:Put (async)', detail: 'S3 sends an event notification. Lambda puts it on an internal queue and invokes the function asynchronously.' },
-    { from: 'fn', to: 'fn', label: 'cold start: microVM + init', tone: 'warn', detail: 'No warm environment exists, so Lambda starts a Firecracker microVM, loads the code and runtime, and runs init code outside the handler (SDK clients). This adds roughly 100 ms to over a second.' },
-    { from: 'fn', to: 's3', label: 'GetObject uploads/42.jpg', detail: 'The handler reads the bucket and key from the event and downloads the original image.' },
-    { from: 's3', to: 'fn', label: '200 OK, 4.2 MB', detail: 'Lambda memory size also sets CPU share, so more memory makes image processing faster.' },
-    { from: 'fn', to: 'fn', label: 'resize to 320, 640, 1280 px', detail: 'Pure compute inside the handler. Anything kept in memory or /tmp may be gone on the next invocation.' },
-    { from: 'fn', to: 's3', label: 'PutObject thumbs/42-320.jpg', detail: 'Results go under a prefix that is not covered by the trigger, avoiding a recursive loop.' },
-    { from: 'fn', to: 'ddb', label: 'PutItem id=42 status=READY', tone: 'ok', detail: 'A conditional write keyed on the object ID makes the handler idempotent, because S3 events are delivered at least once.' },
-    { from: 'fn', to: 'sns', label: 'Publish image-ready id=42', tone: 'ok', detail: 'Subscribers such as a push-notification function or an email queue react independently.' },
-    { from: 'fn', to: 'fn', label: 'return; environment stays warm', detail: 'The next upload within minutes reuses this environment and skips the cold start.' },
+    { phase: 'Upload', from: 'user', to: 's3', label: 'PUT uploads/42.jpg', ms: 400, state: { s3: 'uploads/42.jpg' }, detail: 'The app uploads straight to S3 with a presigned URL from the API, so the file never passes through a server you run.' },
+    { from: 's3', to: 'fn', label: 'ObjectCreated:Put (async)', ms: 200, detail: 'S3 sends an event notification. Lambda puts it on an internal queue and invokes the function asynchronously.' },
+    { phase: 'Cold start', from: 'fn', to: 'fn', label: 'cold start: microVM + init', tone: 'warn', ms: 600, state: { fn: 'cold: initialising' }, detail: 'No warm environment exists, so Lambda starts a Firecracker microVM, loads the code and runtime, and runs init code outside the handler (SDK clients). This adds roughly 100 ms to over a second.' },
+    { phase: 'Processing', from: 'fn', to: 's3', label: 'GetObject uploads/42.jpg', ms: 20, detail: 'The handler reads the bucket and key from the event and downloads the original image.' },
+    { from: 's3', to: 'fn', label: '200 OK, 4.2 MB', ms: 80, state: { fn: 'original in memory' }, detail: 'Lambda memory size also sets CPU share, so more memory makes image processing faster.' },
+    { from: 'fn', to: 'fn', label: 'resize to 320, 640, 1280 px', ms: 450, detail: 'Pure compute inside the handler. Anything kept in memory or /tmp may be gone on the next invocation.' },
+    { from: 'fn', to: 's3', label: 'PutObject thumbs/42-320.jpg', ms: 40, state: { s3: '+ 3 thumbnails' }, detail: 'Results go under a prefix that is not covered by the trigger, avoiding a recursive loop.' },
+    { from: 'fn', to: 'ddb', label: 'PutItem id=42 status=READY', tone: 'ok', ms: 10, state: { ddb: 'id=42 READY' }, detail: 'A conditional write keyed on the object ID makes the handler idempotent, because S3 events are delivered at least once.' },
+    { phase: 'Fan-out', from: 'fn', to: 'sns', label: 'Publish image-ready id=42', tone: 'ok', ms: 20, state: { sns: 'image-ready id=42' }, detail: 'Subscribers such as a push-notification function or an email queue react independently.' },
+    { from: 'fn', to: 'fn', label: 'return; environment stays warm', ms: 1, state: { fn: 'warm, idle' }, detail: 'The next upload within minutes reuses this environment and skips the cold start.' },
   ]}
 />
 
@@ -260,6 +260,22 @@ Always include API Gateway, CloudWatch Logs and data transfer in estimates; they
 <Callout type="analogy">
 Owning servers is like **owning a car**: you pay for it parked, you maintain it, but it is always ready. Serverless is a **ride-hailing app**: a car appears when you need one and you pay per trip. Sometimes you wait a minute for a driver (cold start), and if you commute 200 km a day, owning becomes cheaper.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="The function writes thumbnails back under the same bucket prefix that triggers it. What happens?"
+  options={['Every thumbnail triggers a new invocation, a recursive loop with runaway cost', 'S3 ignores events caused by Lambda writes', 'Lambda deduplicates events by object key', 'Only the first write in a minute triggers']}
+  answer={0}
+  explain="Each output is a new ObjectCreated event that matches the trigger. Write results to a different prefix or bucket and scope the notification filter tightly."
+/>
+
+<Quiz
+  q="A function at 1 GB runs 500 ms per call. At 2 GB the same work takes 250 ms because it gets more CPU. What happens to the duration cost per call?"
+  options={['It doubles', 'It halves', 'It stays about the same, since GB-seconds are unchanged, and latency improves', 'It quadruples']}
+  answer={2}
+  explain="Billing is memory times duration: 1 GB x 0.5 s equals 2 GB x 0.25 s. For CPU-bound work, more memory can be faster at the same cost, so measure before picking the smallest size."
+/>
 
 ## Interview questions
 

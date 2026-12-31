@@ -285,14 +285,14 @@ The point to make in the interview: **the hot path has no network call**. Coordi
     { id: 'db', label: 'Orders DB', sub: 'BIGINT primary key', x: 80, y: 75, kind: 'db' },
   ]}
   steps={[
-    { from: 'pod', to: 'etcd', label: 'claim free worker id', detail: 'The pod creates a lease with a 30 second TTL and atomically claims the first free id, say 17, bound to that lease.' },
-    { from: 'etcd', to: 'pod', label: 'worker 17 granted', tone: 'ok', detail: 'No other live process can hold 17 while the lease is alive. A keepalive renews it every 10 seconds.' },
-    { from: 'pod', to: 'gen', label: 'init(worker=17, epoch=2020)', detail: 'The generator loads its last persisted timestamp high-water mark so that even a restart with a wrong clock cannot reissue old timestamps.' },
-    { from: 'gen', to: 'gen', label: 'next(): ts, 17, seq 0..4095', tone: 'ok', detail: 'Each call reads the clock, bumps the sequence within the millisecond and shifts the three fields together. About a microsecond, no network.' },
+    { phase: 'Start-up', from: 'pod', to: 'etcd', label: 'claim free worker id', detail: 'The pod creates a lease with a 30 second TTL and atomically claims the first free id, say 17, bound to that lease.' },
+    { from: 'etcd', to: 'pod', label: 'worker 17 granted', tone: 'ok', state: { etcd: 'worker 17 → pod' }, detail: 'No other live process can hold 17 while the lease is alive. A keepalive renews it every 10 seconds.' },
+    { from: 'pod', to: 'gen', label: 'init(worker=17, epoch=2020)', state: { gen: 'worker 17 · HWM loaded' }, detail: 'The generator loads its last persisted timestamp high-water mark so that even a restart with a wrong clock cannot reissue old timestamps.' },
+    { phase: 'Generate', from: 'gen', to: 'gen', label: 'next(): ts, 17, seq 0..4095', tone: 'ok', state: { gen: 'issuing ids' }, detail: 'Each call reads the clock, bumps the sequence within the millisecond and shifts the three fields together. About a microsecond, no network.' },
     { from: 'gen', to: 'db', label: 'INSERT order id=…', tone: 'ok', detail: 'New ids are larger than recent ones, so the B-tree insert lands on the rightmost leaf page, which is already in memory.' },
-    { from: 'ntp', to: 'gen', label: 'clock stepped back 3 ms', tone: 'warn', detail: 'An NTP correction moves wall time backwards. The generator notices now is less than lastMs.' },
-    { from: 'gen', to: 'gen', label: 'wait 3 ms, then continue', tone: 'ok', detail: 'Because the step is under the 5 ms limit, it spins until the clock passes lastMs. A larger step would raise an alert and refuse rather than risk duplicates.' },
-    { from: 'pod', to: 'etcd', label: 'keepalive fails', tone: 'warn', detail: 'If the pod is partitioned from etcd longer than the TTL, it must stop issuing ids, because another pod may now be given worker 17.' },
+    { phase: 'Clock skew', from: 'ntp', to: 'gen', label: 'clock stepped back 3 ms', tone: 'warn', state: { gen: 'now < lastMs by 3 ms' }, detail: 'An NTP correction moves wall time backwards. The generator notices now is less than lastMs.' },
+    { from: 'gen', to: 'gen', label: 'wait 3 ms, then continue', tone: 'ok', state: { gen: 'issuing ids' }, detail: 'Because the step is under the 5 ms limit, it spins until the clock passes lastMs. A larger step would raise an alert and refuse rather than risk duplicates.' },
+    { phase: 'Lease loss', from: 'pod', to: 'etcd', label: 'keepalive fails', tone: 'warn', state: { gen: 'stopped issuing' }, detail: 'If the pod is partitioned from etcd longer than the TTL, it must stop issuing ids, because another pod may now be given worker 17.' },
   ]}
 />
 
@@ -372,6 +372,22 @@ Sequential and time-based IDs leak information: how many orders you take per day
 <Callout type="analogy">
 A **deli ticket machine** that cannot be shared across a city of shops. Snowflake gives every shop its own number prefix (worker id), and each ticket is stamped with the time and a counter for that minute, so tickets never clash and sort roughly by time. Range allocation is like head office mailing each shop a roll of 100,000 pre-numbered tickets. UUIDv4 is everyone picking a random 37-digit number and trusting the odds.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A pod restarts as worker 17 on a host whose clock is 2 seconds behind. What prevents it from reissuing ids it already handed out?"
+  options={['The persisted timestamp high-water mark, which makes it wait or refuse until the clock passes it', 'etcd rewrites the clock on start-up', 'The database unique constraint silently fixes it', 'NTP never lets clocks be behind']}
+  answer={0}
+  explain="Uniqueness depends on timestamp, worker and sequence never repeating. A durable last-issued timestamp guards against restarts with a slow clock."
+/>
+
+<Quiz
+  q="A Snowflake generator with 12 sequence bits gets a burst of 10 million requests per second. What happens?"
+  options={['Ids start to collide', 'The sequence wraps and reuses numbers within the millisecond', 'Once 4,096 ids are used in a millisecond it waits for the next one, capping it near 4 million per second', 'It borrows bits from the worker id']}
+  answer={2}
+  explain="2 to the 12 is 4,096 ids per millisecond per worker. Beyond that you add workers rather than squeeze one generator harder."
+/>
 
 ## Interview questions
 

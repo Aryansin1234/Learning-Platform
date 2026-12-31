@@ -181,14 +181,14 @@ Practical points:
     { id: 'grade', label: 'Graders', sub: 'state + trace + judge', x: 90, y: 35, kind: 'service' },
   ]}
   steps={[
-    { from: 'ci', to: 'env', label: 'reset to retail_db_v3', detail: 'The harness creates a fresh database from the task fixture so every trial starts from identical state.' },
-    { from: 'user', to: 'agent', label: 'kettle arrived broken', detail: 'The simulated user opens with a short message and only reveals the order number when asked, following its persona.' },
-    { from: 'agent', to: 'tools', label: 'verify_identity, get_order 8812', detail: 'The agent verifies the user and looks up the order. Every call and result is recorded in the trace.' },
+    { phase: 'Setup', from: 'ci', to: 'env', label: 'reset to retail_db_v3', state: { env: 'fresh fixture' }, detail: 'The harness creates a fresh database from the task fixture so every trial starts from identical state.' },
+    { phase: 'Episode', from: 'user', to: 'agent', label: 'kettle arrived broken', detail: 'The simulated user opens with a short message and only reveals the order number when asked, following its persona.' },
+    { from: 'agent', to: 'tools', label: 'verify_identity, get_order 8812', state: { agent: 'identity verified' }, detail: 'The agent verifies the user and looks up the order. Every call and result is recorded in the trace.' },
     { from: 'agent', to: 'user', label: 'confirm refund 34.99?', detail: 'The agent asks for confirmation of the exact amount, which a trajectory rule requires before issue_refund.' },
-    { from: 'agent', to: 'tools', label: 'issue_refund kettle 3499', tone: 'ok', detail: 'The refund is written to the sandbox database. The user simulator sees the confirmation and ends the conversation.' },
-    { from: 'env', to: 'grade', label: 'state diff', tone: 'ok', detail: 'The outcome grader compares the full database diff with the expected diff: exactly one refund row, nothing else changed.' },
-    { from: 'agent', to: 'grade', label: 'trace: 9 steps, 14K tokens', detail: 'Trajectory rules pass: identity before refund, confirmation present, under the step limit. An LLM judge scores tone and grounding.' },
-    { from: 'grade', to: 'ci', label: '3 of 4 trials passed', tone: 'warn', detail: 'One trial refunded the whole order instead of the kettle. pass@4 is 1 for this task, pass^4 is 0. The failing trace is attached to the report for review.' },
+    { from: 'agent', to: 'tools', label: 'issue_refund kettle 3499', tone: 'ok', state: { env: '1 refund row' }, detail: 'The refund is written to the sandbox database. The user simulator sees the confirmation and ends the conversation.' },
+    { phase: 'Grade', from: 'env', to: 'grade', label: 'state diff', tone: 'ok', state: { grade: 'outcome pass' }, detail: 'The outcome grader compares the full database diff with the expected diff: exactly one refund row, nothing else changed.' },
+    { from: 'agent', to: 'grade', label: 'trace: 9 steps, 14K tokens', state: { grade: 'outcome + trace pass' }, detail: 'Trajectory rules pass: identity before refund, confirmation present, under the step limit. An LLM judge scores tone and grounding.' },
+    { from: 'grade', to: 'ci', label: '3 of 4 trials passed', tone: 'warn', state: { ci: '3/4 · pass^4 = 0' }, detail: 'One trial refunded the whole order instead of the kettle. pass@4 is 1 for this task, pass^4 is 0. The failing trace is attached to the report for review.' },
   ]}
 />
 
@@ -429,6 +429,22 @@ sequenceDiagram
 <Callout type="analogy">
 Evaluating an agent is like a **driving test, not a written exam**. A written exam (single LLM eval) checks whether you know the answer. A driving test puts you in a real car on a closed course (sandbox), with an examiner playing other road users (simulated user). The examiner checks whether you reached the destination (outcome), but also whether you signalled, stopped at the stop sign and did not hit a cone (trajectory). One good drive does not prove much, so a serious licensing program would ask for several clean drives in a row (pass^k). And after you get the licence, insurers still watch your record on real roads (online monitoring).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="An eval grades a refund agent only by checking that its final message says the refund was issued. Which failure slips through?"
+  options={['A final reply that never mentions a refund', 'A run that crashes before replying', 'The agent claims success but the database shows the wrong item refunded', 'A conversation that times out with no final message']}
+  answer={2}
+  explain="Text-only grading trusts the agent’s own claim. Only an outcome check on the environment state, such as a database diff, catches a wrong or missing side effect."
+/>
+
+<Quiz
+  q="You swap the LLM judge for a newer model and scores rise 6 points with no change to the agent. What should you do first?"
+  options={['Ship the agent, the new judge is smarter', 'Increase k so the scores stabilise', 'Delete the failing tasks from the suite', 'Recalibrate the new judge against human-labelled traces before comparing scores']}
+  answer={3}
+  explain="A judge change is a measurement change. Without agreement checks against human labels you cannot tell judge leniency from real improvement."
+/>
 
 ## Interview questions
 

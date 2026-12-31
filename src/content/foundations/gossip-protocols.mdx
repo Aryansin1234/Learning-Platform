@@ -174,15 +174,15 @@ Step through one SWIM probe cycle, where a direct ping fails because of a bad li
     { id: 'd', label: 'Node D', sub: 'helper', x: 50, y: 85, kind: 'service' },
   ]}
   steps={[
-    { from: 'a', to: 'b', label: 'ping (seq 41)', detail: 'This protocol period, A picks B at random from its membership list and sends a direct ping, piggybacking a few recent membership updates.' },
+    { phase: 'Direct probe', from: 'a', to: 'b', label: 'ping (seq 41)', state: { a: 'B: alive inc 3' }, detail: 'This protocol period, A picks B at random from its membership list and sends a direct ping, piggybacking a few recent membership updates.' },
     { from: 'a', to: 'a', label: 'no ack within timeout', tone: 'warn', detail: 'The ack does not arrive in time. The cause could be B, or just a lossy link between A and B. A does not decide yet.' },
-    { from: 'a', to: 'c', label: 'ping-req B', detail: 'A asks k random members (here C and D) to probe B on its behalf. This is the indirect probe that makes SWIM resilient to single bad links.' },
+    { phase: 'Indirect probe', from: 'a', to: 'c', label: 'ping-req B', detail: 'A asks k random members (here C and D) to probe B on its behalf. This is the indirect probe that makes SWIM resilient to single bad links.' },
     { from: 'c', to: 'b', label: 'ping', detail: 'C pings B over a different network path.' },
-    { from: 'd', to: 'b', label: 'ping', tone: 'bad', detail: 'D also pings B. In this scenario B is genuinely overloaded (long GC pause) and none of the pings are answered.' },
-    { from: 'a', to: 'c', label: 'gossip: B suspect, inc 3', tone: 'warn', detail: 'A marks B as suspect with B current incarnation number 3 and piggybacks that on its next messages. The rumour spreads through the cluster in a few rounds.' },
+    { from: 'd', to: 'b', label: 'ping', tone: 'bad', state: { b: 'GC pause' }, detail: 'D also pings B. In this scenario B is genuinely overloaded (long GC pause) and none of the pings are answered.' },
+    { phase: 'Suspicion', from: 'a', to: 'c', label: 'gossip: B suspect, inc 3', tone: 'warn', state: { a: 'B: suspect inc 3', c: 'B: suspect inc 3' }, detail: 'A marks B as suspect with B current incarnation number 3 and piggybacks that on its next messages. The rumour spreads through the cluster in a few rounds.' },
     { from: 'c', to: 'b', label: 'suspect rumour reaches B', detail: 'B wakes up from its pause and receives gossip saying it is suspected.' },
-    { from: 'b', to: 'd', label: 'gossip: B alive, inc 4', tone: 'ok', detail: 'B refutes by incrementing its own incarnation to 4 and gossiping alive. A higher incarnation overrides the suspicion everywhere it spreads.' },
-    { from: 'd', to: 'a', label: 'B alive inc 4', tone: 'ok', detail: 'A learns B is alive again. Had B not refuted within the suspicion timeout, every node would have marked it dead and rebalanced its work.' },
+    { phase: 'Refutation', from: 'b', to: 'd', label: 'gossip: B alive, inc 4', tone: 'ok', state: { b: 'self: alive inc 4', d: 'B: alive inc 4' }, detail: 'B refutes by incrementing its own incarnation to 4 and gossiping alive. A higher incarnation overrides the suspicion everywhere it spreads.' },
+    { from: 'd', to: 'a', label: 'B alive inc 4', tone: 'ok', state: { a: 'B: alive inc 4' }, detail: 'A learns B is alive again. Had B not refuted within the suspicion timeout, every node would have marked it dead and rebalanced its work.' },
   ]}
 />
 
@@ -291,6 +291,22 @@ A useful rule: with fanout `f` and `N` nodes, dissemination takes roughly `log(N
 <Callout type="analogy">
 **Office gossip.** You tell two colleagues some news at coffee. Each of them tells two more at lunch, and by the end of the day the whole building knows, even though nobody sent a company-wide email and some people were out sick. If you hear the same story twice you just ignore the repeat. And if a false rumour starts, it spreads just as quickly, which is why you check facts.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does SWIM ask other members to ping-req a node before suspecting it?"
+  options={['To spread load evenly', 'To rule out a bad link between just the prober and the target', 'To elect a new leader', 'To encrypt the probe']}
+  answer={1}
+  explain="A missed ack may be the prober’s network path. Indirect probes over other paths cut false positives sharply."
+/>
+
+<Quiz
+  q="Roughly how many gossip rounds does it take for a rumour to reach all nodes in a 1,000-node cluster?"
+  options={['About 3', 'About 10 to 15, growing with log N', 'About 500', 'About 1,000']}
+  answer={1}
+  explain="Epidemic spread infects roughly exponentially, so coverage takes O(log N) rounds: about 10 for 1,000 nodes, a few more for safety."
+/>
 
 ## Interview questions
 

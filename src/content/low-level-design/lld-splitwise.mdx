@@ -159,16 +159,16 @@ Follow a weekend trip with two expenses (amounts in paise, so 9000 means ₹90.0
     { id: 'simp', label: 'DebtSimplifier', sub: 'greedy', x: 68, y: 85, kind: 'worker' },
   ]}
   steps={[
-    { from: 'app', to: 'svc', label: 'addExpense(Asha, 9000, EQUAL)', detail: 'Asha paid ₹90 for dinner for Asha, Ben and Chen. The service checks all three are group members and the amount is positive.' },
+    { phase: 'Equal split', from: 'app', to: 'svc', label: 'addExpense(Asha, 9000, EQUAL)', detail: 'Asha paid ₹90 for dinner for Asha, Ben and Chen. The service checks all three are group members and the amount is positive.' },
     { from: 'svc', to: 'split', label: 'EqualSplit.split(9000, 3 users)', detail: 'The factory picked the strategy from the split type. 9000 divides evenly; any leftover paise would go to the first participants, one each.' },
-    { from: 'split', to: 'svc', label: '[3000, 3000, 3000]', tone: 'ok', detail: 'Shares always add up exactly to the total.' },
-    { from: 'svc', to: 'sheet', label: 'Ben→Asha 3000, Chen→Asha 3000', detail: 'Each participant owes the payer their share. Asha owing herself is skipped.' },
-    { from: 'app', to: 'svc', label: 'addExpense(Ben, 6000, EXACT)', detail: 'Ben paid ₹60 for a taxi that only Chen used: exact split, Chen 6000.' },
+    { from: 'split', to: 'svc', label: '[3000, 3000, 3000]', tone: 'ok', state: { svc: 'shares 3 × 3000' }, detail: 'Shares always add up exactly to the total.' },
+    { from: 'svc', to: 'sheet', label: 'Ben→Asha 3000, Chen→Asha 3000', state: { sheet: '2 debts to Asha' }, detail: 'Each participant owes the payer their share. Asha owing herself is skipped.' },
+    { phase: 'Exact split', from: 'app', to: 'svc', label: 'addExpense(Ben, 6000, EXACT)', detail: 'Ben paid ₹60 for a taxi that only Chen used: exact split, Chen 6000.' },
     { from: 'svc', to: 'split', label: 'ExactSplit.split: sum 6000 = 6000', tone: 'ok', detail: 'Exact amounts must sum to the total, otherwise the request is rejected before anything is written.' },
-    { from: 'svc', to: 'sheet', label: 'Chen→Ben 6000', detail: 'The ledger now holds three debts: Ben owes Asha ₹30, Chen owes Asha ₹30, Chen owes Ben ₹60.' },
-    { from: 'svc', to: 'simp', label: 'simplify(A +6000, B +3000, C -9000)', detail: 'Net balances: positive means owed money. Net values always add up to zero.' },
+    { from: 'svc', to: 'sheet', label: 'Chen→Ben 6000', state: { sheet: '3 debts recorded' }, detail: 'The ledger now holds three debts: Ben owes Asha ₹30, Chen owes Asha ₹30, Chen owes Ben ₹60.' },
+    { phase: 'Simplify', from: 'svc', to: 'simp', label: 'simplify(A +6000, B +3000, C -9000)', state: { simp: 'A +60, B +30, C −90' }, detail: 'Net balances: positive means owed money. Net values always add up to zero.' },
     { from: 'simp', to: 'simp', label: 'largest debtor pays largest creditor', detail: 'Chen (owes 9000) pays Asha (owed 6000) 6000, then pays Ben the remaining 3000.' },
-    { from: 'simp', to: 'app', label: '[Chen→Asha 6000, Chen→Ben 3000]', tone: 'ok', detail: 'Two payments instead of three. Ben no longer pays Asha at all.' },
+    { from: 'simp', to: 'app', label: '[Chen→Asha 6000, Chen→Ben 3000]', tone: 'ok', state: { app: '2 payments, not 3' }, detail: 'Two payments instead of three. Ben no longer pays Asha at all.' },
   ]}
 />
 
@@ -385,6 +385,22 @@ A **shared notebook on the flat's fridge**. Each time someone pays for groceries
 - Assert the invariant in tests: **net balances in a group always sum to zero**.
 - Ask whether simplification may create payments between people who never shared an expense; some groups prefer it off.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Net balances are Asha +50, Ben +30, Chen −20, Dev −60. Using greedy largest debtor pays largest creditor, how many payments settle the group?"
+  options={['2', '3', '4', '6']}
+  answer={1}
+  explain="Dev pays Asha 50, Chen pays Ben 20, then Dev pays Ben 10. Greedy never needs more than n − 1 payments for n people with non-zero balances."
+/>
+
+<Quiz
+  q="An EXACT split of a 10000 paise expense lists shares of 4000 and 5000. What should the service do?"
+  options={['Record it and leave 1000 unassigned', 'Assign the missing 1000 to the payer automatically', 'Spread the missing 1000 equally', 'Reject the request before writing anything, because exact shares must sum to the total']}
+  answer={3}
+  explain="Validation belongs in the split strategy and runs before the ledger changes, so the balance sheet never holds amounts that do not add up."
+/>
 
 ## Interview questions
 

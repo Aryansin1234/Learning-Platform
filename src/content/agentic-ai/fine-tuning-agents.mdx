@@ -329,14 +329,14 @@ Requests select an adapter by model name (for example `"model": "acme-support"` 
     { id: 'serve', label: 'vLLM', sub: 'base + adapters', x: 86, y: 82, kind: 'service' },
   ]}
   steps={[
-    { from: 'traces', to: 'curate', label: 'tenant acme, 90 days', detail: 'Only traces from tenants whose contract allows training, filtered to this tenant for a tenant-specific adapter.' },
-    { from: 'curate', to: 'curate', label: 'redact, filter success, trim loops', tone: 'warn', detail: 'PII and secrets are removed, failed and overly long trajectories dropped, retry loops collapsed. Failed runs are set aside for preference pairs.' },
-    { from: 'curate', to: 'sandbox', label: '300 hard tasks', detail: 'Tasks the current model fails are rerun 8 times each in a sandbox. Verified successes are added to the dataset.' },
-    { from: 'sandbox', to: 'train', label: '6k trajectories, 2k step pairs', detail: 'SFT with loss on assistant turns only, then DPO on step-level pairs from the shared prefix.' },
-    { from: 'train', to: 'eval', label: 'adapter acme-support v5', detail: 'Evaluated on held-out tasks in replayed environments: task success, tool-call accuracy, steps per task, and a general and safety regression suite.' },
-    { from: 'eval', to: 'eval', label: 'beats v4 and prompted baseline', tone: 'ok', detail: 'The adapter must beat both the previous adapter and the latest prompted base model. Otherwise it is not worth serving.' },
-    { from: 'eval', to: 'serve', label: 'register and load adapter', detail: 'The adapter is loaded beside others on the shared base model. Requests from this tenant select it by model name.' },
-    { from: 'serve', to: 'serve', label: 'shadow, then canary 10 percent', tone: 'ok', detail: 'Live traffic is compared with the previous version on task success and handoff rate before full rollout.' },
+    { phase: 'Curate', from: 'traces', to: 'curate', label: 'tenant acme, 90 days', detail: 'Only traces from tenants whose contract allows training, filtered to this tenant for a tenant-specific adapter.' },
+    { from: 'curate', to: 'curate', label: 'redact, filter success, trim loops', tone: 'warn', state: { curate: 'redacted, filtered' }, detail: 'PII and secrets are removed, failed and overly long trajectories dropped, retry loops collapsed. Failed runs are set aside for preference pairs.' },
+    { from: 'curate', to: 'sandbox', label: '300 hard tasks', state: { sandbox: '8 tries per task' }, detail: 'Tasks the current model fails are rerun 8 times each in a sandbox. Verified successes are added to the dataset.' },
+    { phase: 'Train', from: 'sandbox', to: 'train', label: '6k trajectories, 2k step pairs', state: { train: 'SFT, then DPO' }, detail: 'SFT with loss on assistant turns only, then DPO on step-level pairs from the shared prefix.' },
+    { phase: 'Evaluate', from: 'train', to: 'eval', label: 'adapter acme-support v5', detail: 'Evaluated on held-out tasks in replayed environments: task success, tool-call accuracy, steps per task, and a general and safety regression suite.' },
+    { from: 'eval', to: 'eval', label: 'beats v4 and prompted baseline', tone: 'ok', state: { eval: 'v5 passed' }, detail: 'The adapter must beat both the previous adapter and the latest prompted base model. Otherwise it is not worth serving.' },
+    { phase: 'Deploy', from: 'eval', to: 'serve', label: 'register and load adapter', state: { serve: 'v5 loaded' }, detail: 'The adapter is loaded beside others on the shared base model. Requests from this tenant select it by model name.' },
+    { from: 'serve', to: 'serve', label: 'shadow, then canary 10 percent', tone: 'ok', state: { serve: 'v5 canary 10%' }, detail: 'Live traffic is compared with the previous version on task success and handoff rate before full rollout.' },
   ]}
 />
 
@@ -474,6 +474,22 @@ classDiagram
 <Callout type="analogy">
 Training a **new support hire**. First they shadow experienced colleagues and copy what worked (SFT on successful trajectories). Then a manager reviews pairs of their calls and says which handling was better (preference tuning). Finally they practise on a training system with simulated customers where the outcome is scored automatically (RL in a sandbox). Each regional office gets a short local playbook on top of the same training (per-tenant LoRA), and when the company changes its core systems, everyone is retrained from the same curriculum.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A new tenant adapter beats the previous adapter by 3 points, but the latest prompted base model scores 2 points higher than the adapter. What should you do?"
+  options={['Ship the adapter because it beats v4', 'Hold it back: it must beat both the previous adapter and the current prompted baseline, so retrain on the new base or stay with prompting', 'Route half the traffic to each and average the results', 'Increase the LoRA rank and ship without re-evaluating']}
+  answer={1}
+  explain="Fine-tuning only pays off if it beats the cheapest alternative. Base models improve fast, so a tuned model on an older base can fall behind plain prompting."
+/>
+
+<Quiz
+  q="Your SFT set keeps successful trajectories as they are, including long retry loops and redundant tool calls. What does the tuned model learn?"
+  options={['Nothing, because tool outputs are loss-masked', 'To recover more robustly from errors', 'To imitate the wasteful loops, raising steps and cost per task', 'To call fewer tools overall']}
+  answer={2}
+  explain="SFT copies the behaviour in the assistant turns. Trimming loops or preferring the shortest successful trajectory teaches efficient paths instead."
+/>
 
 ## Interview questions
 

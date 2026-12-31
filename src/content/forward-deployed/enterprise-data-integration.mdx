@@ -375,14 +375,14 @@ A Dagster version of the nightly feed would declare `raw_claims_file` and `stg_c
     { id: 'er', label: 'Entity resolution', sub: 'golden customer IDs', x: 82, y: 78, kind: 'service' },
   ]}
   steps={[
-    { from: 'orch', to: 'sftp', label: 'wait for claims_2026-12-30.csv + manifest', detail: 'The sensor waits for the manifest file that lists row count and checksum. Without it, the poller could read a half-written file.' },
-    { from: 'sftp', to: 'raw', label: 'copy file, record hash in ledger', tone: 'ok', detail: 'The file is copied unchanged to a dated raw path. Its SHA-256 goes into the load ledger, so a duplicate drop tomorrow will be skipped.' },
+    { phase: 'Extract', from: 'orch', to: 'sftp', label: 'wait for claims_2026-12-30.csv + manifest', state: { sftp: 'manifest present' }, detail: 'The sensor waits for the manifest file that lists row count and checksum. Without it, the poller could read a half-written file.' },
+    { from: 'sftp', to: 'raw', label: 'copy file, record hash in ledger', tone: 'ok', state: { raw: 'claims file + hash' }, detail: 'The file is copied unchanged to a dated raw path. Its SHA-256 goes into the load ledger, so a duplicate drop tomorrow will be skipped.' },
     { from: 'orch', to: 'sf', label: 'GET cases modified since last cursor', detail: 'The extractor reads from the saved high-water mark minus a 15 minute overlap, pages with a cursor and backs off on 429 responses.' },
-    { from: 'sf', to: 'raw', label: '48,210 changed records landed', tone: 'ok', detail: 'Each page is written before the cursor advances. A crash halfway resumes from the last durable page.' },
-    { from: 'raw', to: 'wh', label: 'decode, type, dedupe into staging', detail: 'Fixed-width mainframe fields are decoded with the copybook, dates parsed, and the latest version per key kept.' },
-    { from: 'wh', to: 'orch', label: 'contract check: 312 rows invalid policy_id', tone: 'warn', detail: 'Validity is below the blocking threshold, so the bad rows go to a quarantine table and a ticket is raised with the source owner. The rest continue.' },
-    { from: 'wh', to: 'er', label: 'new and changed customers', detail: 'Only changed customer records are re-scored against their blocks. Matches above 0.92 merge, borderline pairs go to a review queue.' },
-    { from: 'er', to: 'wh', label: 'MERGE into core tables, publish lineage', tone: 'ok', detail: 'The idempotent MERGE updates core tables. Lineage events record which files and API batches produced this version, and a reconciliation report compares totals with the source.' },
+    { from: 'sf', to: 'raw', label: '48,210 changed records landed', tone: 'ok', state: { raw: '+48,210 SF records', orch: 'cursor advanced' }, detail: 'Each page is written before the cursor advances. A crash halfway resumes from the last durable page.' },
+    { phase: 'Transform', from: 'raw', to: 'wh', label: 'decode, type, dedupe into staging', state: { wh: 'staging loaded' }, detail: 'Fixed-width mainframe fields are decoded with the copybook, dates parsed, and the latest version per key kept.' },
+    { from: 'wh', to: 'orch', label: 'contract check: 312 rows invalid policy_id', tone: 'warn', state: { wh: '312 rows quarantined' }, detail: 'Validity is below the blocking threshold, so the bad rows go to a quarantine table and a ticket is raised with the source owner. The rest continue.' },
+    { phase: 'Publish', from: 'wh', to: 'er', label: 'new and changed customers', detail: 'Only changed customer records are re-scored against their blocks. Matches above 0.92 merge, borderline pairs go to a review queue.' },
+    { from: 'er', to: 'wh', label: 'MERGE into core tables, publish lineage', tone: 'ok', state: { wh: 'core merged + lineage' }, detail: 'The idempotent MERGE updates core tables. Lineage events record which files and API batches produced this version, and a reconciliation report compares totals with the source.' },
   ]}
 />
 
@@ -497,6 +497,22 @@ These are field rules of thumb, not standards. Confirm them against the customer
 <Callout type="analogy">
 Enterprise data integration is like **running the kitchen of a restaurant that buys from twenty suppliers**. Deliveries arrive in different crates, some late, some twice, a few spoiled. You keep a **receiving log** (the load ledger), inspect deliveries at the back door (contract checks), store raw ingredients unopened in the cold room (the raw zone), and prepare them into standard portions (staging and core). You know that "tomatoes from Farm A" and "Roma tomatoes, A Farms Ltd" are the same supplier (entity resolution), and for every dish you can say which crates went into it (lineage).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the pipeline wait for a manifest file before reading the mainframe drop from SFTP?"
+  options={['Without it the poller could read a half-written file; the manifest signals the drop is complete and gives a row count and checksum to verify', 'SFTP servers cannot list files unless a manifest exists', 'The manifest compresses the data file for faster transfer', 'The manifest encrypts the data file at rest']}
+  answer={0}
+  explain="File drops have no transaction boundary. A completion marker with counts and a checksum is the usual way to know the file is whole and correct."
+/>
+
+<Quiz
+  q="In tonight’s load, 312 of about 2 million rows fail the policy_id validity check, which is below the blocking threshold. What is the best handling?"
+  options={['Fail the entire load and keep yesterday’s data', 'Load the bad rows as they are and fix them later', 'Drop the bad rows silently so dashboards stay clean', 'Quarantine the bad rows, raise a ticket with the source owner and load the rest']}
+  answer={3}
+  explain="Below the threshold, a small defect should not block everyone. Quarantine keeps bad data out while preserving it for repair and making the problem visible."
+/>
 
 ## Interview questions
 

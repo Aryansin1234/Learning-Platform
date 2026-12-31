@@ -1,0 +1,361 @@
+export const meta = {
+  title: 'Design a Recommendation System',
+  summary: 'End-to-end design of a YouTube or TikTok-style recommender: two-tower retrieval with ANN, multi-task ranking, re-ranking rules, feature pipelines, offline and online evaluation, cold start and feedback loops.',
+  level: 'Advanced',
+  tags: ['recommendation systems', 'two-tower', 'ANN', 'ranking', 're-ranking', 'A/B testing', 'cold start', 'feedback loops', 'YouTube', 'TikTok'],
+  order: 7,
+};
+
+<Callout type="tldr">
+A large recommender is a **funnel**: **candidate generation** pulls a few thousand items out of billions using cheap models such as **two-tower embeddings + ANN search**; **ranking** scores those candidates with a heavy multi-task model using hundreds of features; **re-ranking** applies diversity, freshness and business rules. Everything is driven by **logged user feedback**, evaluated offline and proven with **A/B tests**, while guarding against **cold start** and self-reinforcing **feedback loops**.
+</Callout>
+
+## Definition
+
+A **recommendation system** predicts which items (videos, products, posts, songs, ads) a user is most likely to engage with or value, and orders them for a surface such as a home feed, "up next" list or search results.
+
+Main approaches:
+
+- **Collaborative filtering**: users who behaved similarly like similar items (matrix factorisation, item-to-item co-occurrence).
+- **Content-based**: match item attributes (text, audio, visual embeddings) to a user’s profile.
+- **Deep learning hybrids**: neural models combining IDs, content embeddings, context and behaviour sequences. This is what YouTube, TikTok, Instagram and Netflix run today.
+
+```mermaid
+%% The recommendation funnel: cheap and broad first, expensive and precise last
+flowchart LR
+  CORPUS[("Corpus: billions of items")] --> CG["Candidate generation: 5–10 sources"]
+  CG -->|"~5,000"| PRE["Pre-ranking: light model"]
+  PRE -->|"~500"| RANK["Ranking: multi-task DNN"]
+  RANK -->|"~100 scored"| RR["Re-ranking: diversity, rules, ads"]
+  RR -->|"~20 shown"| FEED["User feed"]
+  FEED -->|"impressions, watches, likes, skips"| LOG[("Event log")]
+  LOG --> TRAIN["Training pipelines"]
+  TRAIN -.->|"new models"| CG
+  TRAIN -.->|"new models"| RANK
+```
+
+## Why it matters
+
+- **It is the product.** Over 70% of YouTube watch time and around 80% of Netflix viewing reportedly comes from recommendations; TikTok’s For You feed is the whole app.
+- **Small gains are huge.** A 1% increase in watch time or conversion across hundreds of millions of users is worth more than most new features.
+- **It is a full-stack ML system**: streaming data, feature stores, GPU training, vector search, low-latency serving and experimentation all meet in one request path. That is why it is a favourite system design question.
+- **It shapes behaviour.** Optimising the wrong objective (clicks over satisfaction) produces clickbait and filter bubbles, so objective design is an ethical and business decision.
+
+<KeyNumbers items={[
+  { value: '10^9 → 10^1', label: 'Items narrowed from corpus to screen per request' },
+  { value: '100–300 ms', label: 'End-to-end latency budget for a feed request' },
+  { value: '~5 ms', label: 'ANN lookup over hundreds of millions of embeddings' },
+  { value: '64–256', label: 'Typical embedding dimension for two-tower retrieval' },
+  { value: 'minutes', label: 'Freshness of TikTok-style online training updates' },
+  { value: '1–2 weeks', label: 'Typical A/B test duration to capture novelty and weekly cycles' },
+]} />
+
+## How it works
+
+### Requirements and scale
+
+For a short-video app like TikTok or YouTube Shorts:
+
+- **Functional**: personalised home feed, infinite scroll, react to in-session signals (skips, rewatches) within seconds, support new uploads immediately.
+- **Scale**: 500M daily users, about 20 feed requests each per day, so about 10B requests per day, roughly 115k QPS on average and 300k+ at peak. Corpus of billions of videos, millions new per day.
+- **Latency**: p99 under 200 ms server side.
+- **Objectives**: long-term satisfaction, approximated by watch time, completion, likes, shares, follows, and negatively by skips, "not interested" and reports.
+
+### Candidate generation
+
+Retrieval must be cheap per item, so it scores users and items **independently**:
+
+```mermaid
+%% Two-tower model: towers only meet at a dot product, so item vectors can be precomputed
+flowchart TB
+  subgraph UT ["User tower"]
+    U1["user id, demographics, device"] --> UE["DNN"]
+    U2["last 50 watched item embeddings"] --> UE
+    UE --> UV(("user vector 128-d"))
+  end
+  subgraph IT ["Item tower"]
+    I1["item id, creator, category"] --> IE["DNN"]
+    I2["text, audio, visual embeddings"] --> IE
+    IE --> IV(("item vector 128-d"))
+  end
+  UV --> DOT{"dot product = relevance"}
+  IV --> DOT
+  IV -.->|"offline: index all items"| ANN[("ANN index: HNSW / ScaNN")]
+```
+
+- **Training**: positives are engaged (user, item) pairs; negatives come from **in-batch sampling** (other items in the batch) with a **log-Q correction** for popularity bias, plus some hard negatives.
+- **Serving**: item vectors are precomputed and indexed in an **ANN** index (HNSW, ScaNN, FAISS IVF-PQ); the user vector is computed per request and the top K neighbours are retrieved in milliseconds. See [vector databases](#/data-storage/vector-databases).
+- **Multiple sources**, merged and deduplicated: two-tower ANN, item-to-item co-engagement (“because you watched”), followed creators, trending in your region, fresh uploads for exploration, and topic-based retrieval.
+
+```python
+# Two-tower retrieval model (PyTorch, simplified) with in-batch negatives
+import torch, torch.nn as nn, torch.nn.functional as F
+
+class Tower(nn.Module):
+    def __init__(self, in_dim, out_dim=128):
+        super().__init__()
+        self.mlp = nn.Sequential(nn.Linear(in_dim, 512), nn.ReLU(), nn.Linear(512, out_dim))
+    def forward(self, x):
+        return F.normalize(self.mlp(x), dim=-1)
+
+user_tower, item_tower = Tower(user_dim), Tower(item_dim)
+
+def loss_fn(user_x, item_x, item_logq, temperature=0.05):
+    u, v = user_tower(user_x), item_tower(item_x)     # [B, 128] each
+    logits = u @ v.T / temperature                    # every other item is a negative
+    logits = logits - item_logq                       # correct popularity sampling bias
+    labels = torch.arange(len(u), device=u.device)
+    return F.cross_entropy(logits, labels)
+```
+
+### Ranking
+
+Ranking sees only hundreds of candidates, so it can afford a heavy model with **cross features** between user and item:
+
+- **Inputs**: user features, item features, user-item cross features (has the user watched this creator before), context (time, device, network), and the user’s recent **behaviour sequence** processed with attention (DIN, transformers).
+- **Multi-task outputs**: p(click), p(watch over 50%), expected watch time, p(like), p(share), p(follow), p(skip), p(not interested). Architectures such as **MMoE** or **PLE** share experts across tasks.
+- **Final score**: a tuned weighted combination, for example `score = w1·E[watch_time] + w2·p(like) + w3·p(share) − w4·p(not_interested)`. The weights encode product strategy and are tuned with A/B tests.
+- **Calibration** matters because scores are combined and compared with ads bids.
+
+### Re-ranking and business rules
+
+<Steps items={[
+  { title: 'Filter', detail: 'Remove already-seen items, blocked creators, unsafe or policy-violating content, and items unavailable in the region.' },
+  { title: 'Diversify', detail: 'Avoid five videos from one creator or topic in a row, using rules or MMR / determinantal point processes.' },
+  { title: 'Freshness and exploration', detail: 'Reserve slots for new uploads and new topics to learn about them and the user.' },
+  { title: 'Blend', detail: 'Mix in ads, live streams and other surfaces with their own auctions and pacing.' },
+  { title: 'Fairness and boosts', detail: 'Apply creator fairness, new-creator boosts or editorial priorities.' },
+  { title: 'Log', detail: 'Record exactly what was shown, at which position, with model versions and features, for training and evaluation.' },
+]} />
+
+### The request path
+
+<Walkthrough
+  title="One For You feed request, end to end"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Mobile app', sub: 'user 42', x: 10, y: 50, kind: 'client' },
+    { id: 'rec', label: 'Feed service', sub: 'orchestrator', x: 34, y: 50, kind: 'service' },
+    { id: 'cg', label: 'Candidate gen', sub: 'retrieval sources', x: 58, y: 16, kind: 'worker' },
+    { id: 'ann', label: 'ANN index', sub: 'HNSW, 1B items', x: 88, y: 16, kind: 'db' },
+    { id: 'rank', label: 'Ranker', sub: 'GPU multi-task DNN', x: 58, y: 84, kind: 'worker' },
+    { id: 'fs', label: 'Feature store', sub: 'online, Redis', x: 88, y: 84, kind: 'cache' },
+  ]}
+  steps={[
+    { phase: 'Retrieval', from: 'app', to: 'rec', label: 'GET /feed?user=42&session=s9', ms: 40, detail: 'The request carries session context: the last few videos watched or skipped seconds ago.' },
+    { from: 'rec', to: 'cg', label: 'user vector + session context', ms: 5, state: { rec: 'user vector built' }, detail: 'The user tower runs once per request; real-time session signals adjust the vector.' },
+    { from: 'cg', to: 'ann', label: 'top-K=1,500 nearest (+ 5 sources)', ms: 10, detail: 'ANN search runs in parallel with co-engagement, followed creators, trending and fresh-upload sources.' },
+    { from: 'ann', to: 'cg', label: '~4,000 candidates, deduped', tone: 'ok', ms: 5, state: { cg: '~4,000 candidates' }, detail: 'Seen and blocked items are filtered with a per-user Bloom filter before ranking.' },
+    { phase: 'Ranking', from: 'rec', to: 'rank', label: 'score 500 after pre-rank', ms: 10, state: { rank: '500 candidates' }, detail: 'A light pre-ranker trims candidates so the heavy model fits in the latency budget.' },
+    { from: 'rank', to: 'fs', label: 'batch GET user + 500 item features', ms: 8, detail: 'User, item and cross features come from the online feature store in one batched read.' },
+    { from: 'rank', to: 'rank', label: 'p(watch), p(like), p(skip)…', ms: 20, state: { rank: '500 scored, 1 batch' }, detail: 'The multi-task DNN scores all candidates in one GPU batch in about 20 ms.' },
+    { from: 'rank', to: 'rec', label: 'scores + combined value', ms: 1, detail: 'Task outputs are combined with tuned weights into one value per item.' },
+    { phase: 'Re-rank', from: 'rec', to: 'rec', label: 're-rank: diversity, ads, rules', ms: 5, state: { rec: 'final 20 ordered' }, detail: 'Creator and topic diversity, exploration slots and ad blending produce the final order.' },
+    { from: 'rec', to: 'app', label: '20 items + impression ids', tone: 'ok', ms: 40, state: { app: '20 items shown' }, detail: 'Each item carries an impression ID so later watch events can be joined back to this exact decision.' },
+  ]}
+/>
+
+### Feature and training pipelines
+
+<Layers title="Data and training loop" items={[
+  { title: 'Event logging', detail: 'Impressions, watch time, likes, skips streamed to Kafka with impression IDs and served features.', tags: ['Kafka', 'client SDK'] },
+  { title: 'Label joining', detail: 'Stream jobs join impressions with later engagement within a window to produce labelled examples.', tags: ['Flink', 'joins'] },
+  { title: 'Features', detail: 'Batch aggregates (creator stats, 30-day history) and streaming counters (last-hour CTR) in a feature store.', tags: ['feature store', 'Spark'] },
+  { title: 'Training', detail: 'Daily full retrains plus continuous incremental training on fresh examples; huge sparse embedding tables.', tags: ['GPU', 'TorchRec', 'parameter servers'] },
+  { title: 'Model rollout', detail: 'Validate offline, shadow, then A/B test; embeddings and ANN index refreshed hourly or faster.', tags: ['canary', 'A/B'] },
+]} />
+
+TikTok’s **Monolith** system is a good example of the extreme end: collision-free embedding tables and online training that pushes parameter updates to serving within minutes, so the model reacts to new trends and new videos almost immediately.
+
+### Evaluation: offline and online
+
+| Stage | Offline metrics | Online metrics |
+| --- | --- | --- |
+| Candidate generation | Recall@K, hit rate of later-engaged items in top K | Share of final impressions from each source |
+| Ranking | AUC, log loss per task, NDCG@K, calibration | Watch time per user, likes, shares, session length |
+| Whole system | Replay / counterfactual estimates (IPS) | Retention (D1, D7, D30), DAU, satisfaction surveys, “not interested” rate |
+
+Offline metrics are cheap but biased by what the old model chose to show. Online **A/B tests** decide launches:
+
+- Randomise by **user**, not request, and run **1–2 weeks** to cover weekly cycles and novelty effects.
+- Define **guardrail metrics** (crashes, latency, reports, creator-side metrics) that must not regress.
+- Use **CUPED** or similar variance reduction and fix the sample size up front to avoid peeking.
+- Watch **network effects**: changes that affect creators (two-sided markets) need creator-side or cluster-randomised experiments.
+- Use **interleaving** for faster, more sensitive comparison of two rankers.
+
+### Cold start
+
+<Compare items={[
+  { title: 'New user', tagline: 'No history yet', points: ['Onboarding interest picker', 'Popular and trending in region, language, device', 'Fast in-session learning from the first swipes', 'Bandits to explore categories quickly'] },
+  { title: 'New item', tagline: 'No engagement yet', points: ['Content embeddings (text, audio, video) place it in the item space', 'Guaranteed exploration impressions to a small test audience', 'Creator’s history as a prior', 'Promote on early engagement rate, not raw counts'] },
+  { title: 'New surface or market', tagline: 'No data at all', points: ['Transfer models from similar surfaces', 'Heuristics and editorial picks first', 'Collect randomised data early for unbiased training'] },
+]} />
+
+### Feedback loops and bias
+
+The model is trained on data it chose to show, which creates loops:
+
+- **Popularity bias**: popular items get more impressions, so more engagement, so more impressions. Counter with log-Q correction, exploration and fairness boosts.
+- **Position bias**: top slots get more clicks regardless of quality. Model position as a feature during training and set it to a fixed value at serving, or use inverse propensity weighting.
+- **Filter bubbles**: narrow interests get narrower. Reserve exploration slots and optimise for diversity and long-term retention.
+- **Exploration**: epsilon-greedy slots, Thompson sampling or contextual bandits keep gathering data on uncertain items, at a small short-term cost.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Two-tower model', def: 'Separate user and item networks whose output vectors are compared with a dot product, enabling precomputed item embeddings.' },
+  { term: 'ANN', def: 'Approximate nearest neighbour search (HNSW, ScaNN, IVF-PQ) trading a little recall for huge speedups.' },
+  { term: 'Recall@K', def: 'Fraction of relevant items that appear in the top K retrieved candidates.' },
+  { term: 'NDCG', def: 'Ranking metric that rewards relevant items more when they appear higher.' },
+  { term: 'Multi-task learning', def: 'One model predicting several engagement signals with shared layers (MMoE, PLE).' },
+  { term: 'Log-Q correction', def: 'Subtracting log sampling probability from logits to undo popularity bias of in-batch negatives.' },
+  { term: 'Position bias', def: 'Higher positions get more engagement regardless of relevance.' },
+  { term: 'Exploration', def: 'Deliberately showing uncertain items to learn about them and the user.' },
+  { term: 'Impression ID', def: 'Unique ID per shown item, joining what was served with what the user did.' },
+  { term: 'Interleaving', def: 'Online test that mixes two rankers’ results in one list to compare them with less traffic.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'The funnel spends expensive compute only on the most promising items',
+    'Two-tower retrieval scales to billions of items with precomputed embeddings',
+    'Multi-task ranking lets product teams tune objectives without retraining',
+    'Online training reacts to new trends and content within minutes',
+    'A/B testing ties every model change to real user outcomes',
+  ]}
+  cons={[
+    'Many stages and models; a bug in any stage is hard to attribute',
+    'Offline metrics often disagree with online results',
+    'Feedback loops entrench popularity and filter bubbles without deliberate exploration',
+    'Huge embedding tables and real-time features are expensive to train and serve',
+    'Engagement objectives can conflict with user wellbeing and trust',
+  ]}
+/>
+
+## Best practices
+
+- **Log everything at serving time**: impressions with position, served features, model versions and candidate sources.
+- **Measure retrieval recall separately**; ranking cannot fix candidates that were never retrieved.
+- **Optimise for long-term value** (retention, satisfaction surveys), with watch time and likes as proxies, not raw clicks.
+- **Keep a small random or exploration traffic slice** for unbiased training and evaluation data.
+- **Start simple**: popularity + item-to-item co-occurrence + a GBDT ranker is a strong baseline before deep models.
+- **Use guardrails in every experiment**: latency, reports, creator metrics, diversity.
+- **Degrade gracefully**: if the ranker times out, fall back to retrieval order or a cached feed rather than an error.
+- **Refresh embeddings and ANN indexes frequently**, and make new items retrievable within minutes.
+
+## Real-world examples
+
+<Callout type="example">
+- **YouTube** (2016 paper) popularised the two-stage design: a deep candidate generator and a ranker predicting expected watch time; its 2019 paper added multi-task MMoE ranking with position-bias correction.
+- **TikTok** relies on fast in-session learning and Monolith’s real-time training to adapt the For You feed within a few swipes.
+- **Pinterest** uses PinSage (graph neural network) embeddings and many retrieval sources for its home feed.
+- **Netflix** personalises rows, ordering and even artwork, and in 2025 described a foundation model for personalization trained on member interaction sequences.
+- **Meta** reported generative recommenders (HSTU) with trillion-parameter-scale sequential models improving engagement in production.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2003', title: 'Item-to-item CF', detail: 'Amazon publishes scalable item-to-item collaborative filtering.' },
+  { when: '2006–2009', title: 'Netflix Prize', detail: 'Matrix factorisation becomes the standard collaborative filtering method.' },
+  { when: '2016', title: 'Deep recommenders', detail: 'YouTube DNN and Google Wide & Deep bring deep learning to retrieval and ranking.' },
+  { when: '2019', title: 'Two-tower + multi-task', detail: 'Sampling-bias-corrected two-tower retrieval and MMoE ranking become the industry template.' },
+  { when: '2022', title: 'Real-time training', detail: 'ByteDance publishes Monolith for minute-level online training.' },
+  { when: '2024–2025', title: 'Generative recommenders', detail: 'Meta HSTU, semantic-ID retrieval (TIGER), Kuaishou OneRec and Netflix’s foundation model treat recommendation as sequence modelling.' },
+]} />
+
+<Callout type="trend">
+- **Generative retrieval**: items get **semantic IDs** (token sequences from quantised content embeddings) and a transformer generates the next item’s ID, replacing or complementing ANN retrieval.
+- **Scaling laws for recsys**: sequential models show quality improving with compute, pushing recommendation onto GPU-heavy, LLM-like stacks.
+- **LLMs in the loop**: LLMs generate item descriptions, user interest summaries and explanations, and help cold-start items via content understanding.
+- **End-to-end models** (such as OneRec) collapse retrieval and ranking into one generative model for some surfaces.
+- **Regulation**: the EU DSA requires large platforms to offer a feed option not based on profiling, and to explain main ranking parameters.
+</Callout>
+
+## Comparison with related concepts
+
+| | Recommendation | Search ranking | Ads ranking |
+| --- | --- | --- | --- |
+| Query | Implicit (user + context) | Explicit text query | Implicit, plus advertiser targeting |
+| Objective | Long-term engagement and satisfaction | Relevance to the query | Expected revenue: bid × p(conversion), plus quality |
+| Candidate source | Embeddings, graphs, co-engagement | Inverted index + vector search | Targeting index + embeddings |
+| Key constraint | Diversity, exploration, feedback loops | Precision on top results | Calibration, auctions, budget pacing |
+
+Related designs: [news feed](#/hld-case-studies/news-feed) (fan-out and storage), [YouTube / Netflix](#/hld-case-studies/video-streaming) (media delivery) and [feature stores](#/data-ml-platforms/feature-stores).
+
+## Analogy
+
+<Callout type="analogy">
+A **bookshop with a great owner**. Candidate generation is the owner grabbing 50 books from the shelves that fit your past purchases, current bestsellers and new arrivals. Ranking is carefully thinking about which of those 50 you will actually love. Re-ranking is making sure the final pile is not five books by the same author, and slipping in one surprise. Your reaction to the pile is how the owner learns, and if they only ever show bestsellers, they never learn you love poetry.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="The feed filters already-seen videos with a per-user Bloom filter. What kind of error can this filter make?"
+  options={['It may show videos the user already watched', 'It may make both kinds of error equally often', 'It may wrongly hide a few unseen videos, but never lets a recorded seen video through', 'It makes no errors, only uses more memory']}
+  answer={2}
+  explain="Bloom filters have false positives but no false negatives. An unseen item occasionally looks seen and is dropped, which is harmless with thousands of candidates, while repeats are reliably filtered."
+/>
+
+<Quiz
+  q="Why does every served item carry an impression ID?"
+  options={['To deduplicate items in the ANN index', 'To join later watch, like and skip events to the exact features and model decision, producing correct training labels', 'To encrypt the feed response', 'To let the client cache the feed for offline use']}
+  answer={1}
+  explain="Training examples need the features as they were at serving time plus the outcome that followed. The impression ID is the join key, and logging served features with it avoids training-serving skew."
+/>
+
+## Interview questions
+
+<QA q="Design TikTok’s For You feed. Walk through the high-level architecture.">
+
+1. **Clarify**: scale (500M DAU, ~100k+ QPS), latency (p99 under 200 ms), objective (long-term watch time and satisfaction).
+2. **Funnel**: multi-source candidate generation (two-tower ANN, co-engagement, followed creators, trending, fresh uploads) → pre-ranking → multi-task ranking → re-ranking (diversity, exploration, ads, policy).
+3. **Data**: client events with impression IDs to Kafka, stream label joining, feature store with batch and streaming features.
+4. **Training**: daily retrains plus online incremental updates; embeddings and ANN index refreshed frequently.
+5. **Evaluation**: offline recall and AUC/NDCG, online A/B tests with guardrails.
+6. **Edge cases**: cold start, feedback loops, fallbacks when a stage times out.
+
+</QA>
+
+<QA q="Why split recommendation into candidate generation and ranking?">
+Scoring billions of items with a heavy model per request is impossible within a 200 ms budget. Retrieval uses models where user and item are encoded separately (two-tower) so item vectors are precomputed and searched with ANN in milliseconds. Ranking runs on only hundreds of items, so it can use expensive cross features and big networks. Each stage is optimised for its metric: retrieval for recall, ranking for precision at the top.
+</QA>
+
+<QA q="How do you train a two-tower model, and what is sampling bias correction?">
+Train on positive (user, item) engagement pairs with a softmax over negatives. **In-batch negatives** (other items in the batch) are cheap, but popular items appear more often as negatives, so the model over-penalises them. **Log-Q correction** subtracts the log of each item’s sampling probability from its logit, giving an unbiased estimate of the full softmax. Add some hard negatives (items shown but skipped, or nearby in embedding space) to sharpen it.
+</QA>
+
+<QA q="How do you handle cold start for new videos?">
+Use **content understanding** (text, audio, visual and creator embeddings) so the item tower can place a new video in embedding space without engagement data. Give each new upload a **guaranteed exploration budget** shown to a small, well-matched audience; measure early engagement rates and scale distribution up in waves if it performs. Use the creator’s history as a prior. Make new items retrievable within minutes by updating the ANN index incrementally.
+</QA>
+
+<QA q="Offline AUC improved but the A/B test was flat. Why might that be?">
+
+- **Offline data is biased** by the old model’s choices; the new model may be better only on items users were already shown.
+- **Wrong proxy**: optimising click AUC while the online metric is watch time or retention.
+- **Training-serving skew**: features differ online.
+- **Stage interaction**: ranking gains are capped by retrieval candidates, or re-ranking rules override scores.
+- **Metric sensitivity**: the test is underpowered or too short.
+
+Check calibration, feature parity, per-segment results, and consider interleaving or counterfactual evaluation.
+
+</QA>
+
+<QA q="What feedback loops exist in recommenders, and how do you mitigate them?">
+The model learns from what it chose to show, so **popularity**, **position** and **filter-bubble** effects reinforce themselves. Mitigations: exploration slots and bandits, a small randomised traffic slice for unbiased data, position as a training feature with a fixed value at serving, inverse propensity weighting, diversity constraints in re-ranking, and optimising long-term metrics like retention rather than immediate clicks.
+</QA>
+
+<QA q="How would you combine multiple predicted objectives into one ranking score?">
+A ranking model predicts several calibrated probabilities or expectations (watch time, like, share, skip, not interested). Combine them with a **weighted sum or product** whose weights reflect business value, tuned through A/B tests or Bayesian optimisation on online metrics. Keep outputs calibrated so weights stay meaningful, include negative signals with negative weights, and revisit weights as product goals change.
+</QA>
+
+<QA q="How do you keep feed latency within budget?">
+Run retrieval sources in parallel with per-source timeouts, use a light pre-ranker to cut candidates before the heavy model, batch feature reads, run ranking on GPUs with batched inference, cache user embeddings and parts of the feed for a few minutes, precompute candidates for inactive users, and fall back to cached or retrieval-ordered results when a stage times out.
+</QA>
+
+<Callout type="key">
+A recommender is a **funnel plus a feedback loop**: two-tower retrieval with ANN for recall, multi-task ranking for precision, re-ranking for diversity and rules, all trained on logged impressions and judged by A/B tests on long-term metrics. In interviews, give numbers per stage, explain sampling bias and cold start, and show you know how feedback loops distort the data.
+</Callout>

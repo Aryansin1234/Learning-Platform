@@ -123,14 +123,14 @@ The golden rule: **do as little as possible inside the HTTP request**. Verify, s
     { id: 'wk', label: 'Worker', sub: 'fulfilment', x: 90, y: 50, kind: 'worker' },
   ]}
   steps={[
-    { from: 'prov', to: 'ep', label: 'POST evt_81f2 + signature', detail: 'The provider sends the event with a signature header containing a timestamp and an HMAC-SHA256 of the raw body.' },
-    { from: 'ep', to: 'ep', label: 'check timestamp + HMAC', detail: 'The endpoint reads the raw bytes (not re-serialized JSON), rejects timestamps older than 5 minutes, recomputes the HMAC with the stored secret and compares in constant time. A mismatch returns 400 and nothing else happens.' },
-    { from: 'ep', to: 'db', label: 'INSERT evt_81f2 ON CONFLICT DO NOTHING', detail: 'The raw event is saved in an inbox table keyed by event ID. If the row already exists this is a duplicate delivery and the endpoint can skip straight to acknowledging.' },
-    { from: 'ep', to: 'q', label: 'enqueue job evt_81f2', detail: 'A small job pointing at the stored event goes on a queue. Alternatively a poller reads unprocessed inbox rows, which avoids a dual write.' },
-    { from: 'ep', to: 'prov', label: '200 OK in ~50 ms', tone: 'ok', detail: 'The provider gets a 2xx quickly, well within its timeout, so it will not retry. No business logic has run yet.' },
-    { from: 'q', to: 'wk', label: 'job evt_81f2', detail: 'A worker picks up the job, possibly seconds later, and loads the event.' },
-    { from: 'wk', to: 'db', label: 'mark order paid if not processed', detail: 'The worker applies the business change and marks the event processed in the same transaction, so a crashed and retried job cannot apply it twice.' },
-    { from: 'wk', to: 'prov', label: 'GET /v1/payment_intents/pay_77', tone: 'warn', detail: 'Optional but common: fetch the current state of the object from the provider API. This handles thin events and out-of-order deliveries, because you act on the latest truth rather than on an old snapshot.' },
+    { phase: 'Verify', from: 'prov', to: 'ep', label: 'POST evt_81f2 + signature', ms: 20, detail: 'The provider sends the event with a signature header containing a timestamp and an HMAC-SHA256 of the raw body.' },
+    { from: 'ep', to: 'ep', label: 'check timestamp + HMAC', ms: 1, state: { ep: 'signature valid' }, detail: 'The endpoint reads the raw bytes (not re-serialized JSON), rejects timestamps older than 5 minutes, recomputes the HMAC with the stored secret and compares in constant time. A mismatch returns 400 and nothing else happens.' },
+    { phase: 'Persist + ack', from: 'ep', to: 'db', label: 'INSERT evt_81f2 ON CONFLICT DO NOTHING', ms: 4, state: { db: 'evt_81f2 stored' }, detail: 'The raw event is saved in an inbox table keyed by event ID. If the row already exists this is a duplicate delivery and the endpoint can skip straight to acknowledging.' },
+    { from: 'ep', to: 'q', label: 'enqueue job evt_81f2', ms: 2, state: { q: 'job queued' }, detail: 'A small job pointing at the stored event goes on a queue. Alternatively a poller reads unprocessed inbox rows, which avoids a dual write.' },
+    { from: 'ep', to: 'prov', label: '200 OK in ~50 ms', tone: 'ok', ms: 20, state: { prov: 'delivered, no retry' }, detail: 'The provider gets a 2xx quickly, well within its timeout, so it will not retry. No business logic has run yet.' },
+    { phase: 'Process', from: 'q', to: 'wk', label: 'job evt_81f2', ms: 2000, state: { q: null }, detail: 'A worker picks up the job, possibly seconds later, and loads the event.' },
+    { from: 'wk', to: 'db', label: 'mark order paid if not processed', ms: 5, state: { db: 'evt_81f2 processed' }, detail: 'The worker applies the business change and marks the event processed in the same transaction, so a crashed and retried job cannot apply it twice.' },
+    { from: 'wk', to: 'prov', label: 'GET /v1/payment_intents/pay_77', tone: 'warn', ms: 150, detail: 'Optional but common: fetch the current state of the object from the provider API. This handles thin events and out-of-order deliveries, because you act on the latest truth rather than on an old snapshot.' },
   ]}
 />
 
@@ -430,6 +430,22 @@ Pushing to a managed event bus removes the need for a public endpoint and gives 
 <Callout type="analogy">
 Polling is calling the restaurant every five minutes to ask "is my table ready?". A webhook is leaving your phone number so they **text you** when it is. But anyone could text you "your table is ready", so you check the sender (signature), you ignore a second identical text (idempotency), and you say "thanks, on my way" immediately (ack fast) before you actually walk over (async processing).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Your framework parses the JSON body, and you then serialize the object again to compute the HMAC. Signatures fail for some events but not others. Why?"
+  options={['The provider rotates its secret on every event', 'HMAC-SHA256 is not deterministic', 'Large bodies exceed the HMAC input limit', 'Re-serializing can change key order, whitespace or escaping, so the bytes differ from what the provider signed']}
+  answer={3}
+  explain="The signature covers the exact raw bytes. Capture the raw body before any parsing middleware runs and verify against that."
+/>
+
+<Quiz
+  q="Why should the computed and received signatures be compared with a constant-time function instead of a normal string equality check?"
+  options={['It is faster for long strings', 'A comparison that stops at the first differing byte leaks timing, which can let an attacker guess a valid signature byte by byte', 'Normal equality fails on hex strings', 'Constant-time comparison also checks the timestamp']}
+  answer={1}
+  explain="Timing side channels are measurable over a network with enough samples. Functions such as `crypto.timingSafeEqual` or `hmac.compare_digest` take the same time regardless of where the mismatch is."
+/>
 
 ## Interview questions
 

@@ -372,14 +372,14 @@ sequenceDiagram
     { id: 'erp', label: 'ERP', sub: 'on-prem', x: 95, y: 50, kind: 'external' },
   ]}
   steps={[
-    { from: 'buyer', to: 'app', label: 'sup_771 delayed 14 days', detail: 'A fire at a fastener supplier. The buyer records the delay against the supplier group, which links all 14 supplier records through sameParentGroup.' },
+    { phase: 'Detection', from: 'buyer', to: 'app', label: 'sup_771 delayed 14 days', state: { app: 'sup_771 +14 days' }, detail: 'A fire at a fastener supplier. The buyer records the delay against the supplier group, which links all 14 supplier records through sameParentGroup.' },
     { from: 'app', to: 'ont', label: 'impact query', detail: 'The ontology walks supplier to parts, POs, work orders and customer orders, and runs time-phased netting per plant.' },
-    { from: 'ont', to: 'app', label: '12 orders slip, 1.84M at risk', tone: 'warn', detail: 'Results return in seconds. Every number links to its objects, and each inventory figure shows its freshAsOf time.' },
-    { from: 'buyer', to: 'act', label: 'TransferStock 8000 from PL-05', detail: 'Plant PL-05 holds the same bolt under a different part number. Entity resolution made it visible. The buyer picks the transfer option.' },
-    { from: 'act', to: 'pm', label: 'approval over threshold', detail: 'Validation passes: quantity is below unrestricted stock and the inventory data is 6 minutes old, inside the freshness SLA. Value exceeds the limit, so the sending plant manager must approve.' },
-    { from: 'pm', to: 'act', label: 'approve', tone: 'ok', detail: 'The plant manager checks their own upcoming demand in the app and approves. Plant autonomy is respected: no one moves their stock without them.' },
-    { from: 'act', to: 'conn', label: 'write-back ref act_5531', detail: 'The action is sent through the outbound connector channel with the action ID as the ERP external reference, so a retry finds the existing document instead of creating a second one.' },
-    { from: 'conn', to: 'erp', label: 'stock transport order created', tone: 'ok', detail: 'The ERP returns a document number. The action is marked executed and the next incremental sync refreshes the inventory lots in the ontology.' },
+    { from: 'ont', to: 'app', label: '12 orders slip, 1.84M at risk', tone: 'warn', state: { app: '12 orders at risk' }, detail: 'Results return in seconds. Every number links to its objects, and each inventory figure shows its freshAsOf time.' },
+    { phase: 'Decision', from: 'buyer', to: 'act', label: 'TransferStock 8000 from PL-05', state: { act: 'validating' }, detail: 'Plant PL-05 holds the same bolt under a different part number. Entity resolution made it visible. The buyer picks the transfer option.' },
+    { from: 'act', to: 'pm', label: 'approval over threshold', state: { act: 'awaiting PL-05 OK' }, detail: 'Validation passes: quantity is below unrestricted stock and the inventory data is 6 minutes old, inside the freshness SLA. Value exceeds the limit, so the sending plant manager must approve.' },
+    { from: 'pm', to: 'act', label: 'approve', tone: 'ok', state: { act: 'approved' }, detail: 'The plant manager checks their own upcoming demand in the app and approves. Plant autonomy is respected: no one moves their stock without them.' },
+    { phase: 'Write-back', from: 'act', to: 'conn', label: 'write-back ref act_5531', state: { conn: 'queued act_5531' }, detail: 'The action is sent through the outbound connector channel with the action ID as the ERP external reference, so a retry finds the existing document instead of creating a second one.' },
+    { from: 'conn', to: 'erp', label: 'stock transport order created', tone: 'ok', state: { erp: 'STO created', act: 'executed', conn: null }, detail: 'The ERP returns a document number. The action is marked executed and the next incremental sync refreshes the inventory lots in the ontology.' },
   ]}
 />
 
@@ -520,6 +520,22 @@ Technology was ready in week 10; adoption took the rest of the engagement.
 <Callout type="analogy">
 Before, each plant spoke a different dialect and kept its own notebook, and the morning meeting was people reading out loud from their notebooks. The platform is a **shared map of the whole company** where every road (link) and town (object) has one name, every sign shows when it was last checked (freshness), and you can pull a lever on the map that actually moves trucks in the real world (write-back), but only after the town mayor (plant manager) agrees.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="A buyer submits a TransferStock action, but the inventory data behind it is 40 minutes old and the SLA is 15 minutes. What should the action service do?"
+  options={['Block the action with a clear message until fresh data arrives', 'Execute it and warn the user afterwards', 'Execute it only if the value is below the approval threshold', 'Write directly to the ERP inventory table to bypass the stale view']}
+  answer={0}
+  explain="Actions are re-validated against fresh data and refused when inputs are outside the freshness SLA. Acting on stale stock is exactly the silent risk the design avoids."
+/>
+
+<Quiz
+  q="The link to one plant is down for six hours. What should planners experience?"
+  options={['The plant disappears from the app until the link returns', 'Numbers look normal, and the connector drops the missed data to avoid replay storms', 'Amber or red freshness badges on that plant’s data, blocked actions that depend on it, and an in-order replay from the connector buffer when the link returns', 'The cloud opens an inbound connection into the plant network to fetch data directly']}
+  answer={2}
+  explain="Store and forward plus visible freshness keeps people informed and safe. Nothing silently looks current and nothing initiates connections into the plant."
+/>
 
 ## Interview questions
 

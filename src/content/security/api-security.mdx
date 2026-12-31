@@ -1,0 +1,366 @@
+export const meta = {
+  title: 'API Security',
+  summary: 'How APIs actually get breached and how to stop it: the OWASP API Top 10 (2023), token and JWT pitfalls, OAuth scopes, mTLS, request signing, gateways and abuse detection.',
+  level: 'Intermediate',
+  tags: ['OWASP API Top 10', 'BOLA', 'JWT', 'OAuth scopes', 'mTLS', 'HMAC', 'API gateway', 'WAF', 'rate limiting'],
+  order: 10,
+};
+
+<Callout type="tldr">
+Most API breaches are not clever crypto attacks. They are **authorization bugs**: change an id in the URL and get someone else's data (BOLA), send an extra field and become admin (BOPLA), or hammer an endpoint nobody rate limited. Authenticate every call, check authorization **per object and per property** in the service, validate input against a schema, limit resources per identity, and know every API you expose.
+</Callout>
+
+## Definition
+
+**API security** is the set of design rules, controls and monitoring that keep an API from exposing data or actions to the wrong caller, and from being abused even by the right caller. It covers identity (who is calling), authorization (what they may touch), input and output handling, resource limits, transport security and visibility of the whole API inventory.
+
+It differs from classic web security because APIs expose **raw objects and business operations** directly, are consumed by machines at high volume, and are easy to enumerate. The browser protections that help web apps (same-origin policy, CSRF tokens, server-rendered views) mostly do not apply.
+
+## Why it matters
+
+- APIs are now the main way data leaves a company: mobile apps, SPAs, partners, webhooks and LLM agents all call them.
+- Big API breaches are usually simple: **Optus (2022)** exposed about 9.8 million customer records through an unauthenticated API endpoint with sequential ids; **T-Mobile (2023)** lost data on 37 million accounts through an abused API; **Dell (2024)** had about 49 million records scraped by a registered partner account that enumerated service tags without rate limits; a public **Trello** API lookup was abused to map about 15 million email addresses to accounts.
+- Scanners and WAFs barely see these bugs: the requests are well formed and authenticated. Only correct authorization logic and behaviour monitoring stop them.
+
+<KeyNumbers items={[
+  { value: '3 of 10', label: 'OWASP API Top 10 entries that are authorization bugs (API1, API3, API5)' },
+  { value: '9.8M', label: 'Optus customers exposed via one unauthenticated endpoint' },
+  { value: '5 min', label: 'Typical replay window for signed requests and webhooks' },
+  { value: '5–15 min', label: 'Common access-token lifetime when tokens cannot be revoked' },
+]} />
+
+## How it works
+
+### The OWASP API Security Top 10 (2023)
+
+| # | Risk | What it looks like | Primary fix |
+| --- | --- | --- | --- |
+| API1 | Broken Object Level Authorization (BOLA) | `GET /orders/9922` returns another user’s order | Check ownership of every object in the data query |
+| API2 | Broken Authentication | No lockout, weak tokens, JWT not verified, API keys in URLs | Standard IdP, OAuth 2.x, short-lived tokens, MFA for humans |
+| API3 | Broken Object Property Level Authorization (BOPLA) | Response leaks `passwordHash`; `PATCH` with `isAdmin: true` works | Explicit response DTOs and allow-listed writable fields |
+| API4 | Unrestricted Resource Consumption | `?limit=1000000`, huge uploads, unlimited SMS or LLM calls | Rate limits, quotas, max page size, timeouts, spend caps |
+| API5 | Broken Function Level Authorization (BFLA) | Normal user calls `DELETE /admin/users/7` | Deny by default, role checks per route, separate admin APIs |
+| API6 | Unrestricted Access to Sensitive Business Flows | Bots buy all tickets, mass sign-ups, coupon abuse | Bot detection, per-flow limits, device fingerprinting, CAPTCHA |
+| API7 | Server Side Request Forgery (SSRF) | `POST /import?url=http://169.254.169.254/` | Allow-list destinations, block private ranges, egress proxy |
+| API8 | Security Misconfiguration | Verbose errors, permissive CORS, debug endpoints, missing TLS | Hardened baseline, config scanning, consistent gateway policy |
+| API9 | Improper Inventory Management | Forgotten `/v1` or staging API still live without new controls | API catalogue, spec-first, retire old versions, discovery tooling |
+| API10 | Unsafe Consumption of APIs | Trusting a partner API’s response or redirects blindly | Validate third-party responses, TLS, timeouts, size limits |
+
+Compared with the 2019 list, 2023 merged excessive data exposure and mass assignment into **BOPLA**, broadened rate limiting into **resource consumption**, and added **SSRF**, **sensitive business flows** and **unsafe consumption**. For the general web list see the OWASP Top 10 topic; this page goes deeper on the API-specific controls.
+
+### Where each control lives
+
+<Layers title="Defence in depth for an API request, outermost first" items={[
+  { title: 'Edge and WAF', detail: 'TLS termination, DDoS absorption, OWASP Core Rule Set, bot scoring, geo and IP reputation.', tags: ['Cloudflare', 'AWS WAF', 'Akamai', 'Coraza + CRS v4'] },
+  { title: 'API gateway', detail: 'Token validation, coarse scopes, rate limits and quotas, schema validation, request size limits, routing to known APIs only.', tags: ['Kong', 'Apigee', 'AWS API Gateway', 'Envoy Gateway'] },
+  { title: 'Service mesh', detail: 'Service-to-service identity with mTLS and SPIFFE IDs, which service may call which.', tags: ['Istio', 'Linkerd', 'Cilium'] },
+  { title: 'Service code', detail: 'Object and property level authorization, business rules, explicit DTOs, safe outbound calls.', tags: ['OPA', 'Cedar', 'OpenFGA'] },
+  { title: 'Data layer', detail: 'Row-level security as a backstop, least-privilege DB users, encryption at rest.', tags: ['PostgreSQL RLS', 'KMS'] },
+  { title: 'Monitoring', detail: 'Per-identity behaviour baselines, enumeration and scraping detection, audit logs.', tags: ['SIEM', 'Salt', 'Traceable', 'Akamai API Security'] },
+]} />
+
+The key point: **the gateway can check that a token has scope `orders:read`, but only the service knows whether order 9922 belongs to this user.** BOLA must be fixed in the service or data layer.
+
+<Walkthrough
+  title="A BOLA attempt stopped by layered checks"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Mobile app', sub: 'user u_17', x: 9, y: 50, kind: 'client' },
+    { id: 'waf', label: 'Edge WAF', sub: 'CRS + bot score', x: 30, y: 18, kind: 'edge' },
+    { id: 'gw', label: 'API gateway', sub: 'authn + limits', x: 52, y: 50, kind: 'lb' },
+    { id: 'idp', label: 'Identity provider', sub: 'JWKS endpoint', x: 54, y: 14, kind: 'external' },
+    { id: 'svc', label: 'Orders service', sub: 'object authz', x: 76, y: 50, kind: 'service' },
+    { id: 'db', label: 'PostgreSQL', sub: 'orders', x: 76, y: 86, kind: 'db' },
+  ]}
+  steps={[
+    { phase: 'Edge', from: 'client', to: 'waf', label: 'GET /v1/orders/9922 + Bearer', ms: 40, detail: 'The user edits the order id in a replayed request. The request is valid HTTP with a valid token.' },
+    { from: 'waf', to: 'gw', label: 'no rule match, bot score 92', tone: 'ok', ms: 2, state: { waf: 'passed · score 92' }, detail: 'Nothing looks like injection, so the WAF lets it through. A WAF cannot know who owns order 9922.' },
+    { phase: 'Authentication', from: 'gw', to: 'idp', label: 'GET /jwks.json (cached)', ms: 0, detail: 'Signing keys are fetched once and cached, keyed by kid, so validation adds microseconds, not a network hop.' },
+    { from: 'gw', to: 'gw', label: 'RS256 ok, aud, exp, orders:read', tone: 'ok', ms: 1, state: { gw: 'JWT valid · u_17' }, detail: 'Signature, issuer, audience, expiry and scope all pass. Authentication is fine; the attack is in authorization.' },
+    { from: 'gw', to: 'gw', label: 'rate limit u_17: 41/60 per min', ms: 1, state: { gw: 'u_17: 41/60 per min' }, detail: 'Per-identity limits slow down enumeration of ids even when each request is individually valid.' },
+    { phase: 'Authorization', from: 'gw', to: 'svc', label: 'GET /orders/9922, sub=u_17', ms: 1, detail: 'The gateway forwards the verified identity. The service never trusts an id taken from the body for ownership.' },
+    { from: 'svc', to: 'db', label: 'WHERE id=9922 AND owner=u_17', ms: 2, detail: 'Ownership is part of the query itself, so there is no window where the wrong row is loaded.' },
+    { from: 'db', to: 'svc', label: '0 rows', tone: 'warn', ms: 1, state: { svc: 'authz miss logged' }, detail: 'The order exists but belongs to someone else. The service logs an authorization miss for u_17.' },
+    { from: 'svc', to: 'client', label: '404 Not Found', tone: 'ok', ms: 40, state: { client: '404, no data leaked' }, detail: 'Returning 404 instead of 403 avoids confirming that order 9922 exists. Repeated misses raise an enumeration alert.' },
+  ]}
+/>
+
+## Key concepts
+
+### JWT pitfalls
+
+A JWT is only as safe as the code that verifies it. RFC 8725 (JWT Best Current Practices) lists the common mistakes:
+
+| Pitfall | Attack | Fix |
+| --- | --- | --- |
+| Accepting `alg: none` | Unsigned token accepted as valid | Pin allowed algorithms on the verifier, never read them from the token |
+| Algorithm confusion | RS256 public key used as an HS256 secret to forge tokens | One key type per verifier; libraries with explicit `algorithms` |
+| Trusting `jku`, `x5u` or `kid` blindly | Attacker points to their own key set, or path traversal via `kid` | Fixed JWKS URL from config; `kid` is only a lookup key |
+| Not checking `aud` and `iss` | Token for service A replayed against service B | Validate issuer and audience on every service |
+| Long lifetimes, no revocation | Stolen token works for days | 5–15 min access tokens, refresh token rotation, sender-constrained tokens |
+| Sensitive data in payload | JWTs are encoded, not encrypted | Put only ids and claims; use JWE or opaque tokens for secrets |
+| Token in `localStorage` | XSS steals it | BFF pattern with HttpOnly cookies for browsers |
+
+```ts
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+const JWKS = createRemoteJWKSet(new URL('https://idp.example.com/.well-known/jwks.json'));
+
+export async function authenticate(token: string) {
+  const { payload } = await jwtVerify(token, JWKS, {
+    issuer: 'https://idp.example.com/',
+    audience: 'orders-api',
+    algorithms: ['RS256'],
+    clockTolerance: 30,
+  });
+  const scopes = String(payload.scope ?? '').split(' ');
+  return { userId: payload.sub, scopes };
+}
+```
+
+### Object and property level authorization
+
+```ts
+app.get('/v1/orders/:id', async (req, res) => {
+  const order = await db.order.findFirst({
+    where: { id: req.params.id, ownerId: req.user.id },
+  });
+  if (!order) return res.status(404).end();
+  res.json({ id: order.id, status: order.status, total: order.total }); // explicit fields stop BOPLA leaks
+});
+
+const UpdateProfile = z.object({ name: z.string().max(100), phone: z.string().max(20) }).strict();
+
+app.patch('/v1/me', async (req, res) => {
+  const body = UpdateProfile.parse(req.body);   // rejects isAdmin, role, tenantId
+  await db.user.update({ where: { id: req.user.id }, data: body });
+  res.status(204).end();
+});
+```
+
+Use opaque or random ids (UUIDv7, ULID) so ids are not guessable, but **never rely on that as the control**: ids leak through logs, URLs and shared links.
+
+### OAuth scopes and sender-constrained tokens
+
+- **Scopes are coarse permissions granted to a client**, such as `orders:read` or `payments:write`. They limit what a token can do, but they do not replace object checks: `orders:read` does not mean "read any order".
+- Follow the **OAuth 2.0 Security BCP (RFC 9700, January 2025)**: authorization code with PKCE for every client, no implicit or password grants, exact redirect URI matching, refresh token rotation, and sender-constrained tokens.
+- **Rich Authorization Requests (RFC 9396)** carry fine-grained details such as "pay up to 200 EUR to account X", common in open banking.
+- **Token exchange (RFC 8693)** lets a service swap the user’s token for a narrower one when calling downstream, instead of forwarding a powerful token everywhere.
+- **Sender-constrained tokens** make a stolen token useless without a key: **mTLS-bound tokens (RFC 8705)** for servers, **DPoP (RFC 9449)** for public clients such as SPAs and mobile apps.
+
+### mTLS and request signing
+
+<Compare items={[
+  { title: 'mTLS', tagline: 'Both sides present certificates during the TLS handshake', points: ['Strong machine identity at the transport layer', 'Standard for service-to-service in a mesh and for partner B2B APIs', 'Needs certificate issuance and rotation (SPIFFE/SPIRE, cert-manager)', 'Breaks if TLS is terminated at an intermediary that does not forward identity'] },
+  { title: 'HMAC request signing', tagline: 'Shared secret signs method, path, timestamp and body', points: ['Survives proxies and TLS termination', 'Used by AWS SigV4, Stripe and GitHub webhooks', 'Protects integrity and gives replay protection with a timestamp or nonce', 'Shared secrets must be stored and rotated on both sides'] },
+  { title: 'HTTP Message Signatures', tagline: 'RFC 9421 (2024), asymmetric or HMAC', points: ['Standard way to sign chosen components of a request', 'Supports public-key signatures, so the verifier holds no secret', 'Basis for newer open banking and agent-to-API identity schemes', 'Library support still maturing'] },
+]} />
+
+```mermaid
+%% Webhook or partner call signed with HMAC; the receiver rejects stale or altered requests
+sequenceDiagram
+  autonumber
+  participant S as Sender
+  participant R as Receiver API
+  Note over S: ts = now, sig = HMAC-SHA256(secret, ts + "." + body)
+  S->>R: POST /webhooks, Signature: t=ts,v1=sig
+  R->>R: reject if abs(now - ts) over 300 s
+  R->>R: recompute HMAC over raw body
+  R->>R: constant-time compare
+  alt signature valid and event id unseen
+    R-->>S: 200 OK
+  else invalid, stale or replayed
+    R-->>S: 401 Unauthorized
+  end
+```
+
+```ts
+import { createHmac, timingSafeEqual } from 'node:crypto';
+
+export function verifySignature(rawBody: Buffer, header: string, secret: string, nowMs = Date.now()) {
+  const parts = Object.fromEntries(header.split(',').map((kv) => kv.split('=')));
+  const ts = Number(parts.t);
+  if (!ts || Math.abs(nowMs / 1000 - ts) > 300) return false;
+  const expected = createHmac('sha256', secret).update(`${ts}.`).update(rawBody).digest();
+  const given = Buffer.from(parts.v1 ?? '', 'hex');
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+```
+
+Always sign the **raw bytes** you received, not a re-serialised JSON object, and store processed event ids to block replays inside the window.
+
+### Input validation and resource limits
+
+- **Validate against the contract**: OpenAPI or JSON Schema at the gateway or in middleware (Zod, Pydantic, Bean Validation). Reject unknown fields, enforce types, lengths, enums and formats.
+- **Bound everything**: request body size (for example 1 MB), page size (max 100), array lengths, string lengths, upload size and type, regex complexity, and timeouts on every outbound call.
+- **GraphQL specifics**: depth and complexity limits, persisted queries in production, disable introspection publicly, limit batching and aliases (alias-based brute force bypasses per-request rate limits).
+- **Cost-based limits**: for expensive operations (SMS, email, LLM tokens, report generation) limit by cost units or money, not just by request count.
+
+```mermaid
+%% Decision path inside the gateway and service for one request
+flowchart TB
+  A["Request arrives"] --> B{"Valid TLS / mTLS?"}
+  B -->|no| X1["Drop"]
+  B -->|yes| C{"Token valid: sig, iss, aud, exp?"}
+  C -->|no| X2["401"]
+  C -->|yes| D{"Scope allows route?"}
+  D -->|no| X3["403"]
+  D -->|yes| E{"Within rate limit and quota?"}
+  E -->|no| X4["429 + Retry-After"]
+  E -->|yes| F{"Body matches schema?"}
+  F -->|no| X5["400"]
+  F -->|yes| G{"Caller owns object?"}
+  G -->|no| X6["404"]
+  G -->|yes| H["Process, return allow-listed fields"]
+```
+
+### Abuse detection
+
+Authenticated, well-formed abuse needs behavioural signals:
+
+- **Enumeration**: many 404s or sequential ids from one identity or token.
+- **Scraping**: a user reading far more objects per hour than their baseline or than humans can.
+- **Credential stuffing**: high login failure rates across many accounts from rotating IPs; use breached-password checks and bot management.
+- **Business flow abuse**: sign-up bursts, coupon or referral farming, inventory hoarding.
+- Tools: API security platforms (Salt Security, Traceable, Akamai API Security which absorbed Noname, Wallarm), bot managers (Cloudflare, Akamai, HUMAN), and SIEM rules on gateway logs.
+
+<Terms items={[
+  { term: 'BOLA', def: 'Broken Object Level Authorization: access to an object by changing its id. Also called IDOR.' },
+  { term: 'BOPLA', def: 'Broken Object Property Level Authorization: reading or writing fields the caller should not, such as mass assignment.' },
+  { term: 'BFLA', def: 'Broken Function Level Authorization: calling an operation, often admin, the role should not have.' },
+  { term: 'Scope', def: 'A coarse permission in an OAuth token that limits which API operations the client may call.' },
+  { term: 'DPoP', def: 'Demonstrating Proof of Possession: the client signs each request with a key bound to the token.' },
+  { term: 'Shadow API', def: 'An endpoint running in production that is missing from the inventory and its controls.' },
+  { term: 'Zombie API', def: 'An old version that should have been retired but still answers requests.' },
+  { term: 'JWKS', def: 'JSON Web Key Set: the public keys an issuer publishes for verifying token signatures.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Object-level checks in the data query close the most common API breach class',
+    'Gateways give one place for authn, limits and logging across many services',
+    'Sender-constrained tokens and signing make stolen credentials far less useful',
+    'Schema validation catches mass assignment and many injection attempts early',
+    'Behaviour monitoring catches abuse that is valid at the protocol level',
+  ]}
+  cons={[
+    'Authorization logic is spread across services and hard to audit without a policy engine',
+    'mTLS and DPoP add key management and client complexity',
+    'Strict schemas slow down API evolution if versioning is not planned',
+    'WAFs produce false positives and give a false sense of safety for logic bugs',
+    'Commercial API security platforms are expensive and need traffic mirroring',
+  ]}
+/>
+
+## Best practices
+
+- **Deny by default.** Every route declares its required scope and role; missing declarations fail the build.
+- **Authorize objects in the query**, not after loading. Add PostgreSQL row-level security or a tenant filter as a backstop for multi-tenant data.
+- **Use explicit response and request DTOs.** Never serialise ORM entities directly.
+- **Centralise policy** with OPA, Cedar or OpenFGA when rules get complex, and unit test them.
+- **Short-lived tokens**, rotation for refresh tokens, sender-constrained tokens for high-value APIs.
+- **Limit per identity, not only per IP**: rate limits, quotas, max page size, and spend caps for paid side effects.
+- **Keep an inventory**: spec-first development, a catalogue (Backstage), discovery from gateway logs, and a retirement date for every version.
+- **Test authorization automatically**: for each endpoint, a test that user A cannot touch user B’s objects. Add DAST that understands APIs (OWASP ZAP with OpenAPI import, Burp, StackHawk).
+- **Log for investigation**: caller id, client id, object ids and decision, without tokens or secrets.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **Optus (2022)**: an API endpoint left without authentication returned customer records by incrementing ids. A textbook API2 plus API1 plus API9 (an exposed, unmanaged endpoint).
+- **Peloton (2021)**: API endpoints returned private profile data for any user id, even with the profile set to private. Fixed with object-level checks.
+- **Facebook "View As" (2018)**: a chain of bugs issued access tokens for other users, affecting about 50 million accounts. Token issuance is part of the authorization surface.
+- **Stripe and GitHub webhooks**: HMAC-SHA256 signatures with a timestamp, and SDK helpers that enforce a tolerance window. A widely copied pattern.
+- **Open banking (UK, EU, Brazil)**: FAPI 2.0 profiles mandate PKCE, PAR, sender-constrained tokens with mTLS or DPoP, and signed requests.
+
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+
+- **RFC 9700** (OAuth 2.0 Security BCP) was published in January 2025, and **OAuth 2.1** consolidates it: PKCE everywhere, no implicit grant.
+- **FAPI 2.0** Security Profile became final in 2025 and is spreading beyond banking to health and government APIs.
+- **AI agents as API clients**: the Model Context Protocol adopted OAuth 2.1 with protected resource metadata (RFC 9728), and agents call APIs on behalf of users. Scoped, short-lived, audience-bound tokens and per-agent quotas matter more than ever.
+- **Spec-driven security**: gateways and CI enforce OpenAPI contracts, and drift between spec and traffic is flagged as a shadow API.
+- **Passkeys** reduce credential stuffing against login APIs, pushing attackers towards token theft and business-flow abuse.
+
+</Callout>
+
+## Comparison with related concepts
+
+| | API gateway | WAF | API security platform | In-service authorization |
+| --- | --- | --- | --- | --- |
+| Stops | Bad or missing tokens, over-limit traffic, unknown routes | Injection patterns, known bad bots, L7 DDoS | Enumeration, scraping, shadow APIs | BOLA, BOPLA, BFLA |
+| Knows the user? | Yes, from the token | Usually not | Yes, from traffic analysis | Yes, plus object ownership |
+| Knows the data? | No | No | Partly, learned | Yes |
+| Examples | Kong, Apigee, AWS API Gateway | Cloudflare, AWS WAF, ModSecurity | Salt, Traceable, Wallarm | OPA, Cedar, OpenFGA, code |
+
+## Analogy
+
+<Callout type="analogy">
+A **hotel**. The front door guard (WAF) turns away obvious troublemakers. Reception (gateway) checks your ID and hands you a key card that opens guest floors (scopes). But the lock on each room door (object-level authorization) is what stops you from walking into room 9922 just because you know the number. A good hotel also notices a guest trying fifty doors in a row (abuse detection).
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A request carries a valid JWT with scope `orders:read` and asks for an order that belongs to another user. Which layer can reliably block it?"
+  options={['The edge WAF, using managed rule sets', 'The API gateway, by checking the scope claim', 'The orders service, by scoping the query to the caller’s user id', 'TLS, because the token is bound to the connection']}
+  answer={2}
+  explain="Only the service knows who owns order 9922. The WAF sees valid HTTP and the gateway sees a valid scope, so object-level authorization must live in the service or data layer."
+/>
+
+<Quiz
+  q="Your JWT verifier picks the algorithm from the token header. What attack does this enable?"
+  options={['Algorithm confusion: the RS256 public key is used as an HS256 secret to forge tokens', 'Replay of expired tokens', 'Session fixation on the refresh token', 'Clock skew attacks on the exp claim']}
+  answer={0}
+  explain="If the attacker controls `alg`, they can switch to HS256 and sign with the public key, which the verifier then uses as an HMAC secret. Pin allowed algorithms in the verifier."
+/>
+
+## Interview questions
+
+<QA q="What is BOLA and why is it the number one API risk?">
+Broken Object Level Authorization means the API checks that the caller is logged in but not that they may access the specific object they asked for, so changing `/orders/9921` to `/orders/9922` returns someone else's data. It ranks first because APIs expose object ids directly, it is trivial to exploit, scanners and WAFs cannot see it (the request is valid), and it is easy to forget in one of hundreds of handlers. Fix it by putting ownership or tenant into every data query, centralising checks in a policy layer, and writing cross-user tests for every endpoint.
+</QA>
+
+<QA q="What is the difference between BOLA, BOPLA and BFLA?">
+**BOLA**: wrong object (another user's order). **BOPLA**: wrong property of an allowed object, either reading sensitive fields (`passwordHash` in the response) or writing protected ones (mass assignment of `role` or `isAdmin`). **BFLA**: wrong function, such as a normal user calling an admin endpoint. Fixes are ownership checks in queries, explicit DTOs with allow-listed fields, and deny-by-default role checks per route.
+</QA>
+
+<QA q="Name three JWT verification mistakes and how to avoid them.">
+
+- Trusting the `alg` header: allows `none` or RS256-to-HS256 confusion. Pin the allowed algorithms in the verifier.
+- Not validating `aud` and `iss`: tokens for one service are replayed against another. Check both on every service.
+- Trusting `jku` or `x5u`, or using `kid` unsafely: the attacker supplies their own key. Use a fixed JWKS URL and treat `kid` only as a lookup key.
+
+Also keep lifetimes short, because a plain JWT cannot be revoked before it expires.
+
+</QA>
+
+<QA q="How do you revoke access when using stateless JWTs?">
+You cannot un-sign a token, so limit the damage: short access-token lifetimes (5 to 15 minutes), refresh token rotation with reuse detection so revoking the refresh token ends the session, and for high-risk cases a deny-list of token ids (`jti`) or a session version checked in a fast cache. Sender-constrained tokens (DPoP or mTLS) make a stolen token useless without the client key. Opaque tokens with introspection give instant revocation at the cost of a lookup.
+</QA>
+
+<QA q="When would you use mTLS versus HMAC request signing?">
+Use **mTLS** for service-to-service traffic inside a mesh and for B2B partners where you control both ends and can manage certificates; it authenticates the connection. Use **HMAC signing** (or RFC 9421 message signatures) when requests pass through proxies that terminate TLS, for webhooks, or when you need integrity of specific request parts plus replay protection. They can be combined: mTLS for the channel, signatures for non-repudiation of each request.
+</QA>
+
+<QA q="How do you protect an API against unrestricted resource consumption?">
+Limit per identity and per operation: rate limits and quotas at the gateway, max request and page sizes, timeouts and circuit breakers on downstream calls, limits on uploads and array lengths, and cost-based limits for operations with real spend such as SMS, email or LLM tokens. For GraphQL add depth and complexity limits and restrict batching. Return 429 with Retry-After, and alert when an identity sits at its limit for long periods.
+</QA>
+
+<QA q="Why return 404 instead of 403 when a user requests an object they do not own?">
+A 403 confirms the object exists, which helps an attacker enumerate valid ids, customers or documents. A 404 gives the same answer for 'does not exist' and 'not yours'. Use 403 when the resource's existence is not sensitive or when the client needs to know it lacks a permission, for example a missing scope on a route.
+</QA>
+
+<QA q="How do you find and manage shadow and zombie APIs?">
+Make specs the source of truth (OpenAPI in the repo, published to a catalogue such as Backstage), route all external traffic through a gateway that only forwards known routes, and compare gateway and load balancer logs against the catalogue to detect undocumented endpoints. Give every version a deprecation and retirement date, monitor traffic on old versions, and block them when the date passes. API security platforms automate discovery from traffic mirroring.
+</QA>
+
+<Callout type="key">
+API security = **authenticate every call, authorize every object and property in the service, validate against a schema, limit resources per identity, and know every endpoint you expose**. Pin JWT algorithms and check audience, follow RFC 9700 for OAuth, use mTLS or signatures for machine trust, and watch behaviour, because the worst API attacks look like perfectly valid requests.
+</Callout>

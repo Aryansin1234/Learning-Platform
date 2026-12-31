@@ -1,0 +1,380 @@
+export const meta = {
+  title: 'Chaos Engineering',
+  summary: 'Deliberately injecting failures under controlled conditions to prove a system stays within its steady state, before real outages prove it does not.',
+  level: 'Advanced',
+  tags: ['chaos engineering', 'fault injection', 'game days', 'Chaos Monkey', 'Gremlin', 'LitmusChaos', 'Chaos Mesh', 'AWS FIS', 'resilience'],
+  order: 18,
+};
+
+<Callout type="tldr">
+Chaos engineering is the scientific method applied to reliability: state a **steady-state hypothesis** ("checkout success stays above 99.9% if one AZ loses 30% of its instances"), inject that failure on a **small blast radius** with automatic **stop conditions**, measure, and fix what breaks. Start in staging, graduate to production, then automate experiments in CI so resilience does not silently regress.
+</Callout>
+
+## Definition
+
+**Chaos engineering** is the discipline of experimenting on a distributed system to build confidence in its ability to withstand turbulent conditions in production. The definition comes from the *Principles of Chaos Engineering* (Netflix, 2015), which set five principles:
+
+<Steps items={[
+  { title: 'Build a hypothesis around steady state', detail: 'Define normal by measurable business output (orders per minute, stream starts per second, SLO success rate), not by CPU graphs.' },
+  { title: 'Vary real-world events', detail: 'Inject failures that actually happen: instance loss, latency, dependency errors, DNS failure, AZ outage, clock skew, bad config.' },
+  { title: 'Run experiments in production', detail: 'Only production has real traffic, real data shapes and real dependencies. Start elsewhere, but aim here.' },
+  { title: 'Automate experiments to run continuously', detail: 'Systems change every day; a passing experiment from last quarter proves little today.' },
+  { title: 'Minimise blast radius', detail: 'Start with one host or 1% of traffic, with stop conditions and fast rollback, then expand.' },
+]} />
+
+It is different from **testing** in one important way: a test checks a known expected behaviour; a chaos experiment explores whether **emergent behaviour** of the whole system (retries, timeouts, autoscaling, failover, alerts, humans) keeps the steady state.
+
+## Why it matters
+
+- **Resilience patterns are untested code paths.** Timeouts, retries, circuit breakers and failover (see Resilience Patterns) run only during failures, so their bugs appear only during outages.
+- **Complex systems fail in combinations.** A slow dependency plus aggressive retries plus a cold cache can create a retry storm no single unit test predicts.
+- **Runbooks and alerts rot.** Game days find dashboards that show nothing, alerts that go to an old channel, and failover scripts that need a credential nobody has.
+- **Regulation is catching up.** The EU Digital Operational Resilience Act (DORA, applying from January 2025) requires financial entities to test ICT resilience, including scenario-based testing.
+
+<KeyNumbers items={[
+  { value: '2011', label: 'Netflix publicly describes Chaos Monkey; open-sourced 2012' },
+  { value: '1–5%', label: 'Typical starting blast radius in production' },
+  { value: '43 min', label: 'Monthly downtime allowed at 99.9%: the budget experiments spend' },
+  { value: '≤ 60 s', label: 'Target time for a stop condition to halt and roll back' },
+]} />
+
+## How it works
+
+### The experiment loop
+
+```mermaid
+%% One chaos experiment, from hypothesis to fix; stop conditions guard every step
+flowchart LR
+  H["Hypothesis: steady state holds under fault X"] --> SS["Measure baseline steady state"]
+  SS --> PLAN["Plan: target, blast radius, duration, stop conditions"]
+  PLAN --> INJ["Inject fault"]
+  INJ --> OBS{"Steady state within bounds?"}
+  OBS -->|"yes"| EXP["Expand blast radius or automate"]
+  OBS -->|"no"| STOP["Stop condition fires: roll back"]
+  STOP --> FIX["Analyse, fix, add regression experiment"]
+  FIX --> H
+  EXP --> H
+```
+
+A good experiment card answers six questions before anything is injected:
+
+| Field | Example |
+| --- | --- |
+| Hypothesis | If 25% of checkout pods see +300 ms latency to the payments API, checkout success stays at or above 99.9% and p99 below 1.5 s |
+| Steady-state metric | Checkout success rate and p99 latency from the SLO dashboard |
+| Fault | Network delay 300 ms with 50 ms jitter, egress to payments only |
+| Blast radius | 25% of pods in one AZ, staging first, then 5% of production traffic |
+| Stop conditions | SLO burn-rate alarm, success below 99.5% for 60 s, or manual abort |
+| Rollback | Remove the network rule (automatic at duration end, 10 minutes) |
+
+### Walkthrough: an experiment that fails safely
+
+<Walkthrough
+  title="Latency injection that trips a stop condition"
+  height={360}
+  nodes={[
+    { id: 'eng', label: 'CI pipeline', sub: 'nightly chaos job', x: 10, y: 50, kind: 'user' },
+    { id: 'fis', label: 'AWS FIS', sub: 'experiment runner', x: 34, y: 18, kind: 'worker' },
+    { id: 'mon', label: 'CloudWatch alarm', sub: 'SLO burn rate', x: 34, y: 82, kind: 'external' },
+    { id: 'svc', label: 'Checkout service', sub: '12 tasks, 3 AZs', x: 62, y: 50, kind: 'service' },
+    { id: 'pay', label: 'Payments API', sub: 'dependency', x: 88, y: 50, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Setup', from: 'eng', to: 'fis', label: 'start-experiment EXT-latency', state: { fis: 'running EXT-latency' }, detail: 'The pipeline starts a pre-approved template. Nobody improvises faults in production.' },
+    { from: 'fis', to: 'mon', label: 'check stop alarm: OK', tone: 'ok', state: { mon: 'OK' }, detail: 'FIS refuses to start if a stop-condition alarm is already firing. Never run chaos on a system that is already unhealthy.' },
+    { phase: 'Fault injection', from: 'fis', to: 'svc', label: 'netem delay 300ms on 25% tasks', tone: 'warn', state: { svc: '3/12 tasks +300 ms' }, detail: 'An SSM document adds a tc netem rule on 3 of 12 tasks, scoped to egress traffic towards the payments API.' },
+    { from: 'svc', to: 'pay', label: 'POST /charge (+300 ms)', tone: 'warn', detail: 'Calls from the affected tasks are now slow. The hypothesis says timeouts and retries should absorb this.' },
+    { from: 'svc', to: 'svc', label: 'timeout 250 ms → retry x3', tone: 'bad', detail: 'The finding: the client timeout is lower than the injected latency, so every call times out and retries three times.' },
+    { from: 'mon', to: 'mon', label: 'success 99.1%, burn rate 14x', tone: 'bad', state: { mon: 'burn rate 14x' }, detail: 'Retries amplify load and errors leak to users. The steady state is broken: the hypothesis is false.' },
+    { phase: 'Abort', from: 'mon', to: 'fis', label: 'ALARM → stop condition', tone: 'bad', state: { mon: 'ALARM', fis: 'stopping' }, detail: 'The alarm is wired as a stop condition. FIS halts the experiment within seconds.' },
+    { from: 'fis', to: 'svc', label: 'rollback: delete netem rule', tone: 'ok', state: { svc: 'netem removed', fis: 'stopped' }, detail: 'Faults are removed automatically. Success rate is back above 99.9% within a minute.' },
+    { from: 'fis', to: 'eng', label: 'experiment stopped + report', tone: 'ok', state: { eng: 'job failed + ticket' }, detail: 'The job fails, a ticket is filed: raise timeout to p99 plus margin, add retry budget and a circuit breaker. Re-run after the fix.' },
+  ]}
+/>
+
+### Blast radius: expand in stages
+
+```mermaid
+%% Graduate an experiment only when the previous stage passed cleanly
+flowchart LR
+  A["Local / unit fault injection"] --> B["Staging, full fault"]
+  B --> C["Prod: 1 host or 1% traffic"]
+  C --> D["Prod: 1 AZ or 1 cell"]
+  D --> F["Prod: region evacuation game day"]
+  F --> G["Continuous automated runs"]
+```
+
+Ways to limit blast radius: target by tag or label, by percentage, by AZ or cell, by tenant or by request header (inject faults only for synthetic test users), and always with a **duration** so a crashed controller cannot leave a fault in place forever.
+
+### Failure modes worth testing
+
+<Layers title="Where faults are injected, top of the stack first" items={[
+  { title: 'Application', detail: 'Exceptions, slow handlers, memory leaks, bad feature flag values, poison messages.', tags: ['Envoy fault filter', 'feature flags', 'Gremlin'] },
+  { title: 'Dependencies', detail: 'Latency, 5xx errors, throttling (429), partial responses, expired certificates.', tags: ['Toxiproxy', 'service mesh faults', 'WireMock'] },
+  { title: 'Platform', detail: 'Pod kills, node drains, DNS failures, kube API slowness, autoscaler limits.', tags: ['Chaos Mesh', 'LitmusChaos', 'kube-monkey'] },
+  { title: 'Infrastructure', detail: 'Instance termination, disk full, CPU and memory pressure, packet loss, clock skew.', tags: ['AWS FIS', 'Azure Chaos Studio', 'stress-ng', 'tc netem'] },
+  { title: 'Zone and region', detail: 'AZ power loss, cross-region link failure, managed database failover, full region evacuation.', tags: ['FIS scenarios', 'DiRT', 'game days'] },
+]} />
+
+| Failure | What it usually reveals |
+| --- | --- |
+| Kill one instance or pod | Missing health checks, slow startup, in-memory state, connection draining gaps |
+| +200–500 ms on a dependency | Timeouts too short or too long, missing retry budgets, thread pool exhaustion |
+| Dependency returns 503 | Missing fallback, no circuit breaker, errors not degraded gracefully |
+| DNS resolution fails | Hard dependency on DNS at request time, no caching, long TTL surprises |
+| Database primary failover | Connection pools that never reconnect, writes lost, 30–120 s of errors |
+| AZ outage | Capacity not spread, autoscaler too slow, sticky routing to a dead zone |
+| Clock skew of minutes | Token validation failures, broken leases and locks, wrong TTLs |
+| Disk full | Logs fill the volume, database stops accepting writes, no alert |
+| Certificate expiry | No rotation automation, outage at a predictable time |
+| Kafka broker loss | Consumer rebalance storms, under-replicated partitions, producer timeouts |
+
+### Tools
+
+| Tool | Type | Targets | Notable features |
+| --- | --- | --- | --- |
+| Chaos Monkey | Open source (Netflix) | Instances via Spinnaker | The original: random termination in business hours |
+| Gremlin | Commercial SaaS | Hosts, containers, Kubernetes, serverless | Reliability scores, scenario library, halt button, detected-risk reports |
+| LitmusChaos | CNCF incubating | Kubernetes, cloud resources | ChaosHub experiment catalogue, probes for steady state, workflows |
+| Chaos Mesh | CNCF incubating | Kubernetes | Pod, network, IO, time and kernel faults as CRDs, dashboard, schedules |
+| AWS Fault Injection Service | Managed | EC2, ECS, EKS, RDS, network, AZ | CloudWatch stop conditions, AZ power interruption and cross-region scenarios |
+| Azure Chaos Studio | Managed | VMs, AKS, Cosmos DB, network | Service-direct and agent-based faults, experiment RBAC |
+| Steadybit | Commercial | Kubernetes, hosts, cloud | Reliability policies and pre-built checks in CI |
+| Toxiproxy | Open source (Shopify) | TCP connections | Latency, bandwidth and timeout toxics in tests |
+
+A Chaos Mesh experiment for the walkthrough fault, as a Kubernetes resource:
+
+```yaml
+apiVersion: chaos-mesh.org/v1alpha1
+kind: NetworkChaos
+metadata:
+  name: checkout-to-payments-latency
+  namespace: checkout
+spec:
+  action: delay
+  mode: fixed-percent
+  value: "25"
+  selector:
+    namespaces: [checkout]
+    labelSelectors:
+      app: checkout
+  direction: to
+  target:
+    mode: all
+    selector:
+      namespaces: [payments]
+  delay:
+    latency: 300ms
+    jitter: 50ms
+  duration: 10m
+```
+
+The same idea on AWS FIS, terminating 30% of tagged instances in one AZ, guarded by an SLO alarm:
+
+```json
+{
+  "description": "Terminate 30% of checkout instances in us-east-1a",
+  "targets": {
+    "checkoutInstances": {
+      "resourceType": "aws:ec2:instance",
+      "resourceTags": { "service": "checkout" },
+      "filters": [{ "path": "Placement.AvailabilityZone", "values": ["us-east-1a"] }],
+      "selectionMode": "PERCENT(30)"
+    }
+  },
+  "actions": {
+    "terminate": {
+      "actionId": "aws:ec2:terminate-instances",
+      "targets": { "Instances": "checkoutInstances" }
+    }
+  },
+  "stopConditions": [
+    { "source": "aws:cloudwatch:alarm", "value": "arn:aws:cloudwatch:us-east-1:123456789012:alarm:checkout-slo-burn" }
+  ],
+  "roleArn": "arn:aws:iam::123456789012:role/fis-checkout-experiments"
+}
+```
+
+### Automating in CI/CD
+
+```yaml
+# .github/workflows/chaos-nightly.yml (excerpt)
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Start experiment
+        run: |
+          ID=$(aws fis start-experiment --experiment-template-id "$TEMPLATE_ID" \
+                 --query 'experiment.id' --output text)
+          echo "EXP_ID=$ID" >> "$GITHUB_ENV"
+      - name: Wait and assert
+        run: ./scripts/wait-fis.sh "$EXP_ID"   # fails the job if state is stopped or failed
+```
+
+Patterns that work: run small fault suites against **staging on every deploy** (pod kill, dependency latency, DNS failure), run **production experiments on a schedule** in business hours with on-call aware, and **gate risky releases** on the latest experiment results. Steadybit, Gremlin and Litmus all expose APIs or CLIs for this.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Steady state', def: 'Measurable normal behaviour of the system, ideally a business or SLO metric such as successful checkouts per minute.' },
+  { term: 'Hypothesis', def: 'A falsifiable statement: under fault X, the steady-state metric stays within bounds Y.' },
+  { term: 'Blast radius', def: 'How much of the system and how many users an experiment can affect.' },
+  { term: 'Stop condition', def: 'An automatic guard, usually an alarm, that halts the experiment and rolls back faults.' },
+  { term: 'Game day', def: 'A scheduled, facilitated exercise where a team injects a larger failure and practises the human response.' },
+  { term: 'Fault injection', def: 'The mechanism: killing processes, adding latency, returning errors, exhausting resources.' },
+  { term: 'Abort', def: 'A manual big red button that any participant may press without asking permission.' },
+  { term: 'Steady-state probe', def: 'An automated check (HTTP, Prometheus query, command) that evaluates the hypothesis during the run.' },
+]} />
+
+### Game days
+
+<Steps items={[
+  { title: 'Pick a scenario', detail: 'Something plausible and scary: lose an AZ, lose the primary database, expire the TLS certificate, lose the identity provider.' },
+  { title: 'Assign roles', detail: 'Facilitator, fault operator, on-call responders who do not know the details, observers and a scribe.' },
+  { title: 'Announce and prepare', detail: 'Notify support and stakeholders, confirm abort criteria, check dashboards and rollback steps work beforehand.' },
+  { title: 'Run it', detail: 'Inject, let responders detect and handle it with the real alerts and runbooks, time each phase.' },
+  { title: 'Debrief blamelessly', detail: 'What did we expect, what happened, how long did detection and mitigation take, which runbook steps were wrong.' },
+  { title: 'Track actions', detail: 'Owners and dates for each finding, then turn the scenario into an automated experiment.' },
+]} />
+
+<Timeline items={[
+  { when: '2006', title: 'Google DiRT', detail: 'Disaster Recovery Testing: company-wide exercises that take down data centres and people.' },
+  { when: '2010–12', title: 'Chaos Monkey', detail: 'Netflix kills instances in production during its move to AWS; the Simian Army follows and Chaos Monkey is open-sourced in 2012.' },
+  { when: '2014–15', title: 'FIT and the Principles', detail: 'Netflix builds request-level Failure Injection Testing and publishes the Principles of Chaos Engineering.' },
+  { when: '2016–19', title: 'Tools spread', detail: 'Gremlin launches; LitmusChaos and Chaos Mesh bring chaos to Kubernetes as CRDs.' },
+  { when: '2021–23', title: 'Cloud-native services', detail: 'AWS FIS (2021) and Azure Chaos Studio (GA 2023); Litmus and Chaos Mesh reach CNCF incubation.' },
+  { when: '2025–26', title: 'Continuous and regulated', detail: 'DORA resilience testing in EU finance, AZ and region scenarios in FIS, reliability checks gating CI, and AI-assisted experiment design.' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Finds latent bugs in timeouts, retries, failover and capacity before customers do',
+    'Validates alerts, dashboards and runbooks, not just code',
+    'Builds on-call confidence and shortens real incident response',
+    'Turns resilience from a belief into evidence, useful for SLOs and audits',
+    'Continuous experiments catch regressions introduced by new releases',
+  ]}
+  cons={[
+    'Real risk of customer impact if guardrails are weak',
+    'Needs mature observability first; without SLO metrics you cannot judge steady state',
+    'Organisational resistance: it can look like breaking things on purpose',
+    'Engineering time to design, run and follow up on experiments',
+    'Experiments that are never acted on become theatre',
+  ]}
+/>
+
+### Safety guardrails
+
+- **Observability first**: SLO dashboards and burn-rate alerts must exist before experiments.
+- **Stop conditions on every experiment**, wired to the same alarms that page on-call.
+- **Duration limits** and automatic rollback; faults must remove themselves even if the controller dies.
+- **Scoped permissions**: the chaos role can only touch resources with an opt-in tag such as `chaos=allowed`.
+- **Error budget gating**: no production experiments while the service is burning budget or during an incident or freeze.
+- **Business hours, on-call aware**: people are awake and know an experiment is running; chat notifications at start and stop.
+- **Exclude what you cannot roll back**: data deletion, irreversible payments, safety-critical systems.
+
+## Best practices
+
+- Start with the **known-knowns**: test that what you believe is resilient (pod restarts, one instance loss) actually is.
+- Write hypotheses in terms of **user-facing SLOs**, not host metrics.
+- **Fix before expanding**: a failed experiment is a ticket, not a reason to try a bigger one.
+- **Turn every incident into an experiment** that reproduces its trigger, so the fix stays fixed.
+- Inject at the **right layer**: latency and errors in the mesh or a proxy are safer and more precise than killing hosts.
+- Keep a **shared catalogue** of experiments with owners, last run and result.
+- Celebrate findings. An experiment that breaks something in a controlled way is a success.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **Netflix**: Chaos Monkey since 2011, Chaos Kong for evacuating whole AWS regions, and ChAP, which runs experiments on a small slice of traffic against a control group and stops automatically when stream starts diverge.
+- **Amazon**: game days have been part of AWS culture for years; FIS AZ power interruption scenarios package the same practice for customers.
+- **Google**: DiRT exercises simulate data centre loss and people being unreachable, testing both systems and processes.
+- **LinkedIn**: LinkedOut injects failures at the request level for specific test members, keeping the blast radius to people who opted in.
+- **Banks under DORA** run scenario-based resilience tests and document results for regulators.
+
+</Callout>
+
+## What's new
+
+<Callout type="trend">
+
+- **Managed scenarios**: AWS FIS offers ready-made AZ power interruption and cross-region connectivity scenarios; Azure Chaos Studio covers AKS via Chaos Mesh faults.
+- **Reliability in the pipeline**: tools now ship pre-built checks (pod restart, dependency latency, node loss) meant to run on every deploy and block releases.
+- **Regulation**: DORA in the EU and operational resilience rules in the UK make documented failure testing a compliance requirement for finance.
+- **AI-assisted chaos**: vendors use models to suggest experiments from architecture and incident history; teams also run chaos on LLM features (provider timeouts, rate limits, model fallback).
+- **Cell-based architectures** make blast radius control natural: experiment on one cell at a time.
+
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Chaos engineering', tagline: 'Experiments on the whole running system', points: ['Hypothesis about steady state', 'Real or production-like traffic', 'Finds emergent and unknown failures', 'Also tests people, alerts and runbooks'] },
+  { title: 'Fault injection testing', tagline: 'A technique inside tests', points: ['Known fault, known expected result', 'Runs in unit or integration tests (Toxiproxy, WireMock)', 'Cheap and deterministic', 'Does not prove system-level behaviour'] },
+  { title: 'Load and DR testing', tagline: 'Capacity and recovery drills', points: ['Load tests: behaviour at high traffic', 'DR tests: restore from backup, fail over a region', 'Often annual and manual', 'Chaos makes them continuous and smaller'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+A **fire drill** in an office. You do not wait for a real fire to discover that one exit is blocked and the alarm is silent on the third floor. You announce a drill, start with one floor, have marshals ready to stop it, time the evacuation and fix what went wrong. Chaos engineering is fire drills for software, run often enough that they become routine.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="Affected tasks call payments with a 250 ms timeout and 3 retries, and the experiment adds 300 ms of latency. What happens to the load those tasks send to payments?"
+  options={['It stays the same because calls fail fast', 'It drops because callers give up', 'It grows up to 4x, since every call times out and becomes four attempts', 'It doubles, but only for successful calls']}
+  answer={2}
+  explain="Every attempt exceeds the timeout, so each logical call turns into the original plus three retries against an already slow dependency. That amplification is how retries turn latency into an outage."
+/>
+
+<Quiz
+  q="You terminate one of three instances behind a load balancer and users see about 2 minutes of 5xx errors. What is the most likely finding?"
+  options={['Three instances are too few to run chaos experiments', 'Chaos tools always cause a short outage', 'The load balancer needs a larger instance size', 'Health checks or deregistration are too slow, so traffic keeps going to the dead instance']}
+  answer={3}
+  explain="The remaining two instances could serve the load, but the load balancer kept routing to the dead target until health checks marked it unhealthy. Tighter health check intervals and thresholds, plus client retries, fix this."
+/>
+
+## Interview questions
+
+<QA q="What is a steady-state hypothesis and why base it on business metrics?">
+It is a falsifiable statement that a measurable indicator of normal behaviour stays within bounds while a fault is injected, for example checkout success at or above 99.9% and p99 below 1.5 s with 25% of pods slowed. Business or SLO metrics are used because they capture what users experience: CPU can look fine while orders fail, or spike harmlessly while users are unaffected. They also make it easy to wire stop conditions to existing SLO burn-rate alerts.
+</QA>
+
+<QA q="How do you control blast radius when running chaos in production?">
+Target a small slice: one host, a percentage of pods, one AZ or cell, or only synthetic users via a request header. Set a fixed duration with automatic rollback, attach stop conditions to SLO alarms, scope the chaos IAM role to opt-in tagged resources, and run in business hours with on-call informed. Expand only after the previous stage passed cleanly and any findings are fixed.
+</QA>
+
+<QA q="What would you test first on a new microservice platform?">
+The cheap, likely failures: kill a pod or instance (health checks, startup, draining), add latency and errors to one dependency (timeouts, retries, circuit breakers), fail DNS, fail over the primary database, and drain a node. Then AZ loss. These cover the majority of real incidents and validate the basic resilience patterns before exotic scenarios such as clock skew or region evacuation.
+</QA>
+
+<QA q="What are stop conditions and how should they be implemented?">
+Stop conditions are automatic guards that halt an experiment and remove injected faults when the steady state is violated. Implement them as alarms on SLO metrics (error rate, latency, burn rate) evaluated every few seconds, wired into the chaos tool, such as CloudWatch alarms in AWS FIS or probes in LitmusChaos. Also check them before starting, so an experiment never begins on an unhealthy system, and keep a manual abort that anyone can press.
+</QA>
+
+<QA q="How do chaos experiments fit into CI/CD?">
+Run a small, fast fault suite in staging on every deploy (pod kill, dependency latency, DNS failure) and fail the pipeline if the steady-state probes fail. Run larger production experiments on a schedule and record results. Optionally gate releases of critical services on recent passing experiments. Every incident should add a regression experiment, so the suite grows with what has actually hurt you.
+</QA>
+
+<QA q="What is a game day and how is it different from automated chaos?">
+A game day is a scheduled, facilitated exercise for a larger scenario, such as losing a region or the identity provider, focused on how people detect, communicate and recover, using real alerts and runbooks. Automated chaos runs smaller experiments continuously without humans in the loop. Game days find process and knowledge gaps; automated experiments prevent technical regressions. Findings from game days should become automated experiments.
+</QA>
+
+<QA q="An experiment shows that a 300 ms delay on a dependency causes errors. What do you look for?">
+Timeouts shorter than the dependency's normal p99 plus margin, retries without a budget or jitter that multiply load, thread or connection pools that exhaust while waiting, missing circuit breakers, and no fallback for non-critical data. Check whether the caller's own deadline propagates downstream. Fix by setting timeouts from measured latency, adding retry budgets and breakers, isolating pools with bulkheads, and degrading gracefully, then re-run the experiment.
+</QA>
+
+<QA q="How do you convince leadership to allow chaos experiments in production?">
+Frame it as risk reduction with evidence: show recent incidents whose root cause a simple experiment would have found, start in staging, then propose production experiments with tiny blast radius, stop conditions, business-hours scheduling and error-budget gating. Report findings and fixed issues, and measure outcomes such as fewer repeat incidents and faster detection. Regulations such as DORA in finance also make the case.
+</QA>
+
+<Callout type="key">
+Chaos engineering = **hypothesis about steady state, small controlled fault, measure, fix, expand, automate**. Use SLO metrics to define steady state, stop conditions and durations on every run, opt-in scoping for blast radius, game days for people and process, and CI for regressions. Pick tools by platform: Chaos Mesh or Litmus on Kubernetes, AWS FIS or Azure Chaos Studio for cloud resources, Gremlin or Steadybit for a managed product.
+</Callout>

@@ -194,14 +194,14 @@ For many variants (for example several prompt versions or banner models), bandit
     { id: 'mon', label: 'Monitoring', sub: 'quality + drift', x: 92, y: 55, kind: 'db' },
   ]}
   steps={[
-    { from: 'ci', to: 'reg', label: 'register v18 with lineage', detail: 'Weights, preprocessing code, data snapshot ID, commit and container digest are stored as one immutable version.' },
+    { phase: 'Registry', from: 'ci', to: 'reg', label: 'register v18 with lineage', state: { reg: 'v18 registered' }, detail: 'Weights, preprocessing code, data snapshot ID, commit and container digest are stored as one immutable version.' },
     { from: 'reg', to: 'eval', label: 'run gates vs champion v17', detail: 'Same frozen eval set for both versions. v18 must not regress on any key slice and must meet p99 latency on production GPUs.' },
-    { from: 'eval', to: 'reg', label: 'alias challenger to v18', tone: 'ok', detail: 'The eval report link is attached to the version. The alias move is the promotion record.' },
-    { from: 'chall', to: 'chall', label: 'pre-warm: load weights, warm up', detail: 'Pool B scales to target replicas and runs warm-up requests before any traffic, so the first users do not pay for cold GPU start.' },
-    { from: 'router', to: 'chall', label: 'shadow 100% mirrored', detail: 'Predictions are logged and compared with v17. Disagreement rate is 2.1%, distributions match, latency is fine.' },
-    { from: 'router', to: 'chall', label: 'canary 5% of users', tone: 'warn', detail: 'Now v18 decisions are real. Assignment is sticky by user hash so business metrics can be attributed.' },
-    { from: 'chall', to: 'mon', label: 'block rate +0.2 pts, losses flat', tone: 'ok', detail: 'Guardrails hold: false positive proxy (manual review overturns) is within tolerance.' },
-    { from: 'reg', to: 'router', label: 'alias champion to v18', tone: 'ok', detail: 'Traffic moves to 100%. v17 stays loaded on a smaller pool for fast rollback until v18 has been stable for a full business cycle.' },
+    { from: 'eval', to: 'reg', label: 'alias challenger to v18', tone: 'ok', state: { reg: 'challenger → v18' }, detail: 'The eval report link is attached to the version. The alias move is the promotion record.' },
+    { phase: 'Shadow', from: 'chall', to: 'chall', label: 'pre-warm: load weights, warm up', state: { chall: 'warm, no traffic' }, detail: 'Pool B scales to target replicas and runs warm-up requests before any traffic, so the first users do not pay for cold GPU start.' },
+    { from: 'router', to: 'chall', label: 'shadow 100% mirrored', state: { chall: 'shadow · 2.1% disagree' }, detail: 'Predictions are logged and compared with v17. Disagreement rate is 2.1%, distributions match, latency is fine.' },
+    { phase: 'Canary', from: 'router', to: 'chall', label: 'canary 5% of users', tone: 'warn', state: { chall: 'live for 5%' }, detail: 'Now v18 decisions are real. Assignment is sticky by user hash so business metrics can be attributed.' },
+    { from: 'chall', to: 'mon', label: 'block rate +0.2 pts, losses flat', tone: 'ok', state: { mon: 'guardrails OK' }, detail: 'Guardrails hold: false positive proxy (manual review overturns) is within tolerance.' },
+    { phase: 'Promotion', from: 'reg', to: 'router', label: 'alias champion to v18', tone: 'ok', state: { reg: 'champion → v18', chall: 'live for 100%', champ: 'standby, small pool' }, detail: 'Traffic moves to 100%. v17 stays loaded on a smaller pool for fast rollback until v18 has been stable for a full business cycle.' },
   ]}
 />
 
@@ -447,6 +447,22 @@ Drift alerts should lead to **investigation, not automatic retraining**. Drift c
 <Callout type="analogy">
 Deploying a model is like **introducing a new chef** in a restaurant. The tasting panel (offline evals) checks their dishes against the current head chef on the same menu. Then the new chef cooks alongside in the back, and their plates are inspected but thrown away (shadow). Next they serve a few tables (canary), and only after the reviews (A/B metrics) hold up do they take over the kitchen. The old chef stays on call for a while (warm rollback). And the recipes and ingredient suppliers must be the same in the test kitchen and the real one, or the dish changes (training/serving skew).
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="In shadow mode, v18 and v17 disagree on 2.1% of transactions. What does that number tell you?"
+  options={['How often decisions would change, not which model is right; you still need labels or a live test', 'v18 is exactly 2.1% less accurate', 'v18 should be rejected, because any disagreement is a regression', 'Nothing, shadow mode only measures latency']}
+  answer={0}
+  explain="Disagreement sizes the blast radius of the change. Whether the new decisions are better needs ground truth, which for fraud may arrive weeks later."
+/>
+
+<Quiz
+  q="Why is canary assignment for a fraud model sticky by user hash rather than random per request?"
+  options={['Random routing adds latency', 'Each user gets consistent decisions, and outcomes like chargebacks can be attributed to one model', 'GPU pools require sticky routing', 'Sticky routing prevents data drift']}
+  answer={1}
+  explain="Flipping models between requests confuses users and mixes the effects of both models in every business metric. Stable cohorts make the comparison clean."
+/>
 
 ## Interview questions
 

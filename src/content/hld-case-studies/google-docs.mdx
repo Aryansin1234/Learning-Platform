@@ -325,14 +325,14 @@ sequenceDiagram
     { id: 'bob', label: 'Bob', sub: 'browser editor', x: 91, y: 25, kind: 'client' },
   ]}
   steps={[
-    { from: 'alice', to: 'alice', label: 'apply insert locally', detail: 'Alice types a letter. Her editor applies it immediately so typing never waits for the network, and puts the op in flight with baseRev 5120.' },
-    { from: 'alice', to: 'gw', label: 'OP c_77 seq=14 baseRev=5120', detail: 'The op travels over the already open WebSocket. It carries clientId and seq so a resend can be recognised.' },
-    { from: 'gw', to: 'router', label: 'who owns d_81?', detail: 'The gateway looks up (and caches) the owning session server for this document. The router answers from its lease table.' },
-    { from: 'gw', to: 'sess', label: 'forward op to owner', detail: 'All ops for one document go to one server, which gives a single total order without distributed locking.' },
-    { from: 'sess', to: 'sess', label: 'transform vs rev 5121', tone: 'warn', detail: 'Bob committed rev 5121 a moment earlier. The server transforms Alice’s op against it so the position still points at the same spot in the text.' },
-    { from: 'sess', to: 'log', label: 'append rev 5122', detail: 'The transformed op is appended to the op log with a conditional write on the next revision. The ACK waits for this to be durable.' },
-    { from: 'sess', to: 'gw', label: 'ACK seq=14 rev=5122', tone: 'ok', detail: 'Alice’s client learns its op is rev 5122 and sends the next buffered op, if any.' },
-    { from: 'sess', to: 'bob', label: 'REMOTE_OP rev 5122', tone: 'ok', detail: 'Bob’s client transforms the op against any of his own unacknowledged ops, applies it, and moves Alice’s coloured cursor accordingly.' },
+    { phase: 'Local', from: 'alice', to: 'alice', label: 'apply insert locally', ms: 0, state: { alice: 'in flight: seq 14' }, detail: 'Alice types a letter. Her editor applies it immediately so typing never waits for the network, and puts the op in flight with baseRev 5120.' },
+    { phase: 'Route', from: 'alice', to: 'gw', label: 'OP c_77 seq=14 baseRev=5120', ms: 30, detail: 'The op travels over the already open WebSocket. It carries clientId and seq so a resend can be recognised.' },
+    { from: 'gw', to: 'router', label: 'who owns d_81?', ms: 1, detail: 'The gateway looks up (and caches) the owning session server for this document. The router answers from its lease table.' },
+    { from: 'gw', to: 'sess', label: 'forward op to owner', ms: 1, detail: 'All ops for one document go to one server, which gives a single total order without distributed locking.' },
+    { phase: 'Commit', from: 'sess', to: 'sess', label: 'transform vs rev 5121', tone: 'warn', ms: 0.1, state: { sess: 'op rebased on 5121' }, detail: 'Bob committed rev 5121 a moment earlier. The server transforms Alice’s op against it so the position still points at the same spot in the text.' },
+    { from: 'sess', to: 'log', label: 'append rev 5122', ms: 5, state: { log: 'head rev 5122' }, detail: 'The transformed op is appended to the op log with a conditional write on the next revision. The ACK waits for this to be durable.' },
+    { from: 'sess', to: 'gw', label: 'ACK seq=14 rev=5122', tone: 'ok', ms: 30, state: { alice: 'acked as rev 5122' }, detail: 'Alice’s client learns its op is rev 5122 and sends the next buffered op, if any.' },
+    { phase: 'Broadcast', from: 'sess', to: 'bob', label: 'REMOTE_OP rev 5122', tone: 'ok', ms: 30, state: { bob: 'at rev 5122' }, detail: 'Bob’s client transforms the op against any of his own unacknowledged ops, applies it, and moves Alice’s coloured cursor accordingly.' },
   ]}
 />
 
@@ -476,6 +476,22 @@ A reconnecting client does the same with its own `lastRev` plus a resend of its 
 <Callout type="analogy">
 A **meeting with one note-taker at the whiteboard**. Everyone shouts changes from their seat and also scribbles them on their own copy right away (optimistic apply). The note-taker (session server) hears the requests in some order, numbers each one, adjusts each request to the current board ("you said line 3, but someone just added a line above it, so that is now line 4": transformation), writes it in the official minutes (op log) and reads it out to the room (broadcast). Every so often a clean photo of the whiteboard is taken (snapshot) so latecomers do not have to replay the whole meeting.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the editor keep only one op in flight and buffer later keystrokes until the ACK arrives?"
+  options={['To reduce WebSocket frame count', 'Because the gateway cannot forward two frames at once', 'To let the server batch writes to Bigtable', 'So each sent op has a known base revision and the client only transforms its buffer against ops the server already ordered']}
+  answer={3}
+  explain="With a single outstanding op, client and server agree on exactly which history it was based on, which keeps OT transformations simple and convergent."
+/>
+
+<Quiz
+  q="The session server appends to the op log with a conditional write on the next revision number. Which failure does this prevent?"
+  options={['Clients sending ops with a wrong clientId', 'A stale owner that lost its lease writing a conflicting revision after a new owner took over', 'Bob receiving an op twice', 'Bigtable running out of row space']}
+  answer={1}
+  explain="The condition fences out a paused or partitioned old owner. Only one server can successfully write rev 5122, so the document history never forks."
+/>
 
 ## Interview questions
 

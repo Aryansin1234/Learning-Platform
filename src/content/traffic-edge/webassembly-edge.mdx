@@ -1,0 +1,388 @@
+export const meta = {
+  title: 'WebAssembly on the Server & Edge',
+  summary: 'Running sandboxed Wasm modules and components outside the browser: WASI 0.2 and the component model, edge platforms, microsecond cold starts, proxy plugins and the current limits.',
+  level: 'Advanced',
+  tags: ['WebAssembly', 'Wasm', 'WASI', 'component model', 'Wasmtime', 'Cloudflare Workers', 'Fastly Compute', 'Spin', 'wasmCloud', 'proxy-wasm'],
+  order: 12,
+};
+
+<Callout type="tldr">
+Server-side WebAssembly runs small, portable, sandboxed binaries that start in **microseconds** and get **no access to anything** unless the host grants it. **WASI 0.2** and the **component model** give those binaries standard interfaces (HTTP, key-value, sockets) and typed, language-neutral composition. It shines for edge functions, multi-tenant plugins (Envoy, databases, SaaS extensions) and dense serverless. It does not replace containers for long-running, thread-heavy or GPU workloads.
+</Callout>
+
+## Definition
+
+**WebAssembly (Wasm)** is a portable binary instruction format for a stack-based virtual machine, designed to be a safe, fast compilation target for languages such as Rust, C/C++, Go, C#, Kotlin, Python (via an embedded interpreter) and JavaScript (via an embedded engine). It became a W3C Recommendation in 2019.
+
+**Server and edge Wasm** means running these modules in a standalone runtime (Wasmtime, WasmEdge, Wasmer, WAMR, or V8 inside Cloudflare Workers) instead of a browser. Two standards make that practical:
+
+- **WASI** (WebAssembly System Interface): standard APIs for things the browser never needed, such as clocks, random numbers, files, sockets and HTTP. **WASI 0.2** (January 2024) rebuilt it on the component model.
+- **The component model**: a way to package a Wasm module with typed imports and exports described in **WIT** (Wasm Interface Type) files, so components written in different languages can call each other with rich types (strings, records, lists, results) instead of raw integers and pointers.
+
+## Why it matters
+
+- **Cold starts disappear.** A pre-compiled Wasm instance can be created in single-digit microseconds, so platforms can create a fresh sandbox **per request** and throw it away afterwards.
+- **Density.** Thousands of tenants can share one process with strong isolation, because each instance only touches its own linear memory.
+- **Safe extensibility.** Proxies, databases and SaaS products can run customer code in-process without trusting it: Envoy filters, Shopify Functions, Redpanda data transforms, Extism plugins.
+- **Portability.** One `.wasm` artifact runs on x86 and Arm, Linux, macOS and Windows, at the edge or in Kubernetes.
+
+<KeyNumbers items={[
+  { value: '≈5 µs', label: 'Instantiate a pre-compiled module in Wasmtime with the pooling allocator' },
+  { value: '100 ms+', label: 'Typical container cold start, including image pull and runtime init' },
+  { value: '128 MB', label: 'Memory limit per Cloudflare Worker isolate' },
+  { value: '4 GiB', label: 'Max linear memory with 32-bit addressing; memory64 lifts it' },
+]} />
+
+## How it works
+
+### The stack
+
+<Layers title="Server-side Wasm, from application down to hardware" items={[
+  { title: 'Platform', detail: 'Routes requests, deploys components, scales, provides managed key-value, SQL and queues.', tags: ['Cloudflare Workers', 'Fastly Compute', 'Fermyon / SpinKube', 'wasmCloud'] },
+  { title: 'Component', detail: 'Your code compiled to Wasm, with a WIT world describing exactly what it imports and exports.', tags: ['Rust', 'Go (TinyGo)', 'JS via StarlingMonkey', 'Python via componentize-py', 'C#'] },
+  { title: 'WASI interfaces', detail: 'Standard capabilities the host may grant: HTTP, CLI, filesystem, sockets, clocks, random, key-value.', tags: ['wasi:http', 'wasi:cli', 'wasi:sockets', 'wasi:keyvalue'] },
+  { title: 'Runtime', detail: 'Validates the binary, compiles it ahead of time or just in time, enforces memory bounds and fuel or epoch limits.', tags: ['Wasmtime', 'WasmEdge', 'Wasmer', 'WAMR', 'V8'] },
+  { title: 'Host OS and hardware', detail: 'Linux, Windows, macOS or an RTOS on x86-64 or Arm64. The Wasm binary does not change.', tags: ['x86-64', 'Arm64', 'RISC-V'] },
+]} />
+
+### Lifecycle of a request at the edge
+
+<Steps items={[
+  { title: 'Build', detail: 'Compile source to a Wasm component, for example cargo build --target wasm32-wasip2, or componentize JavaScript and Python.' },
+  { title: 'Publish', detail: 'Push the component to an OCI registry or the platform. It is usually 100 KB to a few MB.' },
+  { title: 'Pre-compile', detail: 'The platform validates and compiles it to native code once per CPU type (Cranelift in Wasmtime) and caches the result.' },
+  { title: 'Instantiate per request', detail: 'A new instance gets fresh linear memory from a pre-allocated pool, links only the imports its world allows, and runs the handler.' },
+  { title: 'Discard', detail: 'Memory is reset or unmapped after the response. No state leaks between requests or tenants.' },
+]} />
+
+<Walkthrough
+  title="One request through a Wasm component at an edge PoP"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Browser', sub: 'user in Berlin', x: 9, y: 50, kind: 'client' },
+    { id: 'pop', label: 'Edge PoP', sub: 'TLS + router', x: 32, y: 50, kind: 'edge' },
+    { id: 'rt', label: 'Wasmtime', sub: 'pooling allocator', x: 56, y: 14, kind: 'worker' },
+    { id: 'comp', label: 'auth-edge.wasm', sub: 'component v1.4', x: 56, y: 50, kind: 'service' },
+    { id: 'kv', label: 'Edge KV', sub: 'sessions', x: 82, y: 18, kind: 'cache' },
+    { id: 'origin', label: 'Origin API', sub: 'eu-central-1', x: 82, y: 82, kind: 'external' },
+  ]}
+  steps={[
+    { phase: 'Routing', from: 'client', to: 'pop', label: 'GET /api/profile + cookie', ms: 10, detail: 'Anycast brings the request to the nearest PoP, which terminates TLS and matches the route to a component.' },
+    { from: 'pop', to: 'rt', label: 'route → auth-edge@1.4', ms: 0, detail: 'The native code for this component was compiled when it was deployed, so no compilation happens on the request path.' },
+    { phase: 'Instantiate', from: 'rt', to: 'comp', label: 'instantiate (≈5 µs)', tone: 'ok', ms: 0, state: { comp: 'fresh instance', rt: 'pool slot in use' }, detail: 'A slot from the pre-allocated memory pool becomes the instance’s linear memory. Only the imports in its WIT world are linked.' },
+    { phase: 'Capabilities', from: 'comp', to: 'kv', label: 'wasi:keyvalue get session:ab12', ms: 1, detail: 'The component reads the session through a capability the host granted. It has no idea which database backs it.' },
+    { from: 'kv', to: 'comp', label: 'user u_17, tier pro', tone: 'ok', ms: 1, state: { comp: 'user u_17, pro' }, detail: 'Edge KV answers from the local PoP cache in about a millisecond.' },
+    { from: 'comp', to: 'comp', label: 'tcp connect 10.0.0.5 → denied', tone: 'bad', ms: 0, detail: 'The world does not import wasi:sockets, so there is literally no function to call. Untrusted code cannot reach the internal network.' },
+    { phase: 'Origin call', from: 'comp', to: 'origin', label: 'wasi:http GET /profile, X-User', ms: 20, detail: 'Outgoing HTTP is allowed only to hosts on the allow-list in the component’s configuration.' },
+    { from: 'origin', to: 'comp', label: '200 application/json', tone: 'ok', ms: 25, detail: 'The response streams back through the component, which can rewrite headers or redact fields.' },
+    { from: 'comp', to: 'client', label: '200 OK, instance discarded', tone: 'ok', ms: 10, state: { comp: null, rt: 'slot back in pool' }, detail: 'After the response the instance memory is reset and returned to the pool. The next request gets a clean sandbox.' },
+  ]}
+/>
+
+### The component model and WIT
+
+A **WIT world** is the contract of a component: what it needs (imports) and what it provides (exports). The host or a composition tool (`wac`, `wasm-tools compose`) satisfies the imports.
+
+```wit
+package acme:edge-auth@1.4.0;
+
+interface policy {
+  record decision {
+    allow: bool,
+    user-id: option<string>,
+  }
+  check: func(cookie: string) -> decision;
+}
+
+world edge-auth {
+  import wasi:keyvalue/store@0.2.0-draft;
+  import wasi:http/outgoing-handler@0.2.0;
+  export policy;
+  export wasi:http/incoming-handler@0.2.0;
+}
+```
+
+```mermaid
+%% Components compose through typed WIT interfaces, regardless of source language
+flowchart LR
+  subgraph HOST ["Host runtime (Wasmtime / Spin / wasmCloud)"]
+    H1["wasi:http incoming"]
+    H2["wasi:keyvalue"]
+    H3["wasi:http outgoing (allow-listed)"]
+  end
+  subgraph APP ["Composed application"]
+    R["router.wasm (Rust)"]
+    A["edge-auth.wasm (Rust)"]
+    P["pricing.wasm (Python)"]
+  end
+  H1 --> R
+  R -->|"acme:edge-auth/policy.check"| A
+  R -->|"acme:pricing/quote"| P
+  A --> H2
+  P --> H3
+```
+
+A component never shares memory with another component: values are copied across the boundary using the **canonical ABI**, so a bug in the Python pricing component cannot corrupt the Rust router.
+
+### A Spin HTTP component
+
+```rust
+use spin_sdk::http::{IntoResponse, Request, Response};
+use spin_sdk::http_component;
+use spin_sdk::key_value::Store;
+
+#[http_component]
+fn handle(req: Request) -> anyhow::Result<impl IntoResponse> {
+    let store = Store::open_default()?;
+    let user = req.header("x-user").and_then(|h| h.as_str()).unwrap_or("anonymous");
+    let visits: u64 = store.get_json(user)?.unwrap_or(0) + 1;
+    store.set_json(user, &visits)?;
+    Ok(Response::new(200, format!("hello {user}, visit {visits}")))
+}
+```
+
+```toml
+spin_manifest_version = 2
+
+[application]
+name = "edge-hello"
+
+[[trigger.http]]
+route = "/hello"
+component = "hello"
+
+[component.hello]
+source = "target/wasm32-wasip1/release/hello.wasm"
+key_value_stores = ["default"]
+allowed_outbound_hosts = ["https://api.example.com"]
+```
+
+Capabilities are declared, not ambient: without `allowed_outbound_hosts` the component cannot make any network call at all.
+
+### Sandboxing
+
+- **Linear memory**: each instance has its own byte array. Every load and store is bounds-checked (often for free, using guard pages), so code cannot read the host or other instances.
+- **Structured control flow**: no arbitrary jumps, an inaccessible call stack, and typed indirect calls, which rule out classic return-oriented programming inside the sandbox.
+- **No ambient authority**: a module can only call functions it imports. WASI follows a **capability** model: a pre-opened directory handle, not "the filesystem".
+- **Resource limits**: runtimes meter CPU with **fuel** (instruction counting) or **epoch interruption** (cheap periodic checks), and cap memory and table sizes per instance.
+- **Limits of the sandbox**: Spectre-style side channels still need mitigations in the host (Cloudflare and Fastly add process isolation layers and timer coarsening); bugs in the runtime's compiler are the main escape risk, which is why Wasmtime fuzzes Cranelift continuously.
+
+### Plugin systems: proxy-wasm in Envoy
+
+**proxy-wasm** is an ABI that lets one Wasm filter run in Envoy, Istio, Apache APISIX, and NGINX via Kong's ngx_wasm_module. The proxy calls filter hooks for each request; the filter calls back into the host to read headers, set metadata or make HTTP callouts.
+
+```mermaid
+%% An Envoy Wasm filter in the request path
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant E as Envoy listener
+  participant W as Wasm filter (Rust, proxy-wasm)
+  participant U as Upstream service
+  C->>E: GET /orders + JWT
+  E->>W: on_http_request_headers
+  W->>E: get_header(authorization)
+  W->>W: decode claims, map tenant
+  W->>E: set_header(x-tenant, t_42)
+  W-->>E: Continue
+  E->>U: GET /orders, x-tenant t_42
+  U-->>E: 200 OK
+  E->>W: on_http_response_headers
+  W-->>E: Continue
+  E-->>C: 200 OK
+```
+
+In Istio, the filter ships as an OCI image and is attached declaratively:
+
+```yaml
+apiVersion: extensions.istio.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: claims-to-headers
+  namespace: istio-system
+spec:
+  selector:
+    matchLabels:
+      istio: ingressgateway
+  url: oci://ghcr.io/acme/claims-filter:1.2.0
+  phase: AUTHN
+  pluginConfig:
+    header_prefix: x-claim-
+```
+
+A crashing filter traps inside its sandbox instead of taking down Envoy, and the same binary works across proxies that implement the ABI.
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Module', def: 'A core Wasm binary: functions, linear memory, tables, imports and exports of numbers only.' },
+  { term: 'Component', def: 'A module wrapped with typed WIT imports and exports using the canonical ABI.' },
+  { term: 'WIT', def: 'Wasm Interface Type language for describing interfaces and worlds.' },
+  { term: 'World', def: 'The full set of imports and exports a component has: its contract with the host.' },
+  { term: 'WASI 0.2', def: 'Component-based system interface (January 2024): wasi:cli, wasi:http, wasi:io, wasi:sockets, wasi:filesystem.' },
+  { term: 'Linear memory', def: 'The single contiguous, bounds-checked byte array an instance can read and write.' },
+  { term: 'Fuel / epochs', def: 'Runtime mechanisms to interrupt long-running guest code and enforce CPU budgets.' },
+  { term: 'AOT compilation', def: 'Compiling Wasm to native code before requests arrive, removing JIT time from cold starts.' },
+  { term: 'runwasi', def: 'containerd shims that let Kubernetes schedule Wasm workloads next to containers via RuntimeClass.' },
+]} />
+
+### Platforms
+
+| Platform | Runtime | Isolation unit | Highlights |
+| --- | --- | --- | --- |
+| Cloudflare Workers | V8 (JS isolates, Wasm inside) | Isolate per script, many per process | 300+ cities, Rust via workers-rs, Python Workers run on Pyodide (Wasm), Durable Objects, KV, D1 |
+| Fastly Compute | Wasmtime | Fresh Wasm instance per request | Rust, JS, Go; microsecond startup; KV, config and secret stores |
+| Fermyon Spin / SpinKube | Wasmtime | Instance per request | Developer framework; runs on Fermyon Cloud, Kubernetes via SpinKube, and Akamai |
+| wasmCloud | Wasmtime | Components on a NATS lattice | CNCF incubating; declarative app manifests, providers for capabilities, multi-cloud and edge |
+| Kubernetes + runwasi | Wasmtime, WasmEdge, Spin shims | Pod with Wasm RuntimeClass | Mix Wasm and containers on one cluster; AKS and others offer it |
+| Embedded plugin hosts | Wasmtime, Wasmer, Extism | Instance per plugin call | Envoy, Shopify Functions, Redpanda, SingleStore, Zed and Zellij extensions |
+
+## Advantages & trade-offs
+
+<Compare items={[
+  { title: 'Wasm component', tagline: 'Sandboxed function, capability-based', points: ['Microsecond instantiation, per-request sandboxes', 'KB to MB artifacts, one binary for every CPU', 'Deny-by-default access to network and files', 'Limited threads, young ecosystem, some languages heavy'] },
+  { title: 'V8 isolate', tagline: 'JS engine sandbox (Workers, Deno Deploy)', points: ['About 5 ms start, shared process', 'Best for JavaScript and TypeScript', 'Can host Wasm modules inside', 'Tied to the JS runtime and its APIs'] },
+  { title: 'Container / microVM', tagline: 'Full Linux userland (Docker, Firecracker)', points: ['Runs anything: threads, GPUs, native libraries', '100 ms to seconds cold start, MB to GB images', 'Mature tooling, debugging and observability', 'Isolation from namespaces or a VM boundary'] },
+]} />
+
+<ProsCons
+  pros={[
+    'Near-zero cold start enables scale-to-zero and per-request isolation',
+    'High density: thousands of tenants per host',
+    'Strong default-deny sandbox, ideal for untrusted plugins',
+    'Portable across OS and CPU architecture without rebuilding',
+    'Language-neutral composition through WIT',
+  ]}
+  cons={[
+    'Threads are still limited (wasi-threads is legacy; shared-everything threads in progress)',
+    'Async I/O only becomes native with WASI 0.3; 0.2 uses pollables',
+    'GC languages ship larger binaries or need Wasm GC support',
+    'Debugging, profiling and observability lag behind containers',
+    'No standard GPU access (wasi-nn is limited), and many native libraries do not compile',
+  ]}
+/>
+
+### Current limitations in practice
+
+| Limitation | Impact | Workaround |
+| --- | --- | --- |
+| Threads | CPU-parallel work inside one instance is hard | Scale out instances; use host-provided parallel services |
+| Async | WASI 0.2 needs explicit polling; 0.3 adds native `stream` and `future` types | Use SDKs (Spin, wasmCloud) that hide polling; adopt 0.3 as runtimes ship it |
+| Language support | Rust, C/C++, TinyGo and C# are strong; Python and JS embed an interpreter (several MB) | Pre-initialise with Wizer to snapshot interpreter state |
+| Long-running jobs | Edge platforms cap CPU time per request | Move to Durable Objects, queues or containers |
+| Native dependencies | Libraries using syscalls or assembly may not compile | Pick pure-Rust or WASI-ready libraries |
+| Tooling | Fewer profilers and debuggers | Wasmtime profiling with perf and samply, DWARF debug info, OpenTelemetry in host |
+
+## Best practices
+
+- **Pick Wasm for the right shape of work**: short, request-scoped, untrusted or multi-tenant code. Keep stateful, thread-heavy or GPU work in containers.
+- **Design WIT interfaces first**; treat them like API contracts with semantic versions.
+- **Grant the minimum world**: no sockets or filesystem unless needed, allow-list outbound hosts.
+- **Pre-compile and pool**: AOT compile at deploy time and use the pooling allocator for per-request instances.
+- **Enforce budgets**: fuel or epoch deadlines, memory caps and request timeouts for every guest.
+- **Keep binaries small**: `opt-level = "z"`, LTO, `wasm-opt`, and avoid heavy dependencies; size affects deploy and memory, not just startup.
+- **Sign and scan artifacts**: distribute components via OCI registries with Sigstore signatures, like container images.
+
+## Real-world examples
+
+<Callout type="example">
+
+- **Fastly Compute** creates a new Wasm instance for every request using Wasmtime, so tenant code never shares state between requests.
+- **Cloudflare Workers** run Rust and other languages compiled to Wasm inside V8 isolates, and Python Workers run CPython compiled to Wasm via Pyodide.
+- **Shopify Functions** run merchant discount and checkout logic as Wasm with strict instruction limits, inside Shopify's checkout path.
+- **Envoy and Istio** use proxy-wasm filters for custom auth, header rewriting and telemetry without rebuilding the proxy.
+- **Redpanda** runs data transforms as Wasm inside the broker; **SingleStore** and other databases run user-defined functions in Wasm.
+- **American Express** and others have spoken publicly about wasmCloud for internal platforms; **Akamai** announced its acquisition of Fermyon in late 2025 to run Spin across its edge.
+
+</Callout>
+
+<Timeline items={[
+  { when: '2017', title: 'MVP ships', detail: 'Wasm runs in all major browsers.' },
+  { when: '2019', title: 'Standard and WASI', detail: 'W3C Recommendation; WASI announced; Bytecode Alliance formed. “If WASM+WASI existed in 2008, we wouldn’t have needed to create Docker,” says Solomon Hykes.' },
+  { when: '2020–21', title: 'Edge and proxies', detail: 'Fastly Compute@Edge, proxy-wasm in Envoy and Istio, Cloudflare Workers Wasm support matures.' },
+  { when: '2022–23', title: 'Cloud native', detail: 'Docker+Wasm preview, containerd runwasi shims, Spin 1.0, wasmCloud joins CNCF.' },
+  { when: '2024', title: 'WASI 0.2', detail: 'Component model ships in Wasmtime and jco; SpinKube launches; wasmCloud moves to CNCF incubation.' },
+  { when: '2025–26', title: 'Wasm 3.0 and async', detail: 'Wasm 3.0 standardises GC, memory64, exception handling and tail calls; WASI 0.3 brings native async to runtimes.' },
+]} />
+
+## What's new
+
+<Callout type="trend">
+
+- **Wasm 3.0** (September 2025) made garbage collection, 64-bit memory, exception handling, tail calls and multiple memories standard, which helps Kotlin, Dart, Java and OCaml target Wasm efficiently.
+- **WASI 0.3** adds native async with `stream` and `future` types in WIT, so components can do concurrent I/O without manual polling; Wasmtime ships previews.
+- **Components everywhere**: JavaScript (jco, StarlingMonkey), Python (componentize-py), Go and C# toolchains now produce components directly.
+- **AI at the edge**: Wasm sandboxes run tool code for LLM agents and lightweight inference through host APIs such as wasi-nn and platform AI bindings.
+- **Kubernetes integration** via SpinKube and runwasi shims lets teams adopt Wasm workloads gradually on existing clusters.
+
+</Callout>
+
+## Comparison with related concepts
+
+| | Wasm on the server | Containers | V8 isolates | Firecracker microVMs |
+| --- | --- | --- | --- | --- |
+| Cold start | Microseconds | 100 ms to seconds | About 5 ms | About 125 ms |
+| Isolation | Language VM sandbox, capabilities | Kernel namespaces and cgroups | JS engine sandbox | Hardware virtualisation |
+| Artifact | `.wasm`, KB to MB, any CPU | OCI image, MB to GB, per arch | JS bundle | Full guest kernel and rootfs |
+| Languages | Rust, C/C++, Go, C#, JS/Python embedded | Anything | JS, TS, plus Wasm | Anything |
+| Best for | Edge functions, plugins, dense serverless | General services | JS edge logic | Serverless needing full Linux (Lambda) |
+
+## Analogy
+
+<Callout type="analogy">
+A container is a **furnished apartment**: you bring your own furniture (OS libraries) and it takes time to move in. A Wasm component is a **hotel desk you rent by the minute**: it is ready instantly, identical in every city, and you only get the keys to the drawers the receptionist hands you. When you leave, the desk is wiped clean for the next guest.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A tenant uploads a component that ends up in an infinite loop. How does a Wasmtime-based host typically stop it without killing the whole process?"
+  options={['The OS scheduler kills the host process', 'Wasm cannot express infinite loops', 'Fuel metering or epoch interruption traps the instance once its budget runs out', 'The loop eventually overflows linear memory and stops']}
+  answer={2}
+  explain="The runtime inserts checks that count work or watch a global epoch, and traps the guest when the limit is hit. Only that instance fails; other tenants keep running."
+/>
+
+<Quiz
+  q="Instances come from a pre-allocated memory pool. Tenant A just finished a request in slot 7. What must happen before tenant B gets slot 7?"
+  options={['Nothing, linear memory is read-only', 'The host recompiles the component for tenant B', 'Slot 7 is only reused by tenant A, never by others', 'The slot memory is reset (zeroed or remapped) so no data from A can leak to B']}
+  answer={3}
+  explain="Linear memory is the only state an instance has, so resetting it gives each request a clean sandbox. Pooling allocators do this cheaply with madvise or copy-on-write remapping."
+/>
+
+## Interview questions
+
+<QA q="Why can Wasm start so much faster than a container?">
+A container start includes pulling layers, setting up namespaces and cgroups, and booting a language runtime inside a full userland. A Wasm platform validates and AOT-compiles the module once at deploy time; per request it only maps a pre-allocated memory slot, links a few host functions and calls an export. With a pooling allocator in Wasmtime that is a few microseconds, which is why Fastly can afford a fresh instance per request.
+</QA>
+
+<QA q="What do WASI 0.2 and the component model add on top of core Wasm?">
+Core Wasm only exchanges numbers and has no standard way to talk to the outside world. The component model adds typed interfaces in WIT (strings, records, lists, results, resources) with a canonical ABI for copying values between components, so modules in different languages compose safely. WASI 0.2 defines standard worlds and interfaces on top of it, such as wasi:http, wasi:cli, wasi:sockets and wasi:filesystem, so the same component runs on Wasmtime, Spin, wasmCloud or other hosts.
+</QA>
+
+<QA q="How does the Wasm sandbox protect the host from untrusted code?">
+Each instance only accesses its own bounds-checked linear memory, cannot jump to arbitrary addresses or touch the call stack, and can only call functions it explicitly imports. WASI uses capabilities, so access to a directory, socket or outbound host must be granted. The runtime caps memory and interrupts runaway code with fuel or epochs. Remaining risks are runtime and compiler bugs and side channels such as Spectre, which hosts mitigate with process isolation, fuzzing and timer restrictions.
+</QA>
+
+<QA q="When would you choose Wasm over containers, and when not?">
+Choose Wasm for short, request-scoped logic at the edge, scale-to-zero functions where cold start matters, high-density multi-tenant hosting, and plugin systems running untrusted code inside a proxy, database or SaaS product. Choose containers for long-running services, heavy multithreading, GPU or native-library workloads, and anything that depends on a full Linux environment or mature debugging tools. Many platforms run both side by side on Kubernetes with runwasi.
+</QA>
+
+<QA q="How does proxy-wasm let you extend Envoy, and what are the trade-offs?">
+proxy-wasm is an ABI between a proxy and a Wasm filter: the proxy calls hooks such as on_http_request_headers, and the filter calls back to read and modify headers, bodies and metadata or make HTTP callouts. You can write filters in Rust, Go or C++, ship them as OCI images and attach them with Istio's WasmPlugin without rebuilding Envoy, and a crash stays inside the sandbox. Costs: extra latency from copying data across the boundary (usually tens of microseconds), less mature debugging, and a smaller API surface than native C++ filters.
+</QA>
+
+<QA q="What are the main limitations of server-side Wasm today?">
+Threads are limited, so CPU parallelism inside one instance is hard. Async I/O only becomes native with WASI 0.3. Languages with large runtimes (Python, JavaScript, Java) produce bigger binaries or need Wasm GC. Many native libraries do not compile to WASI, there is no general GPU access, and profiling and debugging tools are behind containers. Edge platforms also impose CPU time and memory limits per request.
+</QA>
+
+<QA q="How would you design a multi-tenant plugin system with Wasm?">
+Define the plugin contract in WIT: the exports the host calls and the minimal imports a plugin may use. Use Wasmtime or Extism as the host, AOT compile on upload, and run each call in a fresh or pooled instance with memory caps and fuel or epoch deadlines. Grant capabilities per tenant (allowed hosts, key-value namespace), sign and scan plugin artifacts, version the WIT interface, and emit per-plugin metrics and logs from the host so noisy or broken plugins can be throttled or disabled.
+</QA>
+
+<QA q="How do cold starts compare across Wasm, V8 isolates, microVMs and containers?">
+Pre-compiled Wasm instances start in microseconds. V8 isolates take a few milliseconds, and Cloudflare hides even that by starting the isolate during the TLS handshake. Firecracker microVMs boot in roughly 125 ms, with snapshotting reducing it further. Containers range from hundreds of milliseconds to seconds depending on image size and runtime initialisation. The trade-off runs the other way for compatibility: containers and microVMs run almost anything.
+</QA>
+
+<Callout type="key">
+Server and edge Wasm = **portable, capability-sandboxed components that start in microseconds**. WASI 0.2 and the component model give typed, language-neutral interfaces; Fastly, Cloudflare, Spin and wasmCloud run them at the edge and in Kubernetes, and proxy-wasm makes them the standard for proxy plugins. Use it for request-scoped, multi-tenant or untrusted code, and keep containers for long-running, threaded and GPU work.
+</Callout>

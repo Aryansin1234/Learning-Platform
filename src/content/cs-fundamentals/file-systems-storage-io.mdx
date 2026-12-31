@@ -1,0 +1,317 @@
+export const meta = {
+  title: 'File Systems & Storage I/O',
+  summary: 'What really happens between write() and durable bytes on disk: inodes, the page cache, fsync, write-ahead logs, and how HDDs, SSDs and NVMe differ.',
+  level: 'Intermediate',
+  tags: ['inode', 'page cache', 'fsync', 'WAL', 'NVMe', 'SSD', 'IOPS', 'O_DIRECT', 'ext4', 'XFS', 'ZFS'],
+  order: 6,
+};
+
+<Callout type="tldr">
+A successful `write()` usually only copies data into the kernel's **page cache**; it reaches the device later. Only **fsync** (or `O_DSYNC` / `O_DIRECT` with flushes) makes it durable. Databases build on this with a **write-ahead log**: append and fsync the log, then update data files lazily. Storage performance is three separate numbers, **IOPS, throughput and latency**, and NVMe SSDs are roughly 100 times better than spinning disks on random I/O.
+</Callout>
+
+## Definition
+
+A **file system** organises raw blocks on a storage device into files and directories, with metadata (owner, size, timestamps, block locations), crash consistency and caching. On Linux the **VFS** (virtual file system) layer gives every file system (ext4, XFS, Btrfs, ZFS, NFS, overlayfs) the same `open` / `read` / `write` / `fsync` interface.
+
+**Storage I/O** is the path from an application call down through the VFS, the page cache, the file system, the block layer and I/O scheduler, the device driver and finally the device's own controller and media.
+
+```mermaid
+%% The Linux storage stack, from your process to the flash cells
+flowchart TB
+  APP["Application: read, write, fsync, mmap"] --> VFS["VFS: common file API"]
+  VFS --> PC["Page cache (RAM)"]
+  VFS -.->|"O_DIRECT bypasses cache"| FS
+  PC --> FS["File system: ext4, XFS, Btrfs, ZFS"]
+  FS --> BL["Block layer + I/O scheduler (none, mq-deadline, BFQ, kyber)"]
+  BL --> DRV["Driver: NVMe, SCSI, virtio, EBS"]
+  DRV --> DEV["Device: controller, DRAM cache, FTL, NAND or platters"]
+```
+
+## Why it matters
+
+- **Durability.** "Committed" must mean the data survives power loss. Many data-loss bugs come from assuming `write()` or `close()` is durable, or from ignoring fsync errors.
+- **Latency.** A page cache hit is about a microsecond; an NVMe read is around 50–100 µs; a random HDD read about 5–10 ms. Whether your working set fits in cache changes latency by four orders of magnitude.
+- **Cost and capacity planning.** Cloud volumes are priced and throttled by IOPS and MB/s. Running out of either shows up as queueing and high `await`, not as an error.
+- **Database design.** B-trees, LSM trees, WALs, Kafka's append-only logs and compaction strategies are all shaped by how disks and file systems behave.
+
+## How it works
+
+### Inodes, directories and links
+
+Every file is an **inode**: a fixed-size record holding type, permissions, owner, size, timestamps, link count and pointers to data blocks (extents in ext4 and XFS). The file's **name is not in the inode**; a directory is just a file mapping names to inode numbers.
+
+- **Hard link**: another directory entry pointing to the same inode. Data is freed when the link count and open handle count reach zero.
+- **Symbolic link**: a small file containing a path.
+- **Running out of inodes**: millions of tiny files can exhaust inodes while `df -h` still shows free space. Check `df -i`. XFS allocates inodes dynamically; ext4 fixes the count at `mkfs` time.
+- **Deleted but open**: a process holding a deleted log file keeps its space allocated. `lsof +L1` finds them.
+
+```bash
+stat app.log                 # inode number, size, blocks, timestamps
+df -h /data && df -i /data   # space and inode usage
+ls -li                       # inode numbers in a directory
+lsof +L1                     # deleted files still held open
+```
+
+### The page cache and writeback
+
+Reads check the **page cache** first; misses read from the device (with readahead for sequential access). Writes copy into the cache, mark pages **dirty** and return. Background flusher threads write dirty pages back when:
+
+- They are older than `vm.dirty_expire_centisecs` (default 30 s), checked every 5 s.
+- Dirty memory exceeds `vm.dirty_background_ratio` (default 10% of available memory): background writeback starts.
+- Dirty memory exceeds `vm.dirty_ratio` (default 20%): **the writing process itself is blocked** until writeback catches up, a common cause of sudden write stalls on hosts with lots of RAM.
+
+### fsync and durability
+
+<Walkthrough
+  title="From write() to durable on NVMe"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Database', sub: 'commit txn 812', x: 10, y: 50, kind: 'service' },
+    { id: 'cache', label: 'Page cache', sub: 'RAM', x: 40, y: 16, kind: 'cache' },
+    { id: 'fs', label: 'ext4 + journal', sub: 'data=ordered', x: 40, y: 84, kind: 'worker' },
+    { id: 'ssd', label: 'NVMe SSD', sub: 'volatile write cache', x: 78, y: 50, kind: 'db' },
+  ]}
+  steps={[
+    { phase: 'Buffered write', from: 'app', to: 'cache', label: 'write(wal_fd, 8 KiB)', state: { cache: 'dirty 8 KiB' }, detail: 'The WAL record is copied into the page cache and marked dirty.' },
+    { from: 'cache', to: 'app', label: 'returns in ~2 µs', tone: 'warn', state: { app: 'written, not durable' }, detail: 'Success here only means “in RAM”. A power cut now loses the commit.' },
+    { phase: 'fdatasync', from: 'app', to: 'fs', label: 'fdatasync(wal_fd)', state: { app: 'waiting on fdatasync' }, detail: 'The database asks for durability before acknowledging the client.' },
+    { from: 'fs', to: 'ssd', label: 'write dirty data blocks', detail: 'The file system submits the dirty pages for this file to the block layer.' },
+    { from: 'fs', to: 'ssd', label: 'journal commit (if metadata)', state: { fs: 'journal committed' }, detail: 'If the file grew, size and block mapping changes go through the journal first, so a crash never exposes garbage.' },
+    { phase: 'Device flush', from: 'ssd', to: 'ssd', label: 'buffer in device DRAM', state: { ssd: 'in volatile DRAM' }, detail: 'The drive acknowledges into its own cache. Without a flush this is still volatile on consumer drives.' },
+    { from: 'fs', to: 'ssd', label: 'FLUSH / FUA', detail: 'A cache flush command forces the device to persist to NAND. Drives with power-loss protection make this cheap.' },
+    { from: 'ssd', to: 'fs', label: 'flush complete', tone: 'ok', state: { ssd: 'on NAND', cache: 'clean' }, detail: 'Data is now on non-volatile media.' },
+    { from: 'fs', to: 'app', label: 'fdatasync → 0 (~50–500 µs)', tone: 'ok', state: { app: 'COMMIT durable' }, detail: 'Only now can the database reply COMMIT to the client.' },
+  ]}
+/>
+
+Durability rules worth memorising:
+
+- **`fsync(fd)`** flushes file data and metadata; **`fdatasync(fd)`** skips metadata that is not needed to read the data back (like mtime), so it is cheaper.
+- **New files need a directory fsync** too, otherwise the file's directory entry may vanish after a crash.
+- **Atomic replace pattern**: write to `config.tmp`, fsync it, `rename()` over `config`, fsync the directory. `rename` is atomic on POSIX file systems.
+- **fsync errors are not retryable.** The 2018 "fsyncgate" showed that after a failed fsync Linux may drop the dirty pages and a later fsync can return success. PostgreSQL now panics and recovers from the WAL instead of retrying.
+- **`O_DSYNC`** makes every write behave like write plus fdatasync; **`O_DIRECT`** bypasses the page cache (aligned buffers required) but does **not** by itself guarantee durability without a flush or FUA.
+
+### Write-ahead logging
+
+```mermaid
+%% WAL turns random writes into one sequential append plus one fsync per commit (or per group)
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant D as Database
+  participant W as WAL file
+  participant T as Table and index files
+  C->>D: COMMIT
+  D->>W: append redo record (sequential)
+  D->>W: fsync (group commit batches many txns)
+  D-->>C: COMMIT OK
+  Note over D,T: Later, in the background
+  D->>T: checkpoint writes dirty pages (random)
+  D->>W: recycle WAL segments before checkpoint
+  Note over D,W: After a crash, replay WAL from last checkpoint
+```
+
+A WAL makes commits cheap and durable: one **sequential** append and fsync instead of many random page writes. **Group commit** amortises one fsync over dozens of concurrent transactions. The same idea appears as PostgreSQL's WAL, MySQL InnoDB's redo log, SQLite's WAL mode, RocksDB's WAL before memtables, etcd's raft log and Kafka's segment files. File systems use it internally too: ext4's **journal** and XFS's log are WALs for metadata.
+
+### Storage devices
+
+<Compare items={[
+  { title: 'HDD', tagline: 'Spinning platters, moving head', points: ['~100–200 random IOPS (7,200 rpm)', '~5–10 ms random latency from seek and rotation', '~200–280 MB/s sequential', 'Cheapest per TB: archives, backups, cold object storage'] },
+  { title: 'SATA SSD', tagline: 'NAND flash behind a legacy interface', points: ['~50k–100k random IOPS', '~100 µs read latency', 'Capped at ~550 MB/s by SATA III', 'Single queue of 32 commands (AHCI)'] },
+  { title: 'NVMe SSD', tagline: 'Flash on PCIe, built for parallelism', points: ['~1M+ random read IOPS per drive', '~10–80 µs read latency', '~7 GB/s (PCIe 4) to ~14 GB/s (PCIe 5)', 'Up to 64k queues × 64k commands'] },
+]} />
+
+Flash has quirks a file system and database must respect:
+
+- **Erase before write**: NAND is written in pages (~16 KiB) but erased in large blocks (several MB). The **flash translation layer (FTL)** remaps writes and runs garbage collection, causing **write amplification** and occasional latency spikes.
+- **Endurance** is rated in **DWPD** (drive writes per day) or TBW; enterprise drives handle 1–3 DWPD, read-optimised QLC drives far less.
+- **TRIM / discard** tells the drive which blocks are free so GC stays efficient (`fstrim.timer` on most distros).
+- **Power-loss protection** (capacitors) on enterprise drives lets them acknowledge flushes from DRAM safely, making fsync fast.
+
+### IOPS, throughput and latency
+
+They are linked by **throughput = IOPS × I/O size**, and by Little's Law: **IOPS = queue depth / latency**. A device with 100 µs latency at queue depth 1 gives 10,000 IOPS; to get 500,000 you need many I/Os in flight (queue depth 50 or more), which is why async I/O and parallelism matter on NVMe.
+
+| Workload | Dominant metric | Typical I/O size |
+| --- | --- | --- |
+| OLTP database (random reads, WAL fsync) | IOPS and fsync latency | 4–16 KiB |
+| Analytics scans, backups, Kafka | Throughput (MB/s) | 128 KiB–1 MiB |
+| Logging, WAL append | Sequential throughput and fsync latency | Small appends |
+| Container image pulls, ML checkpoints | Throughput | Large files |
+
+Cloud block storage adds its own limits: AWS **gp3** gives a baseline of 3,000 IOPS and 125 MB/s regardless of size, with more provisioned separately; **io2 Block Express** targets sub-millisecond latency and up to 256,000 IOPS per volume; local **instance-store NVMe** is far faster but disappears when the instance stops.
+
+```bash
+iostat -xz 1        # r/s, w/s, rMB/s, wMB/s, r_await, w_await, aqu-sz, %util per device
+fio --name=randread --rw=randread --bs=4k --iodepth=64 --direct=1 \
+    --ioengine=io_uring --size=4G --runtime=30 --filename=/data/fio.test
+fio --name=fsync --rw=write --bs=8k --fdatasync=1 --size=256M --filename=/data/wal.test
+```
+
+`%util` near 100% is meaningful for HDDs but misleading for NVMe, which serves many requests in parallel; watch `await` and queue size instead.
+
+### File systems compared
+
+| File system | Strengths | Watch out | Typical use |
+| --- | --- | --- | --- |
+| ext4 | Mature, simple, fast fsck, journal (`data=ordered` default) | Fixed inode count, max 16 TiB per file | General Linux default (Debian, Ubuntu) |
+| XFS | Parallel I/O, large files and volumes, dynamic inodes | Cannot shrink | RHEL default, databases, big data |
+| Btrfs | Copy-on-write, snapshots, checksums, compression | RAID 5/6 still not recommended | Fedora and SUSE default, desktops, snapshots |
+| ZFS | End-to-end checksums, snapshots, RAID-Z, ARC cache | RAM hungry, out-of-tree on Linux | NAS, backups, data integrity |
+| tmpfs | RAM-backed, fastest | Lost on reboot, counts as memory | `/tmp`, `/dev/shm`, scratch |
+| overlayfs | Layered union mounts | Copy-up cost on first write | Container image layers |
+
+## Key concepts
+
+<Terms items={[
+  { term: 'Inode', def: 'On-disk record for a file’s metadata and block pointers. Names live in directories, not inodes.' },
+  { term: 'Page cache', def: 'Kernel RAM cache of file contents. Serves reads and absorbs writes as dirty pages.' },
+  { term: 'Dirty page', def: 'Cached page modified in RAM but not yet written to the device.' },
+  { term: 'fsync', def: 'System call that blocks until a file’s data and metadata are on stable storage.' },
+  { term: 'Journal', def: 'File system write-ahead log for metadata (and optionally data) to stay consistent after a crash.' },
+  { term: 'Direct I/O', def: '`O_DIRECT`: transfers between user buffers and the device, skipping the page cache.' },
+  { term: 'FTL', def: 'Flash translation layer: SSD firmware that maps logical blocks to NAND pages and runs garbage collection.' },
+  { term: 'Write amplification', def: 'Bytes physically written divided by bytes the host asked to write. Hurts SSD life and latency.' },
+  { term: 'Queue depth', def: 'Number of outstanding I/O requests. NVMe needs high queue depth to reach peak IOPS.' },
+  { term: 'Copy-on-write FS', def: 'Never overwrites in place; writes new blocks and updates pointers (ZFS, Btrfs). Enables cheap snapshots.' },
+]} />
+
+<KeyNumbers items={[
+  { value: '~1 µs', label: 'Page cache hit' },
+  { value: '~10–80 µs', label: 'NVMe random read' },
+  { value: '~5–10 ms', label: 'HDD random read' },
+  { value: '~1M', label: 'Random 4 KiB IOPS from one modern NVMe drive' },
+  { value: '30 s', label: 'Default age before dirty pages are written back' },
+  { value: '3,000', label: 'Baseline IOPS of an AWS gp3 volume' },
+]} />
+
+## Advantages & trade-offs
+
+<ProsCons
+  pros={[
+    'Page cache makes repeated reads and small writes extremely fast for free',
+    'Journaling and copy-on-write file systems recover cleanly after crashes',
+    'WAL turns random writes into sequential appends with one fsync per group',
+    'NVMe parallelism delivers millions of IOPS for well-designed async engines',
+  ]}
+  cons={[
+    'Buffered writes hide durability: data can be lost until fsync',
+    'fsync is slow on drives without power-loss protection and can stall under writeback',
+    'Page cache competes with application memory and counts toward container limits',
+    'Flash GC, write amplification and noisy neighbours cause latency spikes',
+  ]}
+/>
+
+## Best practices
+
+- **fsync what you acknowledge**, including the directory for new or renamed files, and treat fsync errors as fatal.
+- **Use the atomic rename pattern** for config and state files.
+- **Batch fsyncs** with group commit; do not fsync per log line.
+- **Match the tool to the pattern**: `O_DIRECT` for databases with their own cache (InnoDB, ScyllaDB), the page cache for everything else.
+- **Pick XFS or ext4** for databases unless you need ZFS/Btrfs features; mount with `noatime` and keep the default I/O scheduler `none` for NVMe.
+- **Monitor `await`, queue size and fsync latency**, not just `%util`. Alert on volume IOPS and throughput credits in the cloud.
+- **Benchmark with `fio`** using your real block size, queue depth and sync pattern before choosing a volume type.
+- **Keep TRIM enabled** and leave free space on SSDs to reduce write amplification.
+
+## Real-world examples
+
+<Callout type="example">
+- **PostgreSQL** writes WAL with group commit, relies on the OS page cache for data files, and changed its fsync error handling after fsyncgate in 2018.
+- **Kafka** writes append-only segment files into the page cache and serves consumers with `sendfile` zero-copy; it relies on replication rather than per-message fsync for durability.
+- **SQLite** in WAL mode lets readers and a writer work concurrently and is used in billions of devices.
+- **etcd** is famously sensitive to fsync latency: slow disks cause leader elections in Kubernetes control planes, so its docs recommend dedicated SSDs and monitoring `wal_fsync_duration_seconds`.
+- **Netflix, Meta and others** use NVMe instance storage for caches and databases (Cassandra, ScyllaDB, RocksDB) where replication covers instance loss.
+</Callout>
+
+## What's new
+
+<Timeline items={[
+  { when: '2008', title: 'ext4 stable', detail: 'Extents and delayed allocation replace ext3.' },
+  { when: '2011', title: 'NVMe 1.0', detail: 'A storage protocol designed for flash and PCIe parallelism.' },
+  { when: '2018', title: 'fsyncgate', detail: 'PostgreSQL discovers fsync error semantics on Linux; databases change error handling.' },
+  { when: '2021–24', title: 'PCIe 5 and ZNS', detail: 'PCIe 5 NVMe reaches ~14 GB/s; zoned namespaces let hosts manage flash placement.' },
+  { when: '2025', title: 'Async I/O in databases', detail: 'PostgreSQL 18 ships io_uring based async I/O; bcachefs is dropped from the mainline kernel.' },
+]} />
+
+<Callout type="trend">
+- **Flexible Data Placement (FDP)** in NVMe lets hosts hint which writes belong together, cutting write amplification; Meta and Google are early adopters.
+- **Object storage as the primary store**: Kafka-compatible systems (WarpStream, Confluent Freight, AutoMQ) and databases like Neon and turbopuffer put data on S3 and use local NVMe only as cache.
+- **Disaggregated storage over NVMe-oF** (TCP or RDMA) gives near-local latency to remote flash pools.
+- **Huge QLC drives** (60–120+ TB) change the economics of capacity storage for AI datasets.
+</Callout>
+
+## Comparison with related concepts
+
+<Compare items={[
+  { title: 'Block storage', tagline: 'A raw disk you format', points: ['EBS, Persistent Disk, local NVMe', 'Lowest latency, one writer at a time', 'You choose the file system', 'Databases, VM boot disks'] },
+  { title: 'File storage', tagline: 'Shared POSIX file system', points: ['NFS, EFS, Azure Files, CephFS', 'Many clients mount at once', 'Higher latency, weaker fsync semantics', 'Shared content, legacy apps'] },
+  { title: 'Object storage', tagline: 'Whole objects over HTTP', points: ['S3, GCS, Azure Blob', 'Practically unlimited, very durable', 'No in-place updates, 10–100 ms latency', 'Data lakes, backups, media'] },
+]} />
+
+## Analogy
+
+<Callout type="analogy">
+The page cache is the **notepad on your desk**: writing there is instant, but if the office floods before you copy it into the **ledger in the safe** (the disk), it is gone. `fsync` is walking to the safe and writing it in ink. A **write-ahead log** is a numbered receipt book you always write in first, in order, so even if the main ledger is half updated when the lights go out you can replay the receipts and fix it.
+</Callout>
+
+## Check yourself
+
+<Quiz
+  q="A program creates a new file, writes it, calls fsync on the file descriptor and returns. Power fails a second later and after reboot the file does not exist. What was missing?"
+  options={['The data should have been written with O_DIRECT', 'An fsync on the parent directory, so the new directory entry is durable', 'A second fsync on the file', 'Mounting ext4 with data=writeback']}
+  answer={1}
+  explain="fsync on the file persists its data and inode, but the name lives in the directory. New or renamed files need the directory fsynced too."
+/>
+
+<Quiz
+  q="A single thread issues 4 KiB random reads one at a time (queue depth 1) to an NVMe SSD with about 100 µs read latency. Roughly what IOPS will it see?"
+  options={['About 100', 'About 1,000', 'About 10,000', 'About 1,000,000']}
+  answer={2}
+  explain="At queue depth 1, IOPS is simply 1 / latency: 1 / 100 µs = 10,000. Reaching the drive’s rated hundreds of thousands of IOPS needs many requests in flight."
+/>
+
+## Interview questions
+
+<QA q="When write() returns successfully, is the data safe on disk?">
+No. With buffered I/O, `write()` copies data into the page cache and marks pages dirty; the kernel writes them back seconds later. A crash or power loss before then loses the data. To make it durable call `fsync` or `fdatasync` (or open with `O_DSYNC`), and for new files also fsync the parent directory. Even `O_DIRECT` needs a flush or FUA to get past the drive's volatile cache.
+</QA>
+
+<QA q="Why do databases use a write-ahead log?">
+Updating B-tree pages in place means many random writes per transaction, and a crash midway can leave pages inconsistent. A WAL records the change first as a **sequential append**, fsyncs it (batched across transactions with group commit), and acknowledges the commit. Data pages are written lazily at checkpoints. After a crash, the database replays the WAL from the last checkpoint. You get durability with one sequential write and atomicity across many pages. The WAL also feeds replication and point-in-time recovery.
+</QA>
+
+<QA q="What is the difference between IOPS, throughput and latency?">
+**IOPS** is operations per second, **throughput** is bytes per second (IOPS × I/O size), and **latency** is the time for one operation. Small random I/O is IOPS-bound (databases), large sequential I/O is throughput-bound (backups, analytics). They are linked by Little's Law: IOPS ≈ queue depth / latency. A volume can have plenty of throughput but poor IOPS, or fast single-I/O latency but low total IOPS at queue depth 1.
+</QA>
+
+<QA q="When would you use O_DIRECT?">
+When the application manages its own cache and the page cache would just double-buffer data and add unpredictable writeback: databases like InnoDB (`innodb_flush_method=O_DIRECT`), ScyllaDB, and some storage engines. It requires aligned buffers and offsets, removes readahead and write absorption, and still needs fsync or `O_DSYNC` for durability. For most applications, buffered I/O plus fsync is simpler and faster.
+</QA>
+
+<QA q="Why is fsync so expensive and how do systems reduce its cost?">
+fsync waits for the device to persist data, possibly including journal commits and a full cache flush. On drives without power-loss protection that means waiting for NAND programming, from hundreds of microseconds to milliseconds; on HDDs at least one rotation. Systems reduce cost with **group commit** (one fsync for many transactions), `fdatasync` to skip metadata, preallocating WAL files so their size does not change, separating the WAL onto a fast device, and enterprise SSDs whose capacitors let them acknowledge flushes quickly.
+</QA>
+
+<QA q="How do NVMe SSDs differ from HDDs, and how does that change system design?">
+HDDs have millisecond seeks and about 150 random IOPS, so designs avoid random I/O (sequential logs, large pages, LSM trees). NVMe drives have tens of microseconds latency, a million IOPS and deep parallel queues, so the bottleneck moves to the CPU and software stack: syscalls, locks, interrupts. Modern engines use async I/O (io_uring), thread-per-core designs and high queue depths, and B-trees are competitive again for random workloads. Flash quirks still matter: write amplification, GC pauses and endurance.
+</QA>
+
+<QA q="A host has free disk space but you get 'No space left on device'. What could cause it?">
+
+- **Inode exhaustion** from millions of small files: check `df -i`.
+- **Deleted but still open files** holding space: `lsof +L1`, then restart or truncate via `/proc/PID/fd`.
+- **Reserved blocks** on ext4 (5% for root by default).
+- **Quota limits** for a user, project or container volume.
+- **A different mount** than you think, such as an overlay filesystem or a tmpfs.
+
+</QA>
+
+<QA q="What is the safest way to update a configuration file atomically?">
+Write the new contents to a temporary file in the **same directory**, `fsync` it, `rename()` it over the original (atomic on POSIX file systems, so readers see either old or new), then `fsync` the directory so the rename itself is durable. Never truncate and rewrite in place; a crash midway leaves an empty or partial file.
+</QA>
+
+<Callout type="key">
+`write()` means **in RAM**; `fsync` means **on disk**. Databases get durable, fast commits from a **write-ahead log** plus group commit. Size storage by **IOPS, throughput and latency** separately, remember NVMe is about 100× an HDD on random I/O, and know the classic traps: dirty page stalls, inode exhaustion, fsync errors and deleted-but-open files.
+</Callout>

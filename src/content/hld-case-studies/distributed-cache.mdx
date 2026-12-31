@@ -331,14 +331,14 @@ The write path with CDC invalidation, step by step:
     { id: 'reader', label: 'Product page', sub: 'reader', x: 90, y: 80, kind: 'service' },
   ]}
   steps={[
-    { from: 'svc', to: 'db', label: 'UPDATE product 9 price', detail: 'The writer commits to the database only. It does not have to remember to touch the cache, which removes a whole class of bugs.' },
+    { phase: 'Write', from: 'svc', to: 'db', label: 'UPDATE product 9 price', state: { db: 'product 9 v13' }, detail: 'The writer commits to the database only. It does not have to remember to touch the cache, which removes a whole class of bugs.' },
     { from: 'db', to: 'cdc', label: 'binlog row change', detail: 'The CDC consumer tails the replication log and sees the committed row change, including its new version number.' },
-    { from: 'cdc', to: 'q', label: 'invalidate product:9 v13', detail: 'It maps the row to the cache keys that depend on it and publishes invalidation messages. The queue gives retries and ordering per key.' },
+    { phase: 'Invalidate', from: 'cdc', to: 'q', label: 'invalidate product:9 v13', state: { q: 'pending: product:9' }, detail: 'It maps the row to the cache keys that depend on it and publishes invalidation messages. The queue gives retries and ordering per key.' },
     { from: 'q', to: 'proxy', label: 'delete product:9', detail: 'An invalidator consumes the message and sends a delete. Sending to every region is just more consumers on the same topic.' },
-    { from: 'proxy', to: 'shard', label: 'DEL product:9', tone: 'ok', detail: 'The shard deletes the key and invalidates any outstanding lease, so a slow reader cannot write the old value back.' },
-    { from: 'reader', to: 'shard', label: 'GET product:9 (miss)', tone: 'warn', detail: 'The next reader misses. Only one gets a lease; others wait a few milliseconds or receive the stale value if stale-while-revalidate is on.' },
+    { from: 'proxy', to: 'shard', label: 'DEL product:9', tone: 'ok', state: { q: null, shard: 'product:9 deleted' }, detail: 'The shard deletes the key and invalidates any outstanding lease, so a slow reader cannot write the old value back.' },
+    { phase: 'Repopulate', from: 'reader', to: 'shard', label: 'GET product:9 (miss)', tone: 'warn', state: { shard: 'lease → reader' }, detail: 'The next reader misses. Only one gets a lease; others wait a few milliseconds or receive the stale value if stale-while-revalidate is on.' },
     { from: 'reader', to: 'db', label: 'SELECT product 9', detail: 'The lease holder reads the fresh row, version 13.' },
-    { from: 'reader', to: 'shard', label: 'SET product:9 v13 with lease', tone: 'ok', detail: 'The value is stored with a jittered TTL. Every later reader is a hit until the next change.' },
+    { from: 'reader', to: 'shard', label: 'SET product:9 v13 with lease', tone: 'ok', state: { shard: 'product:9 v13' }, detail: 'The value is stored with a jittered TTL. Every later reader is a hit until the next change.' },
   ]}
 />
 
@@ -414,6 +414,22 @@ The write path with CDC invalidation, step by step:
 <Callout type="analogy">
 A **company of reference librarians** each keeping photocopies of popular pages at their desks. The archive (database) is slow and authoritative. The front desk (proxy) knows which librarian holds which pages. When an archive page changes, a clerk reading the change log (CDC) runs round telling the right librarian to throw away the old copy. If a page suddenly becomes famous, every desk in the building makes its own copy (local cache) rather than queueing at one librarian.
 </Callout>
+
+## Check yourself
+
+<Quiz
+  q="Why does the CDC invalidator send DEL product:9 instead of SET product:9 with the new row?"
+  options={['DEL is faster than SET on Redis', 'SET would bypass the cache proxy', 'A delete is idempotent and safe if messages are retried or reordered, while a late SET could write an older version back', 'The cache cannot store database rows']}
+  answer={2}
+  explain="Deleting lets the next reader fetch the current row from the source of truth. Combined with leases, a slow writer cannot resurrect stale data."
+/>
+
+<Quiz
+  q="The hot working set is 2 TB, each node gives 64 GB of usable memory, and every primary has one replica. How many cache nodes do you need before headroom?"
+  options={['16', '32', '128', '64']}
+  answer={3}
+  explain="2 TB / 64 GB is 32 primaries, and one replica each doubles it to 64. Add headroom for fragmentation and growth before ordering hardware."
+/>
 
 ## Interview questions
 
