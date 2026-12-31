@@ -112,7 +112,19 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
   const [speed, setSpeed] = useState(1);
   const [showAll, setShowAll] = useState(false);
   const rootRef = useRef(null);
+  const listRef = useRef(null);
   const H = height;
+
+  // keep the current step visible inside the scrolling list (without moving the page)
+  useEffect(() => {
+    const list = listRef.current;
+    const row = list?.children[i];
+    if (!showAll || !row) return;
+    const top = row.offsetTop - list.offsetTop;
+    if (top < list.scrollTop + 8 || top + row.offsetHeight > list.scrollTop + list.clientHeight - 8) {
+      list.scrollTo({ top: top - list.clientHeight / 3, behavior: 'smooth' });
+    }
+  }, [i, showAll]);
 
   const pos = useMemo(() => Object.fromEntries(nodes.map((n) => [n.id, [(n.x / 100) * W, (n.y / 100) * H]])), [nodes, H]);
   const byId = useMemo(() => Object.fromEntries(nodes.map((n) => [n.id, n])), [nodes]);
@@ -326,13 +338,15 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
         </button>
       </div>
 
-      <ol className={`wt-list ${showAll ? 'is-open' : ''}`}>
+      <div className={`wt-list-wrap ${showAll ? 'is-open' : ''}`} aria-hidden={!showAll}>
+      <div className="wt-list-clip">
+      <ol className="wt-list" ref={listRef}>
         {steps.map((s, idx) => {
           const from = byId[s.from]?.label || s.from;
           const to = byId[s.to]?.label || s.to;
           return (
             <li key={idx} className={`${idx === i ? 'is-on' : ''} tone-${s.tone || 'none'}`}>
-              <button onClick={() => go(idx)}>
+              <button onClick={() => go(idx)} tabIndex={showAll ? 0 : -1}>
                 <span className="wt-list-num mono">{idx + 1}</span>
                 <span className="wt-list-main">
                   <span className="wt-list-route">{s.from === s.to ? from : `${from} → ${to}`}</span>
@@ -344,6 +358,8 @@ export default function Walkthrough({ title = 'Step-by-step flow', nodes = [], s
           );
         })}
       </ol>
+      </div>
+      </div>
       {caption && <figcaption>{caption}</figcaption>}
     </figure>
   );

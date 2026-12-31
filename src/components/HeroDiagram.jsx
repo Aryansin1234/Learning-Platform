@@ -172,6 +172,7 @@ export default function HeroDiagram() {
     let spawnAcc = 0;
     let hudAcc = 0;
     let visible = true;
+    let warmup = 0;
 
     const io = new IntersectionObserver(([e]) => {
       visible = e.isIntersecting;
@@ -247,6 +248,10 @@ export default function HeroDiagram() {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       if (!visible || !playingRef.current || reduce) return;
+      // let the map assemble before traffic starts
+      if (!document.documentElement.classList.contains('app-ready')) return;
+      if (!warmup) warmup = now + 1250;
+      if (now < warmup) return;
 
       spawnAcc += dt;
       const every = scenarioRef.current === 'all' ? 0.2 : 0.62;
@@ -412,7 +417,7 @@ export default function HeroDiagram() {
             const on = activeEdges?.has(k);
             return (
               <g key={k} className={`lm-edge ${activeEdges ? (on ? 'is-on' : 'is-dim') : ''}`} style={on ? { '--ec': active.color } : undefined}>
-                <path d={GEO[k].d} className="lm-edge-base" />
+                <path d={GEO[k].d} className="lm-edge-base" pathLength="1" style={{ '--i': EDGES.findIndex(([x, y]) => `${x}-${y}` === k) }} />
                 <path d={GEO[k].d} className="lm-edge-flow" />
               </g>
             );
@@ -437,7 +442,7 @@ export default function HeroDiagram() {
                 key={id}
                 ref={(el) => (nodeRefs.current[id] = el)}
                 className={`lm-node ${dim ? 'is-dim' : ''} ${hover === id ? 'is-hover' : ''}`}
-                style={{ '--kc': n.c }}
+                style={{ '--kc': n.c, '--i': Object.keys(NODES).indexOf(id), '--ox': `${n.x}px`, '--oy': `${n.y}px` }}
                 onMouseEnter={() => setHover(id)}
                 onMouseLeave={() => setHover((h) => (h === id ? null : h))}
                 onFocus={() => setHover(id)}

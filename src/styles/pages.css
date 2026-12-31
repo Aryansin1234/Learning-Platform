@@ -2540,3 +2540,105 @@
     animation: none;
   }
 }
+
+/* ===== Hero entrance ===== */
+html:not(.app-ready) .hero,
+html:not(.app-ready) .hero * {
+  animation-play-state: paused !important;
+}
+.hero-kicker {
+  animation: he-up 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) 0.05s backwards;
+}
+.hero h1 .hw {
+  display: inline-block;
+  white-space: pre;
+  animation: he-word 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+  animation-delay: calc(0.14s + var(--i) * 0.055s);
+}
+.hero .lede {
+  animation: he-up 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) 0.55s backwards;
+}
+.hero-actions {
+  animation: he-up 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) 0.68s backwards;
+}
+.hero-proof {
+  animation: he-up 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) 0.8s backwards;
+}
+.hero-art {
+  animation: he-map 0.9s cubic-bezier(0.2, 0.8, 0.2, 1) 0.25s backwards;
+}
+@keyframes he-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+}
+@keyframes he-word {
+  from {
+    opacity: 0;
+    transform: translateY(0.45em) rotate(2deg);
+    filter: blur(6px);
+  }
+}
+@keyframes he-map {
+  from {
+    opacity: 0;
+    transform: translateY(24px) scale(0.97);
+  }
+}
+
+/* live map assembles: zones fade, nodes pop in, wires draw, then traffic starts */
+.hero-map .lm-zones {
+  animation: he-fade 0.6s ease 0.55s backwards;
+}
+.hero-map .lm-node {
+  animation: he-node 0.55s cubic-bezier(0.3, 1.4, 0.5, 1) backwards;
+  animation-delay: calc(0.55s + var(--i) * 0.07s);
+  transform-box: view-box;
+  transform-origin: var(--ox) var(--oy);
+}
+.hero-map .lm-edge-base {
+  stroke-dasharray: 1;
+  animation: he-draw 0.7s cubic-bezier(0.6, 0, 0.3, 1) backwards;
+  animation-delay: calc(0.85s + var(--i) * 0.06s);
+}
+.hero-map .lm-edge-flow {
+  animation: lm-flow 0.9s linear infinite, he-fade 0.5s ease 1.6s backwards;
+}
+.hero-map .lm-head,
+.hero-map .lm-scenarios,
+.hero-map .lm-story {
+  animation: he-fade 0.5s ease 0.6s backwards;
+}
+@keyframes he-fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes he-node {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+@keyframes he-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hero-kicker,
+  .hero h1 .hw,
+  .hero .lede,
+  .hero-actions,
+  .hero-proof,
+  .hero-art,
+  .hero-map .lm-zones,
+  .hero-map .lm-node,
+  .hero-map .lm-edge-base,
+  .hero-map .lm-head,
+  .hero-map .lm-scenarios,
+  .hero-map .lm-story {
+    animation: none !important;
+  }
+}

@@ -35,6 +35,29 @@ function useLibraryStats() {
   return stats;
 }
 
+// Counts up once, after the boot screen has gone, so the numbers feel live.
+function CountUp({ value, ms = 1100 }) {
+  const [n, setN] = useState(() => (window.matchMedia('(prefers-reduced-motion: reduce)').matches ? value : 0));
+  useEffect(() => {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return setN(value);
+    let raf = 0;
+    let t0 = 0;
+    const run = (now) => {
+      if (!document.documentElement.classList.contains('app-ready')) {
+        raf = requestAnimationFrame(run);
+        return;
+      }
+      t0 ||= now + 650;
+      const t = Math.min(1, Math.max(0, (now - t0) / ms));
+      setN(Math.round(value * (1 - (1 - t) ** 3)));
+      if (t < 1) raf = requestAnimationFrame(run);
+    };
+    raf = requestAnimationFrame(run);
+    return () => cancelAnimationFrame(raf);
+  }, [value, ms]);
+  return n;
+}
+
 const NUM_WORDS = ['Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen'];
 
 export default function Home() {
@@ -59,7 +82,13 @@ export default function Home() {
           <span className="hero-kicker">
             <i /> Free notebook for system design, AI agents, HLD and LLD
           </span>
-          <h1>Learn system design by watching it run</h1>
+          <h1 aria-label="Learn system design by watching it run">
+            {'Learn system design by watching it run'.split(' ').map((w, i) => (
+              <span key={i} className="hw" style={{ '--i': i }} aria-hidden="true">
+                {w}{' '}
+              </span>
+            ))}
+          </h1>
           <p className="lede">
             Every topic comes with a request you can follow hop by hop, a simulator you can break, and the follow-up questions interviewers actually ask. No account, works
             offline.
@@ -75,19 +104,19 @@ export default function Home() {
           <dl className="hero-proof">
             <div>
               <dt>Topics</dt>
-              <dd>{topics.length}</dd>
+              <dd><CountUp value={topics.length} /></dd>
             </div>
             <div>
               <dt>Walkthroughs</dt>
-              <dd>{stats ? stats.walkthroughs : '…'}</dd>
+              <dd>{stats ? <CountUp value={stats.walkthroughs} /> : '…'}</dd>
             </div>
             <div>
               <dt>Diagrams</dt>
-              <dd>{stats ? stats.diagrams : '…'}</dd>
+              <dd>{stats ? <CountUp value={stats.diagrams} /> : '…'}</dd>
             </div>
             <div>
               <dt>Questions</dt>
-              <dd>{stats ? stats.cards.length : '…'}</dd>
+              <dd>{stats ? <CountUp value={stats.cards.length} /> : '…'}</dd>
             </div>
           </dl>
         </div>

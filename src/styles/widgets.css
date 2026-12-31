@@ -1347,3 +1347,88 @@
 .widget-kicker {
   display: block;
 }
+
+/* ===== All steps: compact panel that slides open and scrolls inside itself ===== */
+.wt-list-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.34s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.25s ease;
+}
+.wt-list-wrap.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.wt-list-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+.wt-list-clip > .wt-list {
+  display: grid;
+  gap: 1px;
+  max-height: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  margin: 0 var(--s5) var(--s4) !important;
+  padding: 6px !important;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.wt-list-clip > .wt-list button {
+  grid-template-columns: 24px minmax(0, 1fr);
+  padding: 6px 8px;
+}
+.wt-list-clip > .wt-list .wt-list-main {
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
+  row-gap: 1px;
+  align-items: baseline;
+}
+.wt-list-clip > .wt-list .wt-list-route {
+  grid-column: 1 / -1;
+  font-size: 0.78em;
+}
+.wt-list-clip > .wt-list code {
+  font-size: 0.85em;
+}
+/* one-line details; the current step shows its full text */
+.wt-list-clip > .wt-list .wt-list-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+.wt-list-clip > .wt-list li.is-on .wt-list-detail {
+  white-space: normal;
+  color: var(--ink-2);
+}
+@media (max-width: 640px) {
+  .wt-list-clip > .wt-list {
+    margin: 0 var(--s3) var(--s3) !important;
+    max-height: 260px;
+  }
+  .wt-list-clip > .wt-list .wt-list-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wt-list-wrap {
+    transition: none;
+  }
+}
+@media print {
+  .wt-list-wrap {
+    grid-template-rows: 1fr !important;
+    opacity: 1 !important;
+  }
+  .wt-list-clip > .wt-list {
+    max-height: none;
+    overflow: visible;
+  }
+  .wt-list-clip > .wt-list .wt-list-detail {
+    white-space: normal;
+  }
+}
