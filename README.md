@@ -3,7 +3,7 @@
 An interactive, offline-first notebook for **system design, AI and agentic systems, HLD, LLD, deployment and interview prep**.
 Every topic comes with diagrams, a step-by-step request walkthrough you can play, comparison tables and the follow-up questions interviewers actually ask.
 
-**Live site:** https://systems-notebooks.vercel.app/
+**Live site:** https://aryansin1234.github.io/Learning-Platform/
 
 ## What is inside
 
@@ -61,7 +61,7 @@ See [CONTENT_GUIDE.md](CONTENT_GUIDE.md) for the frontmatter, the components you
 
 ## Deployment
 
-The main site is on **Vercel**, connected to this repo: every push to `main` redeploys automatically.
+Every push to `main` builds the site and publishes it to **GitHub Pages** through `.github/workflows/deploy.yml` (Settings > Pages > Source: **GitHub Actions**).
 
 Alternatives included in the repo:
 
