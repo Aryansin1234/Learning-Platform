@@ -2741,7 +2741,7 @@ body::before {
   /* full panel keeps its width while the column grows, so it is revealed, not re-wrapped */
   .sidebar:not(.is-rail) > * {
     min-width: calc(var(--sidebar-w) - 2 * var(--s4) - 1px);
-    animation: side-in 0.34s cubic-bezier(0.32, 0.72, 0, 1) both;
+    animation: side-in 0.34s cubic-bezier(0.32, 0.72, 0, 1) backwards;
   }
   .sidebar:not(.is-rail) > :nth-child(2) {
     animation-delay: 0.03s;
@@ -2758,8 +2758,9 @@ body::before {
   .sidebar.is-rail .rail-toggle {
     margin-left: 9px;
   }
+  /* backwards, not both: a leftover transform would trap the fixed flyout inside the rail */
   .sidebar.is-rail .rail-item {
-    animation: rail-in 0.3s cubic-bezier(0.32, 0.72, 0, 1) both;
+    animation: rail-in 0.3s cubic-bezier(0.32, 0.72, 0, 1) backwards;
   }
   .sidebar.is-rail .rail-item:nth-child(n + 4) {
     animation-delay: 0.03s;

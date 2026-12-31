@@ -10,7 +10,7 @@
   --sal: env(safe-area-inset-left, 0px);
   --topbar-h: calc(80px + var(--sat)); /* bar + its floating margins + notch */
   --sidebar-w: 272px;
-  --toc-w: 220px;
+  --toc-w: 252px;
   --content-w: 760px;
   --radius: 12px;
   --radius-sm: 8px;

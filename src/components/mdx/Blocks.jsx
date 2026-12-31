@@ -28,14 +28,44 @@ function inline(text) {
     .map((part, i) => (part.startsWith('`') && part.endsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : part));
 }
 
+// Animated <details>: clicks slide the answer open and closed; anything that sets
+// `open` directly (print, deep links, search) still works because open = fully shown.
+const QA_MS = 320;
+const reduceMotion = () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function toggleQa(e) {
+  const d = e.currentTarget.parentElement;
+  if (reduceMotion()) return;
+  e.preventDefault();
+  clearTimeout(d._qaT);
+  if (!d.open || d.classList.contains('is-closing')) {
+    d.classList.remove('is-closing');
+    d.classList.add('is-pre');
+    d.open = true;
+    void d.offsetHeight;
+    d.classList.remove('is-pre');
+  } else {
+    d.classList.add('is-closing');
+    d._qaT = setTimeout(() => {
+      d.open = false;
+      d.classList.remove('is-closing');
+    }, QA_MS);
+  }
+}
+
 export function QA({ q, children }) {
   return (
     <details className="qa" id={slugify(q)}>
-      <summary>
+      <summary onClick={toggleQa}>
         <span className="qa-num" aria-hidden="true" />
         <span className="qa-q">{inline(q)}</span>
+        <span className="qa-toggle" aria-hidden="true" />
       </summary>
-      <div className="qa-body">{children}</div>
+      <div className="qa-wrap">
+        <div className="qa-clip">
+          <div className="qa-body">{children}</div>
+        </div>
+      </div>
     </details>
   );
 }
