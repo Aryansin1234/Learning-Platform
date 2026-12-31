@@ -3,7 +3,7 @@
 An interactive, offline-first notebook for **system design, AI and agentic systems, HLD, LLD, deployment and interview prep**.
 Every topic comes with diagrams, a step-by-step request walkthrough you can play, comparison tables and the follow-up questions interviewers actually ask.
 
-**Live site:** https://aryansin1234.github.io/Learning-Platform/
+**Live site:** https://aryansin1234.github.io/systems-notebook/
 
 ## What is inside
 
