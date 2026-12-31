@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { NODE_GLYPHS } from './glyphs.jsx';
 import { topicHref, topics } from '../lib/catalog.js';
@@ -136,6 +136,8 @@ export default function HeroDiagram() {
   const packetRefs = useRef([]);
   const nodeRefs = useRef({});
   const hudRefs = useRef({});
+  const logRef = useRef(null);
+  const stageRef = useRef(null);
   const scenarioRef = useRef(scenario);
   scenarioRef.current = scenario;
   const playingRef = useRef(playing);
@@ -158,6 +160,13 @@ export default function HeroDiagram() {
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const packets = Array.from({ length: POOL }, () => ({ live: false }));
     const stats = { total: 0, reads: 0, hits: 0, lat: [] };
+    const load = Object.fromEntries(Object.keys(NODES).map((k) => [k, 0]));
+    const loadEma = Object.fromEntries(Object.keys(NODES).map((k) => [k, 0]));
+    const spark = Array.from({ length: 36 }, () => 2400);
+    let logAcc = 0;
+    let incidentAt = 14;
+    let incident = 0;
+    let clock = 0;
     let raf = 0;
     let last = performance.now();
     let spawnAcc = 0;
@@ -180,14 +189,45 @@ export default function HeroDiagram() {
       return SCENARIOS[0];
     };
 
-    const flash = (id, cls = 'is-hot') => {
+    const flash = (id, cls = 'is-hot', color) => {
       const el = nodeRefs.current[id];
       if (!el) return;
+      load[id]++;
       el.classList.remove(cls);
-      void el.getBBox; // keep the class toggle cheap; restart via rAF below
       requestAnimationFrame(() => el.classList.add(cls));
       clearTimeout(el._t);
       el._t = setTimeout(() => el.classList.remove(cls), 380);
+      // ripple ring in the colour of the request that just arrived
+      const ring = el.querySelector('.lm-ripple');
+      if (ring && !ring._busy) {
+        ring._busy = true;
+        ring.style.setProperty('--rc', color || 'var(--kc)');
+        ring.classList.remove('is-go');
+        void ring.getBoundingClientRect();
+        ring.classList.add('is-go');
+        setTimeout(() => (ring._busy = false), 260);
+      }
+    };
+
+    const log = (html) => {
+      const box = logRef.current;
+      if (!box) return;
+      const row = document.createElement('div');
+      row.className = 'lm-log-row';
+      row.innerHTML = html;
+      box.prepend(row);
+      while (box.children.length > 3) box.lastChild.remove();
+    };
+
+    const setIncident = (on) => {
+      const el = nodeRefs.current.orders;
+      if (!el) return;
+      el.classList.toggle('is-degraded', on);
+      const meta = el.querySelector('.lm-meta');
+      if (meta) meta.textContent = on ? '1 pod restarting · ×5' : NODES.orders.meta;
+      log(on
+        ? '<i style="--lc:var(--red)"></i><b>orders-api-3</b> failed health check · LB drained it'
+        : '<i style="--lc:var(--green)"></i><b>orders-api-3</b> back in rotation · ×6 healthy');
     };
 
     const spawn = () => {
@@ -225,7 +265,8 @@ export default function HeroDiagram() {
         p.t += (dt * SPEED) / p.g.len;
         if (p.t >= 1) {
           const arrived = p.s.route[p.hop + 1];
-          flash(arrived, p.s.miss === arrived && p.hop < 4 ? 'is-miss' : 'is-hot');
+          const missed = p.s.miss === arrived && p.hop < 4;
+          flash(arrived, missed ? 'is-miss' : 'is-hot', missed ? 'var(--yellow)' : p.s.color);
           p.hop++;
           if (p.hop >= p.s.route.length - 1) {
             p.live = false;
@@ -237,23 +278,71 @@ export default function HeroDiagram() {
         }
         const tt = ease(Math.min(1, p.t));
         const [x, y] = bez(p.g.p, p.rev ? 1 - tt : tt);
-        // Trail: sample slightly behind along the same curve.
-        const [x2, y2] = bez(p.g.p, p.rev ? Math.min(1, 1 - tt + 0.07) : Math.max(0, tt - 0.07));
         el.setAttribute('transform', `translate(${x} ${y})`);
         el.style.opacity = 1;
         el.style.setProperty('--pc', p.s.color);
-        const tail = el.firstChild;
-        tail.setAttribute('x2', x2 - x);
-        tail.setAttribute('y2', y2 - y);
+        // Comet trail: sample a few points behind along the same curve.
+        const trail = el._trail || (el._trail = el.querySelectorAll('.lm-trail'));
+        trail.forEach((c, k) => {
+          const back = 0.035 * (k + 1);
+          const [tx, ty] = bez(p.g.p, p.rev ? Math.min(1, 1 - tt + back) : Math.max(0, tt - back));
+          c.setAttribute('cx', tx - x);
+          c.setAttribute('cy', ty - y);
+        });
       });
+
+      clock += dt;
+      if (scenarioRef.current === 'all') {
+        if (!incident && clock > incidentAt) {
+          incident = clock;
+          setIncident(true);
+        } else if (incident && clock - incident > 4.5) {
+          incident = 0;
+          incidentAt = clock + 18 + Math.random() * 10;
+          setIncident(false);
+        }
+      } else if (incident) {
+        incident = 0;
+        setIncident(false);
+      }
+
+      logAcc += dt;
+      if (logAcc > 1.6) {
+        logAcc = 0;
+        const s = pick();
+        const ms = Math.round(s.ms[0] + Math.random() * (s.ms[1] - s.ms[0]));
+        const lines = {
+          static: `GET /assets/app.js · <b>CDN hit</b> · ${ms} ms`,
+          hit: `GET /orders/${1000 + Math.floor(Math.random() * 9000)} · <b>Redis hit</b> · ${ms} ms`,
+          miss: `GET /orders/${1000 + Math.floor(Math.random() * 9000)} · <b>miss → Postgres</b> · ${ms} ms`,
+          write: `POST /feed · <b>committed + event queued</b> · ${ms} ms`,
+        };
+        log(`<i style="--lc:${s.color}"></i>${lines[s.id]}`);
+      }
 
       hudAcc += dt;
       if (hudAcc > 0.5) {
         hudAcc = 0;
+        // per-node load meters, smoothed
+        const peak = Math.max(1, ...Object.values(load));
+        for (const id of Object.keys(NODES)) {
+          loadEma[id] = loadEma[id] * 0.6 + (load[id] / peak) * 0.4;
+          load[id] = 0;
+          const bar = nodeRefs.current[id]?.querySelector('.lm-load-fill');
+          if (bar) bar.setAttribute('width', Math.max(2, loadEma[id] * (NW - 60)));
+        }
         const sorted = [...stats.lat].sort((a, b) => a - b);
         const p99 = sorted.length ? sorted[Math.floor(sorted.length * 0.99) - 0 || 0] : 0;
         const h = hudRefs.current;
-        if (h.rps) h.rps.textContent = (scenarioRef.current === 'all' ? 2400 + Math.round(Math.random() * 180) : 900 + Math.round(Math.random() * 80)).toLocaleString('en-US');
+        const rps = (scenarioRef.current === 'all' ? 2400 + Math.round(Math.random() * 180) : 900 + Math.round(Math.random() * 80)) - (incident ? 140 : 0);
+        if (h.rps) h.rps.textContent = rps.toLocaleString('en-US');
+        spark.push(rps);
+        spark.shift();
+        if (h.spark) {
+          const lo = Math.min(...spark) - 40;
+          const hi = Math.max(...spark) + 40;
+          h.spark.setAttribute('points', spark.map((v, k) => `${(k / (spark.length - 1)) * 72} ${18 - ((v - lo) / (hi - lo)) * 16}`).join(' '));
+        }
         if (h.hit) h.hit.textContent = stats.reads ? `${Math.round((stats.hits / stats.reads) * 100)}%` : '—';
         if (h.p99) h.p99.textContent = `${Math.round(p99)} ms`;
       }
@@ -274,6 +363,9 @@ export default function HeroDiagram() {
           <i /> Live system
         </span>
         <div className="lm-hud">
+          <svg className="lm-spark" width="72" height="20" viewBox="0 0 72 20" aria-hidden="true">
+            <polyline ref={(el) => (hudRefs.current.spark = el)} points="0 10 72 10" />
+          </svg>
           <span>
             <b ref={(el) => (hudRefs.current.rps = el)}>2,400</b> req/s
           </span>
@@ -298,7 +390,7 @@ export default function HeroDiagram() {
         </button>
       </div>
 
-      <div className="lm-stage">
+      <div className="lm-stage" ref={stageRef}>
         <svg viewBox={`0 0 ${W} ${H}`} className={`lm-svg ${active ? 'is-focused' : ''}`} role="img" aria-label="Animated map of requests flowing through a web architecture">
           <defs>
             <filter id="lm-soft" x="-50%" y="-50%" width="200%" height="200%">
@@ -328,7 +420,9 @@ export default function HeroDiagram() {
 
           {Array.from({ length: POOL }, (_, i) => (
             <g key={i} ref={(el) => (packetRefs.current[i] = el)} className="lm-packet" style={{ opacity: 0 }}>
-              <line x1="0" y1="0" x2="0" y2="0" className="lm-tail" />
+              <circle r="3.4" className="lm-trail" style={{ opacity: 0.5 }} />
+              <circle r="2.6" className="lm-trail" style={{ opacity: 0.32 }} />
+              <circle r="1.9" className="lm-trail" style={{ opacity: 0.18 }} />
               <circle r="9" className="lm-halo" filter="url(#lm-soft)" />
               <circle r="4.5" className="lm-dot" />
             </g>
@@ -354,6 +448,7 @@ export default function HeroDiagram() {
                 role="link"
                 aria-label={`${n.label}: ${n.what}`}
               >
+                <rect x={left} y={top} width={NW} height={NH} rx="12" className="lm-ripple" style={{ transformOrigin: `${n.x}px ${n.y}px` }} />
                 <rect x={left} y={top} width={NW} height={NH} rx="12" className="lm-box" />
                 <rect x={left + 8} y={top + 9} width="32" height="32" rx="9" className="lm-tile" />
                 <g transform={`translate(${left + 14} ${top + 15}) scale(0.833)`}>
@@ -365,18 +460,16 @@ export default function HeroDiagram() {
                 <text x={left + 48} y={n.y + 12} className="lm-meta">
                   {n.meta}
                 </text>
+                <rect x={left + 48} y={top + NH - 7} width={NW - 60} height="2.5" rx="1.25" className="lm-load" />
+                <rect x={left + 48} y={top + NH - 7} width="2" height="2.5" rx="1.25" className="lm-load-fill" />
               </g>
             );
           })}
         </svg>
 
-        {info && (
-          <div className="lm-tip" style={{ left: `${(info.x / W) * 100}%`, top: `${((info.y + NH / 2 + 10) / H) * 100}%`, '--kc': info.c }}>
-            <b>{info.label}</b>
-            <span>{info.what}</span>
-            {topicExists(info.topic) && <em>Click to open the topic →</em>}
-          </div>
-        )}
+        <div className="lm-log" ref={logRef} aria-hidden="true" />
+
+        {info && <NodeTip key={hover} node={info} stageRef={stageRef} />}
       </div>
 
       <div className="lm-scenarios" role="radiogroup" aria-label="Traffic scenario">
@@ -418,6 +511,42 @@ export default function HeroDiagram() {
           </p>
         )}
       </div>
+    </div>
+  );
+}
+
+// Hover card that always stays inside the map: it opens below the node, flips above
+// when there is no room, and slides sideways near the left and right edges.
+function NodeTip({ node, stageRef }) {
+  const ref = useRef(null);
+  const [pos, setPos] = useState(null);
+  useLayoutEffect(() => {
+    const tip = ref.current;
+    const stage = stageRef.current;
+    if (!tip || !stage) return;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const k = sw / W;
+    const cx = node.x * k;
+    const below = (node.y + NH / 2) * k + 10;
+    const above = (node.y - NH / 2) * k - 10;
+    const tw = tip.offsetWidth;
+    const th = tip.offsetHeight;
+    const pad = 10;
+    const flip = below + th > sh - pad && above - th > pad;
+    const left = Math.max(pad, Math.min(cx - tw / 2, sw - tw - pad));
+    const top = flip ? above - th : Math.min(below, sh - th - pad);
+    setPos({ left, top, arrow: Math.max(14, Math.min(cx - left, tw - 14)), flip });
+  }, [node, stageRef]);
+  return (
+    <div
+      ref={ref}
+      className={`lm-tip ${pos?.flip ? 'is-above' : ''}`}
+      style={{ left: pos?.left ?? 0, top: pos?.top ?? 0, visibility: pos ? 'visible' : 'hidden', '--kc': node.c, '--arrow': `${pos?.arrow ?? 20}px` }}
+    >
+      <b>{node.label}</b>
+      <span>{node.what}</span>
+      {topicExists(node.topic) && <em>Click to open the topic →</em>}
     </div>
   );
 }

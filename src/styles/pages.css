@@ -2363,3 +2363,180 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
+/* ===== Live system map v2 ===== */
+.lm-hud {
+  align-items: center;
+}
+.lm-spark polyline {
+  fill: none;
+  stroke: var(--green);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  transition: all 0.45s linear;
+}
+.lm-edge-base {
+  stroke: color-mix(in srgb, var(--line-strong) 80%, transparent);
+  stroke-width: 5;
+  opacity: 0.45;
+  stroke-linecap: round;
+}
+.lm-edge-flow {
+  stroke: color-mix(in srgb, var(--ink) 35%, transparent);
+  stroke-width: 1.8;
+  stroke-dasharray: 1 10;
+  opacity: 0.8;
+  animation-duration: 0.9s;
+}
+.lm-edge.is-on .lm-edge-base {
+  stroke-width: 7;
+  opacity: 0.22;
+}
+.lm-trail {
+  fill: var(--pc);
+}
+.lm-dot {
+  r: 5;
+}
+.lm-halo {
+  opacity: 0.4;
+}
+/* arrival ripple */
+.lm-ripple {
+  fill: none;
+  stroke: var(--rc, var(--kc));
+  stroke-width: 2;
+  opacity: 0;
+  pointer-events: none;
+  transform-box: view-box;
+}
+.lm-ripple.is-go {
+  animation: lm-ripple 0.6s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+@keyframes lm-ripple {
+  from {
+    opacity: 0.7;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.16, 1.4);
+  }
+}
+/* per-node load meter */
+.lm-load {
+  fill: color-mix(in srgb, var(--kc) 14%, transparent);
+}
+.lm-load-fill {
+  fill: var(--kc);
+  opacity: 0.85;
+  transition: width 0.5s ease;
+}
+.lm-node.is-hot .lm-box {
+  filter: drop-shadow(0 0 10px color-mix(in srgb, var(--kc) 30%, transparent)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.08));
+}
+/* incident: one pod fails, the LB drains it, then it recovers */
+.lm-node.is-degraded .lm-box {
+  stroke: var(--red);
+  stroke-width: 2;
+  fill: color-mix(in srgb, var(--red) 7%, var(--surface));
+  animation: lm-warn 1.1s ease-in-out infinite;
+}
+.lm-node.is-degraded .lm-meta {
+  fill: var(--red);
+  font-weight: 600;
+}
+@keyframes lm-warn {
+  50% {
+    stroke-opacity: 0.35;
+  }
+}
+/* live request log */
+.lm-log {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  display: grid;
+  gap: 3px;
+  max-width: min(320px, 46%);
+  pointer-events: none;
+}
+.lm-log-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: lm-log-in 0.35s var(--ease);
+}
+.lm-log-row:nth-child(2) {
+  opacity: 0.65;
+}
+.lm-log-row:nth-child(3) {
+  opacity: 0.35;
+}
+.lm-log-row b {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.lm-log-row i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--lc);
+}
+@keyframes lm-log-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+/* hover card: positioned in px by NodeTip so it never leaves the map */
+.lm-tip {
+  transform: none;
+  z-index: 5;
+  width: 240px;
+}
+.lm-tip::before {
+  content: '';
+  position: absolute;
+  top: -7px;
+  left: calc(var(--arrow) - 6px);
+  width: 10px;
+  height: 10px;
+  background: var(--kc);
+  transform: rotate(45deg);
+  border-radius: 2px;
+}
+.lm-tip.is-above {
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 3px solid var(--kc);
+}
+.lm-tip.is-above::before {
+  top: auto;
+  bottom: -7px;
+}
+@media (max-width: 640px) {
+  .lm-log {
+    display: none;
+  }
+  .lm-spark {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lm-ripple.is-go,
+  .lm-node.is-degraded .lm-box {
+    animation: none;
+  }
+}
