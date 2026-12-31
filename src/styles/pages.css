@@ -2642,3 +2642,35 @@ html:not(.app-ready) .hero * {
     animation: none !important;
   }
 }
+
+/* ===== Live system map: more room ===== */
+@media (min-width: 1101px) {
+  .home .hero {
+    grid-template-columns: minmax(0, 0.74fr) minmax(0, 1.26fr);
+    gap: clamp(28px, 3vw, 56px);
+  }
+  .home .hero h1 {
+    font-size: clamp(42px, 4.7vw, 76px);
+  }
+}
+.lm-log {
+  max-width: min(300px, 40%);
+}
+
+/* Hero: resume reading as the primary action */
+.btn-resume {
+  height: auto;
+  min-height: 52px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  text-align: left;
+}
+.btn-resume-text {
+  display: grid;
+  line-height: 1.25;
+}
+.btn-resume-text small {
+  font-size: 12px;
+  font-weight: 500;
+  opacity: 0.82;
+}

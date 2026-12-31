@@ -70,13 +70,12 @@ export default function Home() {
   const doneCount = topics.filter((t) => isDone(t.key)).length;
   const mastered = Object.values(drill).filter((v) => v === 'known').length;
   const lastTopic = byKey[last];
+  const resume = lastTopic && !isDone(lastTopic.key) ? lastTopic : null;
   const savedTopics = topics.filter((t) => saved[t.key]).sort((a, b) => saved[b.key] - saved[a.key]);
   const plannedTotal = domains.reduce((n, d) => n + d.planned.length, 0);
 
   return (
     <div className="page home">
-      {lastTopic && !isDone(lastTopic.key) && <ResumeBar topic={lastTopic} />}
-
       <section className="hero">
         <div className="hero-copy">
           <span className="hero-kicker">
@@ -94,9 +93,19 @@ export default function Home() {
             offline.
           </p>
           <div className="hero-actions">
-            <Link to={topicHref(topics[0])} className="btn btn-accent btn-lg">
-              Start with {topics[0].title} <ArrowRight width={16} height={16} />
-            </Link>
+            {resume ? (
+              <Link to={topicHref(resume)} className="btn btn-accent btn-lg btn-resume" style={{ '--dc': domainColor(resume.domain) }}>
+                <span className="btn-resume-text">
+                  <small>Pick up where you left off</small>
+                  {resume.title}
+                </span>
+                <ArrowRight width={16} height={16} />
+              </Link>
+            ) : (
+              <Link to={topicHref(topics[0])} className="btn btn-accent btn-lg">
+                Start with {topics[0].title} <ArrowRight width={16} height={16} />
+              </Link>
+            )}
             <button className="btn btn-lg" onClick={() => document.getElementById('story')?.scrollIntoView({ behavior: 'smooth' })}>
               See how it works
             </button>
@@ -444,16 +453,6 @@ function DailyQuestion({ cards, drill }) {
         </button>
       </div>
     </article>
-  );
-}
-
-function ResumeBar({ topic }) {
-  return (
-    <Link to={topicHref(topic)} className="resume-bar" style={{ '--dc': domainColor(topic.domain) }}>
-      <span className="resume-dot" />
-      Pick up where you left off: <b>{topic.title}</b>
-      <ArrowRight width={14} height={14} />
-    </Link>
   );
 }
 

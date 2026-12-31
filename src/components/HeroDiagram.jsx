@@ -9,21 +9,21 @@ import { topicHref, topics } from '../lib/catalog.js';
   happens hop by hop; hover or click any component to learn about it.
 */
 
-const W = 744;
-const H = 470;
-const NW = 142;
+const W = 860;
+const H = 530;
+const NW = 156;
 const NH = 50;
 
 const NODES = {
-  users: { x: 78, y: 235, label: 'Clients', meta: 'web · mobile', kind: 'user', c: 'var(--ink)', topic: 'foundations/scalability', what: 'Browsers and apps. Every design starts by estimating how many of them there are and what they do.' },
-  cdn: { x: 236, y: 92, label: 'CDN edge', meta: '300+ cities', kind: 'edge', c: 'var(--blue)', topic: 'traffic-edge/cdn', what: 'Serves static and cacheable responses from a city near the user, so most bytes never reach your servers.' },
-  lb: { x: 236, y: 235, label: 'Load balancer', meta: 'L7 · 10 targets', kind: 'lb', c: 'var(--blue)', topic: 'traffic-edge/load-balancers', what: 'Spreads requests over healthy instances and takes failed ones out of rotation.' },
-  orders: { x: 420, y: 162, label: 'Orders API', meta: 'stateless · ×6', kind: 'service', c: 'var(--accent)', topic: 'architecture-ops/microservices', what: 'Stateless service: any instance can serve any request, so you scale it by adding copies.' },
-  feed: { x: 420, y: 308, label: 'Feed API', meta: 'stateless · ×4', kind: 'service', c: 'var(--accent)', topic: 'hld-case-studies/news-feed', what: 'Writes go to the database first, then fan out asynchronously through a queue.' },
-  cache: { x: 640, y: 92, label: 'Redis', meta: 'cache-aside', kind: 'cache', c: 'var(--red)', topic: 'data-storage/caching', what: 'In-memory cache. A hit answers in about a millisecond; a miss falls through to the database.' },
-  db: { x: 640, y: 235, label: 'Postgres', meta: 'primary · 2 replicas', kind: 'db', c: 'var(--green)', topic: 'data-storage/replication', what: 'Source of truth. Writes go to the primary, reads can be spread over replicas.' },
-  queue: { x: 420, y: 420, label: 'Kafka', meta: 'feed-events', kind: 'queue', c: 'var(--yellow)', topic: 'communication/message-queues', what: 'Durable log that decouples the fast request path from slow background work.' },
-  worker: { x: 640, y: 420, label: 'Workers', meta: '8 consumers', kind: 'worker', c: 'var(--accent)', topic: 'communication/kafka-deep-dive', what: 'Consume events at their own pace: fan-out, notifications, search indexing.' },
+  users: { x: 86, y: 258, label: 'Clients', meta: 'web · mobile', kind: 'user', c: 'var(--ink)', topic: 'foundations/scalability', what: 'Browsers and apps. Every design starts by estimating how many of them there are and what they do.' },
+  cdn: { x: 290, y: 100, label: 'CDN edge', meta: '300+ cities', kind: 'edge', c: 'var(--blue)', topic: 'traffic-edge/cdn', what: 'Serves static and cacheable responses from a city near the user, so most bytes never reach your servers.' },
+  lb: { x: 290, y: 258, label: 'Load balancer', meta: 'L7 · 10 targets', kind: 'lb', c: 'var(--blue)', topic: 'traffic-edge/load-balancers', what: 'Spreads requests over healthy instances and takes failed ones out of rotation.' },
+  orders: { x: 494, y: 178, label: 'Orders API', meta: 'stateless · ×6', kind: 'service', c: 'var(--accent)', topic: 'architecture-ops/microservices', what: 'Stateless service: any instance can serve any request, so you scale it by adding copies.' },
+  feed: { x: 494, y: 338, label: 'Feed API', meta: 'stateless · ×4', kind: 'service', c: 'var(--accent)', topic: 'hld-case-studies/news-feed', what: 'Writes go to the database first, then fan out asynchronously through a queue.' },
+  cache: { x: 752, y: 100, label: 'Redis', meta: 'cache-aside', kind: 'cache', c: 'var(--red)', topic: 'data-storage/caching', what: 'In-memory cache. A hit answers in about a millisecond; a miss falls through to the database.' },
+  db: { x: 752, y: 258, label: 'Postgres', meta: 'primary · 2 replicas', kind: 'db', c: 'var(--green)', topic: 'data-storage/replication', what: 'Source of truth. Writes go to the primary, reads can be spread over replicas.' },
+  queue: { x: 494, y: 472, label: 'Kafka', meta: 'feed-events', kind: 'queue', c: 'var(--yellow)', topic: 'communication/message-queues', what: 'Durable log that decouples the fast request path from slow background work.' },
+  worker: { x: 752, y: 472, label: 'Workers', meta: '8 consumers', kind: 'worker', c: 'var(--accent)', topic: 'communication/kafka-deep-dive', what: 'Consume events at their own pace: fan-out, notifications, search indexing.' },
 };
 
 const EDGES = [
@@ -120,7 +120,7 @@ function segment(a, b) {
   return { g: GEO[`${b}-${a}`], rev: true };
 }
 
-const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2);
+const glide = (t) => t * 0.85 + (t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2) * 0.15;
 const topicExists = (k) => topics.some((t) => t.key === k);
 const hrefFor = (k) => {
   const t = topics.find((x) => x.key === k);
@@ -281,10 +281,12 @@ export default function HeroDiagram() {
           p.t = 0;
           Object.assign(p, segment(p.s.route[p.hop], p.s.route[p.hop + 1]));
         }
-        const tt = ease(Math.min(1, p.t));
+        // near-constant speed so dots travel in single file instead of bunching at the ports,
+        // and fade where they slip under a box
+        const tt = glide(Math.min(1, p.t));
         const [x, y] = bez(p.g.p, p.rev ? 1 - tt : tt);
         el.setAttribute('transform', `translate(${x} ${y})`);
-        el.style.opacity = 1;
+        el.style.opacity = Math.min(1, tt / 0.07, (1 - tt) / 0.07);
         el.style.setProperty('--pc', p.s.color);
         // Comet trail: sample a few points behind along the same curve.
         const trail = el._trail || (el._trail = el.querySelectorAll('.lm-trail'));
@@ -404,12 +406,12 @@ export default function HeroDiagram() {
           </defs>
 
           <g className="lm-zones">
-            <rect x="156" y="44" width="160" height="244" rx="16" />
-            <text x="170" y="64">Edge</text>
-            <rect x="334" y="44" width="400" height="304" rx="16" />
-            <text x="348" y="64">Region · eu-west-1</text>
-            <rect x="334" y="364" width="400" height="96" rx="16" className="lm-zone-async" />
-            <text x="348" y="384">Async</text>
+            <rect x="200" y="40" width="180" height="268" rx="16" />
+            <text x="216" y="62">Edge</text>
+            <rect x="392" y="40" width="458" height="340" rx="16" />
+            <text x="408" y="62">Region · eu-west-1</text>
+            <rect x="392" y="400" width="458" height="120" rx="16" className="lm-zone-async" />
+            <text x="408" y="422">Async</text>
           </g>
 
           {EDGES.map(([a, b]) => {
