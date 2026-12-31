@@ -309,29 +309,67 @@ export default function Dial({ onSearch }) {
   return (
     <>
       {tip && !state && (
-        <div className="dial-tip" role="status">
-          <span className="dial-tip-icon" aria-hidden="true">
-            <svg width="22" height="22" viewBox="-30 -30 60 60">
-              {[0, 1, 2, 3, 4, 5].map((k) => (
-                <path key={k} d={sector(k * (TAU / 6) + 0.12, (k + 1) * (TAU / 6) - 0.12, 12, 28)} fill="currentColor" opacity={k === 0 ? 1 : 0.35} />
-              ))}
+        <div className="dial-tip" role="dialog" aria-label="Quick settings dial">
+          <button className="dt-close" onClick={() => setTip(false)} aria-label="Dismiss">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6 6 18" />
             </svg>
-          </span>
-          <span>
-            <b>Right-click</b> or press <kbd>.</kbd> for the dial. Right-click again, or Shift + right-click, for the browser menu
-          </span>
-          <button className="link-btn" onClick={() => setTip(false)}>
-            Got it
           </button>
-          <button
-            className="link-btn muted"
-            onClick={() => {
-              patchReading({ dialClick: false });
-              setTip(false);
-            }}
-          >
-            Keep browser menu
-          </button>
+          <div className="dt-art" aria-hidden="true">
+            <svg width="64" height="64" viewBox="-32 -32 64 64">
+              <g className="dt-spin">
+                {[0, 1, 2, 3, 4, 5].map((k) => (
+                  <path key={k} d={sector(k * (TAU / 6) + 0.09, (k + 1) * (TAU / 6) - 0.09, 13, 29)} className={k === 0 ? 'is-lit' : ''} />
+                ))}
+              </g>
+              <circle r="10" className="dt-knob" />
+            </svg>
+          </div>
+          <div className="dt-body">
+            <b className="dt-title">Meet the quick dial</b>
+            <p className="dt-sub">Text size, fonts, theme and focus mode, right where your cursor is.</p>
+            <ul className="dt-keys">
+              <li>
+                <span className="dt-combo">
+                  <kbd>Right-click</kbd>
+                  <em>or</em>
+                  <kbd>.</kbd>
+                </span>
+                <span>Open the dial</span>
+              </li>
+              <li>
+                <span className="dt-combo">
+                  <kbd>Shift</kbd>
+                  <em>+</em>
+                  <kbd>Right-click</kbd>
+                </span>
+                <span>Browser menu</span>
+              </li>
+            </ul>
+            <div className="dt-actions">
+              <button
+                className="btn btn-accent dt-try"
+                onClick={() => {
+                  setTip(false);
+                  open(innerWidth / 2, innerHeight / 2, document.body);
+                }}
+              >
+                Try it now
+              </button>
+              <button className="btn" onClick={() => setTip(false)}>
+                Got it
+              </button>
+              <button
+                className="link-btn muted dt-off"
+                onClick={() => {
+                  patchReading({ dialClick: false });
+                  setTip(false);
+                }}
+              >
+                Keep the browser menu on right-click
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

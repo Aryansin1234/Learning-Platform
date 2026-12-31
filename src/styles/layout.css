@@ -2565,3 +2565,167 @@ body::before {
   background: var(--dc);
   color: var(--surface);
 }
+
+/* ===== Dial discovery card ===== */
+.dial-tip {
+  left: auto;
+  right: calc(24px + var(--sar));
+  bottom: calc(24px + var(--sab));
+  transform: none;
+  align-items: flex-start;
+  gap: 16px;
+  width: min(420px, calc(100vw - 32px));
+  padding: 18px 18px 16px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  box-shadow: 0 24px 60px -24px color-mix(in srgb, var(--ink) 45%, transparent), 0 2px 8px -2px color-mix(in srgb, var(--ink) 12%, transparent);
+  animation: dt-in 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+@keyframes dt-in {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.97);
+  }
+}
+.dt-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+}
+.dt-close:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.dt-art {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  border-radius: 20px;
+  background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--accent) 16%, var(--surface)), color-mix(in srgb, var(--accent) 6%, var(--surface)));
+}
+.dt-spin {
+  animation: dt-spin 6s cubic-bezier(0.6, 0, 0.3, 1) infinite;
+}
+.dt-spin path {
+  fill: color-mix(in srgb, var(--ink) 16%, transparent);
+}
+.dt-spin path.is-lit {
+  fill: var(--accent);
+}
+@keyframes dt-spin {
+  0%,
+  12% {
+    transform: rotate(0deg);
+  }
+  25%,
+  37% {
+    transform: rotate(60deg);
+  }
+  50%,
+  62% {
+    transform: rotate(120deg);
+  }
+  75%,
+  87% {
+    transform: rotate(60deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+.dt-knob {
+  fill: var(--ink);
+}
+.dt-body {
+  flex: 1;
+  min-width: 0;
+  padding-right: 18px;
+}
+.dt-title {
+  display: block;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+.dt-sub {
+  margin: 4px 0 12px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.dt-keys {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+}
+.dt-keys li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.dt-combo {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dt-combo em {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--muted);
+}
+.dt-keys kbd {
+  min-width: 22px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 7px;
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--surface);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.dt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.dt-actions .btn {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13.5px;
+}
+.dt-off {
+  flex-basis: 100%;
+  margin-top: 2px;
+  font-size: 12.5px;
+  text-align: left;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dt-spin {
+    animation: none;
+  }
+}

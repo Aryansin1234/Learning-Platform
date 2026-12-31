@@ -65,8 +65,8 @@ export default function Home() {
             offline.
           </p>
           <div className="hero-actions">
-            <Link to="/path/interview-sprint" className="btn btn-accent btn-lg">
-              Start the 2-week sprint <ArrowRight width={16} height={16} />
+            <Link to={topicHref(topics[0])} className="btn btn-accent btn-lg">
+              Start with {topics[0].title} <ArrowRight width={16} height={16} />
             </Link>
             <button className="btn btn-lg" onClick={() => document.getElementById('story')?.scrollIntoView({ behavior: 'smooth' })}>
               See how it works
@@ -581,11 +581,11 @@ function FinalCta() {
     <section className="final-cta">
       <div>
         <h2>Your next interview has a system design round</h2>
-        <p>Two weeks, an hour a day, sixteen topics. Start with scalability and finish by designing WhatsApp.</p>
+        <p>Begin with {topics[0].title.toLowerCase()}, the first topic, and keep going one page at a time. Every topic ends with the questions interviewers ask.</p>
       </div>
       <div className="final-actions">
-        <Link to="/path/interview-sprint" className="btn btn-accent btn-lg">
-          Start the sprint <ArrowRight width={16} height={16} />
+        <Link to={topicHref(topics[0])} className="btn btn-accent btn-lg">
+          Start the first topic <ArrowRight width={16} height={16} />
         </Link>
         <Link to="/foundations" className="btn btn-lg final-ghost">
           Browse the library
