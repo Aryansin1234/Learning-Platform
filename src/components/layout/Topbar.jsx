@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
-import { MenuIcon, MoonIcon, SearchIcon, SunIcon } from '../Icons.jsx';
+import { CheckIcon, MenuIcon, MoonIcon, SearchIcon, SunIcon } from '../Icons.jsx';
 import BrandMark from '../BrandMark.jsx';
 import OfflineMenu from './OfflineMenu.jsx';
 import ReadingMenu, { THEMES } from './ReadingMenu.jsx';
@@ -272,6 +272,10 @@ export default function Topbar({ onMenu, onSearch, isHome }) {
           <NavLink to="/drill" className="tab">
             <Glyph d={NI.drill} />
             <span>Drill</span>
+          </NavLink>
+          <NavLink to="/today" className="tab" aria-label="Today" title="Today's study plan">
+            <CheckIcon />
+            <span>Today</span>
           </NavLink>
         </nav>
         )}

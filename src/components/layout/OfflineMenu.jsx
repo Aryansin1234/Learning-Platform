@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRegisterSW } from 'virtual:pwa-register/react';
 import { topics } from '../../lib/catalog.js';
+import { MAX_BACKUP_BYTES, parseBackup, serializeBackup } from '../../lib/backup.js';
+import { restoreLearningData, snapshotLearningData } from '../../lib/store.js';
 
 // The install prompt fires once, often before React mounts, so capture it at module load.
 let deferredPrompt = null;
@@ -33,6 +35,11 @@ export default function OfflineMenu() {
   const [, setTick] = useState(0);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine);
   const [cached, setCached] = useState(false);
+  const [backupMessage, setBackupMessage] = useState('');
+  const [pendingBackup, setPendingBackup] = useState(null);
+  const [readingBackup, setReadingBackup] = useState(false);
+  const backupInput = useRef(null);
+  const restoreButton = useRef(null);
   const ref = useRef(null);
 
   const {
@@ -73,6 +80,14 @@ export default function OfflineMenu() {
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open) setPendingBackup(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (pendingBackup) restoreButton.current?.focus();
+  }, [pendingBackup]);
+
   const ready = offlineReady || cached;
   const state = needRefresh ? 'update' : ready ? 'ready' : 'pending';
   const supported = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
@@ -85,13 +100,59 @@ export default function OfflineMenu() {
     setTick((t) => t + 1);
   };
 
+  const exportBackup = () => {
+    try {
+      const text = serializeBackup(snapshotLearningData());
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `systems-notebook-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setBackupMessage('Backup download started. Keep the file private; it includes your notes.');
+    } catch (error) {
+      setBackupMessage(error.message || 'Backup could not be created. Check browser storage.');
+    }
+  };
+
+  const selectBackup = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setPendingBackup(null);
+    setBackupMessage('');
+    setReadingBackup(true);
+    try {
+      if (file.size > MAX_BACKUP_BYTES) throw new Error('Choose a JSON backup smaller than 5 MB.');
+      setPendingBackup(parseBackup(await file.text()));
+    } catch (error) {
+      setBackupMessage(error.message || 'The backup could not be read.');
+    } finally {
+      setReadingBackup(false);
+    }
+  };
+
+  const restoreBackup = () => {
+    if (!pendingBackup) return;
+    try {
+      restoreLearningData(pendingBackup);
+      setPendingBackup(null);
+      setBackupMessage('Progress restored. Reading preferences were kept.');
+      backupInput.current?.previousElementSibling?.focus();
+    } catch (error) {
+      setBackupMessage(error.message || 'Progress could not be restored.');
+    }
+  };
+
   return (
     <div className="offline" ref={ref}>
       <button
         className={`tool offline-btn is-${state}`}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        aria-label="Offline and install options"
+        aria-label="Offline, install, and backup options"
         title={state === 'ready' ? 'Available offline' : state === 'update' ? 'Update available' : 'Offline copy not ready yet'}
       >
         <CloudIcon state={state} />
@@ -100,7 +161,7 @@ export default function OfflineMenu() {
       </button>
 
       {open && (
-        <div className="offline-panel" role="dialog" aria-label="Offline and install">
+        <div className="offline-panel" role="dialog" aria-label="Offline, install, and backup">
           <div className="offline-row">
             <span className={`offline-status is-${state}`} />
             <div>
@@ -149,6 +210,28 @@ export default function OfflineMenu() {
             )}
             <p className="muted small">Single topics can also be saved as PDF with the Print button on each page.</p>
           </div>
+
+          <section className="offline-backup" aria-label="Progress backup">
+            <b>Progress backup</b>
+            <p className="muted small">Notes, saved topics, completion, reviews, study goals, and challenge history. Backup files contain private notes and reasoning.</p>
+            <div className="offline-backup-actions">
+              <button className="btn btn-sm" onClick={exportBackup} disabled={readingBackup}>Export backup</button>
+              <button className="btn btn-sm" onClick={() => backupInput.current?.click()} disabled={readingBackup}>{readingBackup ? 'Reading backup...' : 'Import backup'}</button>
+              <input ref={backupInput} type="file" accept=".json,application/json" aria-label="Choose progress backup" hidden onChange={selectBackup} />
+            </div>
+            {pendingBackup && (
+              <div className="offline-backup-confirm">
+                <b>Replace current progress?</b>
+                <p className="muted small">{Object.keys(pendingBackup.progress).length} completed topics, {Object.keys(pendingBackup.drill).length} graded cards, {Object.keys(pendingBackup.notes).length} notes. Current learning data will be replaced. Export first to keep a copy.</p>
+                <p className="muted small">{Object.hasOwn(pendingBackup, 'challenges') ? `${pendingBackup.challenges.length} challenge attempts; ${pendingBackup.goals ? 'saved study goal included' : 'no saved study goal'}. These will replace current history and goals.` : 'Older backup: current study goals and challenge history will be kept.'}</p>
+                <div className="offline-backup-actions">
+                  <button ref={restoreButton} className="btn btn-sm btn-primary" onClick={restoreBackup}>Replace progress</button>
+                  <button className="btn btn-sm" onClick={() => setPendingBackup(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+            <p className="small" role="status">{backupMessage}</p>
+          </section>
         </div>
       )}
     </div>

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { marked } from 'marked';
 import { domains, loadAllRaw, topicHref } from '../lib/catalog.js';
-import { useDrillState } from '../lib/store.js';
+import { useDrillState, useReviewSchedule } from '../lib/store.js';
+import { isReviewDue, scheduleReview, selectDueReviews } from '../lib/review.js';
 import { parseCards, slugify } from '../lib/text.js';
 import { ShuffleIcon } from '../components/Icons.jsx';
 import DeckPicker from '../components/DeckPicker.jsx';
@@ -22,6 +23,7 @@ function shuffle(arr) {
 }
 
 const STATUS = [
+  { value: 'due', label: 'Due & new' },
   { value: 'all', label: 'All' },
   { value: 'review', label: 'To review' },
   { value: 'known', label: 'Mastered' },
@@ -31,14 +33,32 @@ export default function Drill() {
   const [params, setParams] = useSearchParams();
   const [all, setAll] = useState(null);
   const [state, setState] = useDrillState();
+  const [reviews, setReviews] = useReviewSchedule();
+  const [clock, setClock] = useState(Date.now);
+  const [queueVersion, setQueueVersion] = useState(0);
+  const [feedback, setFeedback] = useState('');
+  const [grading, setGrading] = useState(false);
+  const gradingRef = useRef(false);
   const [order, setOrder] = useState(null);
   const [pos, setPos] = useState(0);
   const [revealed, setRevealed] = useState(false);
-  const [status, setStatus] = useState('all');
+  const [status, setStatus] = useState(() => STATUS.some((option) => option.value === params.get('status')) ? params.get('status') : 'all');
   const [session, setSession] = useState({ known: 0, again: 0 });
+  const requestedStatus = params.get('status');
+  const scheduledOnly = params.get('scheduled') === '1';
+  const queueLimit = Number(params.get('limit'));
+
+  useEffect(() => {
+    if (STATUS.some((option) => option.value === requestedStatus)) setStatus(requestedStatus);
+  }, [requestedStatus]);
 
   useEffect(() => {
     loadAllRaw().then((raws) => setAll(raws.flatMap(({ topic, raw }) => parseCards(topic, raw))));
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 30_000);
+    return () => clearInterval(timer);
   }, []);
 
   const value = params.get('topic') || (params.get('domain') ? `domain:${params.get('domain')}` : 'all');
@@ -68,10 +88,11 @@ export default function Drill() {
   }, [all, params]);
 
   const deck = useMemo(() => {
+    if (status === 'due') return selectDueReviews(scoped, reviews, { scheduledOnly, limit: queueLimit });
     if (status === 'review') return scoped.filter((c) => state[c.id] !== 'known');
     if (status === 'known') return scoped.filter((c) => state[c.id] === 'known');
     return scoped;
-  }, [scoped, status]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [scoped, status, queueVersion]); // eslint-disable-line react-hooks/exhaustive-deps
   // `state` is left out on purpose: grading a card shouldn't reshuffle the deck mid-session.
 
   useEffect(() => {
@@ -79,25 +100,48 @@ export default function Drill() {
     setPos(0);
     setRevealed(false);
     setSession({ known: 0, again: 0 });
+    setFeedback('');
   }, [deck]);
 
   const card = order && deck[order[pos]];
   const scopedKnown = scoped.filter((c) => state[c.id] === 'known').length;
+  const newCount = scoped.filter((c) => !reviews[c.id]).length;
+  const dueCount = scoped.filter((c) => reviews[c.id] && isReviewDue(reviews[c.id], clock)).length;
+  const nextDue = scoped.reduce((next, c) => {
+    const due = Date.parse(reviews[c.id]?.dueAt);
+    return due > clock && due < next ? due : next;
+  }, Infinity);
+  const reviewTime = (date) => new Date(date).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
   const mark = useCallback(
-    (verdict) => {
-      if (!card) return;
-      setState((s) => ({ ...s, [card.id]: verdict }));
-      setSession((s) => ({ ...s, [verdict]: s[verdict] + 1 }));
-      setRevealed(false);
-      setPos((p) => Math.min(p + 1, deck.length));
+    async (verdict) => {
+      if (!card || gradingRef.current) return;
+      gradingRef.current = true;
+      setGrading(true);
+      try {
+        const review = await scheduleReview(reviews[card.id], verdict);
+        setReviews((s) => ({ ...s, [card.id]: review }));
+        setState((s) => ({ ...s, [card.id]: verdict }));
+        setSession((s) => ({ ...s, [verdict]: s[verdict] + 1 }));
+        setFeedback(`${verdict === 'known' ? 'Got it' : 'Review again'} recorded. Next review: ${new Date(review.dueAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.`);
+        setRevealed(false);
+        setPos((p) => Math.min(p + 1, deck.length));
+        setClock(Date.now());
+      } catch {
+        setFeedback('The review could not be scheduled. Please try again.');
+      } finally {
+        gradingRef.current = false;
+        setGrading(false);
+      }
     },
-    [card, deck.length, setState]
+    [card, deck.length, reviews, setReviews, setState]
   );
 
   useEffect(() => {
     const onKey = (e) => {
+      if (gradingRef.current) return;
       if (/input|textarea|select/i.test(e.target.tagName) || e.target.closest?.('.deck-picker')) return;
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.closest?.('button, a, [role="radio"]')) return;
       if (e.key === ' ' || e.key === 'Enter') {
         if (!card) return;
         e.preventDefault();
@@ -130,7 +174,7 @@ export default function Drill() {
         <div>
           <span className="eyebrow mono">Interview drill</span>
           <h1>Say it out loud, then check.</h1>
-          <p className="lede">Answer each question as you would in the room, reveal, then grade yourself honestly. Progress stays in this browser.</p>
+          <p className="lede">Answer each question as you would in the room, reveal, then grade yourself honestly. Progress and review dates stay in this browser.</p>
         </div>
         {all && (
           <div className="drill-score">
@@ -145,6 +189,15 @@ export default function Drill() {
         )}
       </header>
 
+      {all && (
+        <div className="drill-review-summary">
+          <span><b>{dueCount}</b> scheduled reviews due</span>
+          <span><b>{newCount}</b> unscheduled cards</span>
+          {Number.isFinite(nextDue) && <span className="muted">Next scheduled: {reviewTime(nextDue)}</span>}
+          {scheduledOnly && status === 'due' && <span>Scheduled-only session{Number.isInteger(queueLimit) && queueLimit > 0 ? ` / up to ${Math.min(queueLimit, 50)} cards` : ''} <button className="btn btn-sm" onClick={() => { setParams({}); setStatus('all'); }}>Open full drill</button></span>}
+        </div>
+      )}
+
       <div className="drill-bar">
         {all ? (
           <DeckPicker value={value} onChange={setFilter} groups={groups} allTotal={all.length} allMastered={Object.values(state).filter((v) => v === 'known').length} />
@@ -153,8 +206,8 @@ export default function Drill() {
         )}
         <div className="segmented status-seg" role="radiogroup" aria-label="Card status">
           {STATUS.map((s) => (
-            <button key={s.value} role="radio" aria-checked={status === s.value} className={status === s.value ? 'is-on' : ''} onClick={() => setStatus(s.value)}>
-              {s.label}
+            <button key={s.value} role="radio" aria-checked={status === s.value} className={status === s.value ? 'is-on' : ''} disabled={grading} onClick={() => { setStatus(s.value); setQueueVersion((version) => version + 1); }}>
+              {s.value === 'due' && scheduledOnly ? 'Due only' : s.label}
             </button>
           ))}
         </div>
@@ -165,16 +218,19 @@ export default function Drill() {
             setPos(0);
             setRevealed(false);
           }}
-          disabled={!deck.length}
+          disabled={!deck.length || grading}
         >
           <ShuffleIcon width={15} height={15} /> Shuffle
         </button>
       </div>
 
+      <p className="drill-review-feedback muted small" role="status">{feedback}</p>
+
       {all && deck.length === 0 && (
         <div className="drill-empty">
-          <h3>{status === 'review' ? 'Everything here is mastered.' : status === 'known' ? 'Nothing mastered yet in this deck.' : 'No questions for this deck.'}</h3>
-          <p className="muted">{status === 'review' ? 'Switch to All to go through them again.' : 'Pick another deck or status.'}</p>
+          <h3>{status === 'due' ? 'No reviews due right now.' : status === 'review' ? 'Everything here is mastered.' : status === 'known' ? 'Nothing mastered yet in this deck.' : 'No questions for this deck.'}</h3>
+          <p className="muted">{status === 'due' ? Number.isFinite(nextDue) ? `Next scheduled review: ${reviewTime(nextDue)}.` : 'Pick another deck or switch to All.' : status === 'review' ? 'Switch to All to go through them again.' : 'Pick another deck or status.'}</p>
+          {status === 'due' && <button className="btn" onClick={() => { setClock(Date.now()); setQueueVersion((version) => version + 1); }}>Check due reviews</button>}
         </div>
       )}
 
@@ -212,10 +268,10 @@ export default function Drill() {
                   <>
                     <div className="prose flashcard-a" dangerouslySetInnerHTML={{ __html: renderAnswer(card.a) }} />
                     <div className="flashcard-actions grade">
-                      <button className="btn btn-lg btn-again" onClick={() => mark('again')}>
+                      <button className="btn btn-lg btn-again" disabled={grading} onClick={() => mark('again')}>
                         Review again <kbd>1</kbd>
                       </button>
-                      <button className="btn btn-lg btn-got" onClick={() => mark('known')}>
+                      <button className="btn btn-lg btn-got" disabled={grading} onClick={() => mark('known')}>
                         Got it <kbd>2</kbd>
                       </button>
                     </div>
@@ -242,6 +298,7 @@ export default function Drill() {
                 {session.known} got it · {session.again} to review again
               </p>
               <div className="flashcard-actions" style={{ justifyContent: 'center' }}>
+                {status === 'due' && <button className="btn btn-primary" onClick={() => { setClock(Date.now()); setQueueVersion((version) => version + 1); }}>Check due reviews</button>}
                 {session.again > 0 && (
                   <button className="btn btn-primary" onClick={() => setStatus('review')}>
                     Review the ones I missed

@@ -10,6 +10,10 @@ export const meta = {
 A URL shortener maps a long URL to a short code and redirects anyone who visits the code. It is **extremely read-heavy** (about 100 reads per write), so the design centres on **unique short-code generation**, a **key-value store** sharded by code, an aggressive **cache and CDN** for redirects, and an **asynchronous analytics pipeline** so counting clicks never slows the redirect.
 </Callout>
 
+<Callout type="info">
+Put this design under pressure: [Break the System: redirect cache outage](#/challenges/url-cache-outage). Predict the bottleneck, compare mitigations, and record the trade-offs.
+</Callout>
+
 ## Definition
 
 A **URL shortener** (TinyURL, Bitly, t.co) takes a long URL such as `https://shop.example.com/products/12345?ref=newsletter&utm_source=email` and returns a short one such as `https://sho.rt/aZ3kP9q`. Visiting the short URL returns an HTTP redirect to the original.
@@ -286,6 +290,52 @@ Step through the slow path below: a code that is not yet cached at the edge or i
 | Cache | Redis cache-aside plus CDN | Write-through adds little since links are read-mostly and immutable |
 | Analytics | Async via Kafka | Synchronous counters add latency and a failure dependency |
 | Consistency | Eventual for analytics, read-your-writes for creator | Strong global consistency costs latency for little benefit |
+
+## Worked database-read budget
+
+Treat the cache as a **capacity dependency**, not just a latency optimization.
+For this exercise, assume 120,000 redirects per second and a database read budget
+of 15,000 per second. These are teaching inputs, not measured production limits.
+
+| Input | Value | Meaning |
+| --- | --- | --- |
+| Incoming redirects | 120,000/s | Read traffic reaching this modeled cache tier |
+| Cache hit ratio | 90% | Redirects that avoid a database read |
+| Database read budget | 15,000/s | A chosen operational budget, before retries |
+| Database demand | 12,000/s | `120,000 x (1 - 0.90)` |
+| Remaining read budget | 3,000/s | 20% of the database budget |
+
+The minimum hit ratio at this traffic is `1 - 15,000 / 120,000 = 87.5%`.
+If traffic doubles to 240,000/s, a 90% hit ratio now sends 24,000 reads/s to the
+database. Keeping the same read budget requires at least **93.75%** cache hits.
+Retries consume additional budget; do not assume each failed read is attempted only once.
+
+### Read the operational evidence
+
+An illustrative metrics sample might look like this:
+
+```json
+{
+  "window_seconds": 1,
+  "redirect_requests": 120000,
+  "cache_hit_ratio": 0.90,
+  "database_reads": 12000,
+  "database_read_budget": 15000,
+  "expired_redirects_served": 0
+}
+```
+
+Compare this with cache-error rate, database latency, retry counts, and connection
+pool utilization. A falling hit ratio plus rising database reads suggests cache
+fall-through; rising reads with a stable hit ratio may instead indicate traffic
+growth or retries. Verify the cause before scaling application workers.
+
+<Quiz
+  q="Traffic doubles to 240,000 redirects/s. With one database read per cache miss and a 15,000 reads/s budget, what minimum hit ratio is needed before retries?"
+  options={['90%', '93.75%', '87.5%', '75%']}
+  answer={1}
+  explain="The miss fraction must be at most 15,000 / 240,000 = 6.25%, so the hit ratio must be at least 93.75%. This is a capacity budget, not a guarantee of latency or availability."
+/>
 
 ## Advantages and disadvantages of this design
 

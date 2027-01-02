@@ -29,6 +29,9 @@ function QuickNav() {
         <NavLink to="/drill" className="sq-link">
           Drill
         </NavLink>
+        <NavLink to="/today" className="sq-link">
+          Today
+        </NavLink>
       </div>
       <details className="sq-group">
         <summary className="side-head-label">Learning paths · {PATHS.length}</summary>

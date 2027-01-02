@@ -4,13 +4,15 @@
 
 # Systems Notebook
 
-**The system design notebook you can actually play with.**
+**Learn systems by tracing requests, testing ideas, and revisiting what you learn.**
 
-System design, HLD, LLD, AI and agentic systems, delivery and interview prep, with diagrams you can zoom, requests you can step through and questions you can drill. Works offline.
+A free, local-first workspace for system design, HLD, LLD, AI, and agentic systems.
+Read, experiment, practise interview questions, and build a daily study plan.
+No account required. Install it as an app and keep learning offline.
 
-[![Live site](https://img.shields.io/badge/open-live_site-6366f1?style=for-the-badge)](https://aryansin1234.github.io/systems-notebook/)
+[![Live site](https://img.shields.io/badge/open-systems_notebook-ef5a2f?style=for-the-badge)](https://aryansin1234.github.io/systems-notebook/)
 &nbsp;
-[![Install as app](https://img.shields.io/badge/PWA-installable_%26_offline-10b981?style=for-the-badge)](#install-it-as-an-app)
+[![Install as app](https://img.shields.io/badge/PWA-installable_%26_offline-10b981?style=for-the-badge)](#offline-and-installation)
 
 ![Modules](https://img.shields.io/badge/modules-16-0ea5e9?style=flat-square)
 ![Topics](https://img.shields.io/badge/topics-210-8b5cf6?style=flat-square)
@@ -24,15 +26,41 @@ System design, HLD, LLD, AI and agentic systems, delivery and interview prep, wi
 
 ---
 
-## At a glance
+## Start Here
+
+| Your Goal | Where to Go |
+| --- | --- |
+| Decide what to study today | [Today](https://aryansin1234.github.io/systems-notebook/#/today): goals, time budgets, and explainable recommendations |
+| Prepare for an interview | [Interview sprint](https://aryansin1234.github.io/systems-notebook/#/path/interview-sprint): a curated sequence across domains |
+| Practise recall | [Drill](https://aryansin1234.github.io/systems-notebook/#/drill): interview questions with scheduled reviews |
+| Understand a concept | [Library](https://aryansin1234.github.io/systems-notebook/#/foundations): explanations, diagrams, walkthroughs, and examples |
+| Explore AI systems | [AI engineer path](https://aryansin1234.github.io/systems-notebook/#/path/ai-engineer): models, retrieval, evaluation, and serving |
+
+## At a Glance
 
 | 16 | 210 | 1,734 | 700 | 219 | 14 | 10 |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **modules** | **topics** | **interview Q&As** | **Mermaid diagrams** | **playable walkthroughs** | **learning paths** | **live simulators** |
 
-Every topic gives you the same kit: a clear explanation, diagrams, a request walkthrough you can play hop by hop, comparison tables, key numbers and the follow-up questions interviewers actually ask.
+Topics bring together explanations, interactive diagrams, request walkthroughs,
+comparison tables, key numbers, and interview questions. The library spans
+foundations through production architecture, AI systems, and interview preparation.
+
+## What You Can Do
+
+| Experience | What Is Included |
+| --- | --- |
+| **Plan** | Target role, experience, optional date, daily budget, foundation checks, and a session-summary modal |
+| **Understand** | Theme-aware Mermaid diagrams with zoom, fullscreen, and SVG export; playable request walkthroughs |
+| **Experiment** | Ten simulators covering load balancing, caching, sharding, consistency, capacity, and rate limiting |
+| **Remember** | FSRS spaced repetition, bounded due-review sessions, topic completion, saved reading, and private notes |
+| **Read Comfortably** | Custom reading settings, eleven fonts including OpenDyslexic, focus mode, reading ruler, and light/dark themes |
+| **Keep Your Work** | Installable offline PWA and validated JSON backup/restore for learning data |
 
 ## How the notebook is organised
+
+<details>
+<summary><b>Explore the learning map</b></summary>
 
 ```mermaid
 flowchart LR
@@ -56,7 +84,12 @@ flowchart LR
     FDE --> IP
 ```
 
+</details>
+
 ## The 16 modules
+
+<details>
+<summary><b>See every module and its content counts</b></summary>
 
 | # | Module | Topics | Q&As | What you learn |
 | :-: | --- | :-: | :-: | --- |
@@ -77,6 +110,8 @@ flowchart LR
 | 15 | Forward Deployed Engineering | 12 | 105 | Discovery, messy data, enterprise integration, AI rollouts |
 | 16 | Interview Prep | 4 | 41 | How big tech runs design rounds and what they ask |
 | | **Total** | **210** | **1,734** | |
+
+</details>
 
 ## Pick a path
 
@@ -125,46 +160,88 @@ Ten live simulators let you poke at the concepts instead of just reading about t
 
 Then open the **Drill**: a flashcard deck built from all 1,734 interview questions. Answer as you would in the room, reveal, grade yourself, and come back to the ones you missed.
 
-## Features
+Choose **Due & new** to review scheduled cards and introduce unscheduled ones.
+FSRS schedules the next review after each grade, starting with short learning
+steps and progressing to longer intervals. Existing grades remain compatible;
+cards without a schedule are eligible for their first scheduled review. Mastery
+is self-reported, not an assessment or certification.
 
-<details open>
-<summary><b>Learning</b></summary>
+## A Plan That Explains Its Choices
 
-- Live, theme-aware Mermaid diagrams with zoom, full screen and SVG download
-- Playable walkthroughs that animate a request hop by hop
-- Flashcard drill across every module, with mastery tracking
-- Progress tracking, saved topics and private notes, stored only in your browser
+Open **Today** to set a target role, experience level, daily time budget, and
+optional target date. Your plan uses existing learning paths and scheduled
+reviews, with reading blocks that fit the time available. Review activities open
+bounded, scheduled-only drill sessions.
+
+Saving a goal opens **Your next learning session**. Reopen it anytime with
+**View study plan** to inspect the learning focus, activity sequence, time
+allocation, and target-date pacing. Start an activity directly from the summary
+or return to the desk and adjust the goal.
+
+The dashboard separates completed reading, self-reported card grades, and
+scheduled reviews. It also shows topics marked for review and saved reading.
+Changing goals preserves existing progress.
+
+The goal editor includes an optional two-question foundation check for each
+target role. Missed answers can suggest a foundation review without changing
+reading completion. Correct answers do not establish proficiency, and unanswered
+questions make no claim about your knowledge. Answers are included in backups.
+
+The session summary shows a learning focus, an outcome for each block, and
+**Why this topic?** with the foundations accounted for. Eligible alternatives can
+replace a recommendation for the current desk session, with a reset option.
+Replacements keep the time budget and do not change saved goals or progress.
+
+Reading time and target-date pacing are estimates, not a readiness score. Goals
+and progress stay in your browser, work offline, and are included in backups.
+Recommendations use curated path rules and listed prerequisites, not a complete
+assessment of your knowledge. Short blocks are starting points, not promises to
+finish or master a topic.
+
+<details>
+<summary><b>About topic-level practice</b></summary>
+
+A cache-outage exercise is linked from the URL-shortener case study. It compares
+mitigations using explicit teaching assumptions and supports saved attempts and
+Markdown incident reports. This is one topic exercise, not a full challenge
+library or a production benchmark. It is not a primary navigation section.
 
 </details>
 
-<details>
-<summary><b>Reading comfort</b></summary>
+## Keep Your Progress
 
-- 11 fonts including OpenDyslexic
-- Adjustable size and spacing, focus mode and a reading ruler
-- Light and dark themes
+Open the **Offline** menu and choose **Export backup** to download a JSON file
+containing notes, saved topics, topic completion, drill grades, review dates,
+study goals, and challenge history. Keep this file private because it includes
+your notes and challenge reasoning.
 
-</details>
+Choose **Import backup** to validate a file, inspect its summary, and explicitly
+confirm replacement of current learning data. Export first if you want to keep
+the current data. Reading preferences are not changed. Backups must be smaller
+than 5 MB; no account or cloud service is required.
 
-<details>
-<summary><b>Power-user shortcuts</b></summary>
+New exports use version 2. Older version-1 backups remain supported and preserve
+current study goals and challenge history because those files do not contain them.
+
+## Reading and Navigation
+
+Today uses custom dropdowns and a styled date picker, with keyboard selection,
+Escape dismissal, and focus return. The session-first desk keeps reading
+activities prominent and supporting progress compact on desktop and mobile.
+
+Reading preferences include font, size, spacing, line length, focus mode, and a
+reading ruler. Core learning does not require an AI service or a sign-in.
 
 | Shortcut | Does |
 | --- | --- |
 | <kbd>Cmd</kbd>/<kbd>Ctrl</kbd> + <kbd>K</kbd> | Command palette: topics, questions, settings and actions |
 | <kbd>.</kbd> or right-click | Radial quick-settings dial |
 
-</details>
+## Offline and Installation
 
-<details>
-<summary><b>Offline and mobile</b></summary>
-
-- Installable PWA that works fully offline
-- Respects iPhone notch and home-indicator safe areas
-
-</details>
-
-## Install it as an app
+Allow the first online visit to finish downloading the offline copy, then check
+the **Offline** menu before disconnecting. The PWA stores the app and learning
+content for later use and respects mobile safe areas.
 
 | Device | How |
 | --- | --- |
@@ -172,16 +249,42 @@ Then open the **Drill**: a flashcard deck built from all 1,734 interview questio
 | Android | Open it in Chrome and tap **Install app** |
 | Desktop | Use the install icon in the address bar (Chrome, Edge), or the **Offline** button in the top bar |
 
-## Run locally
+The branded startup screen appears only on the first successful visit in a
+browser profile. Reloads and later visits skip it. Clearing site data resets that
+state. Reduced-motion preferences are respected; when storage is blocked, the
+loader is skipped rather than repeated.
+
+## Privacy and Limits
+
+- Goals, notes, saved topics, completion, and review history are stored in your browser, not synchronised to a server.
+- Export a backup before clearing site data or moving devices. JSON backups and incident reports can contain private notes and reasoning.
+- Recommendations are rule-based and use curated paths plus listed prerequisites. They are not a complete assessment or a guarantee of the best topic for every learner.
+- Foundation checks and card grades do not certify proficiency. Reading and pacing times are estimates; short blocks do not promise topic mastery.
+- Simulator outcomes use teaching assumptions, not measured production benchmarks.
+
+## Run Locally
+
+Requires **Node.js 20.19+** and npm. Node.js 22 is used in deployment CI.
 
 ```bash
 npm install
 npm run dev       # http://localhost:5173
+npm test          # planner, scheduling, backup, startup, and scenario regressions
 npm run build     # production build in dist/
 npm run preview   # serve the build
 ```
 
-Requires Node 20.19 or newer.
+The app uses hash routes, so refreshes and deep links work on static hosts without
+a server-side routing fallback. Production output is written to the `dist/` directory.
+
+## Improvement Roadmap
+
+See [IMPROVEMENT_PLAN.md](IMPROVEMENT_PLAN.md) for the phased roadmap, acceptance
+criteria, and delivery checklist. The shipped platform includes Today, explainable
+study plans, scheduled reviews, backups, and the redesigned one-time startup.
+Further UI polish, mock interviews, workload comparisons, optional AI, and cloud
+sync are roadmap items rather than promises of current functionality. Mock
+interviews remain deferred.
 
 ## Add or edit a topic
 
@@ -212,6 +315,11 @@ One-time setup: **Settings > Pages > Source: Deploy from a branch**, branch **gh
 </details>
 
 ## Tech
+
+React 19, Vite 8, MDX, React Router, Mermaid, Workbox/PWA, and ts-fsrs power the
+learning experience. Radix UI provides custom select/popover behavior, and React
+DayPicker provides the goal calendar. Today is route-loaded to keep its controls
+out of the initial reading bundle.
 
 ![React](https://img.shields.io/badge/React_19-20232a?style=flat-square&logo=react&logoColor=61dafb)
 ![Vite](https://img.shields.io/badge/Vite_8-646cff?style=flat-square&logo=vite&logoColor=white)
